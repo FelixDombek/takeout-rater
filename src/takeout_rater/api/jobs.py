@@ -152,8 +152,29 @@ def cancel_all_jobs(app: object, wait_seconds: float = 5.0) -> list[str]:
             "Library changed; job(s) still stopping in the background: %s",
             ", ".join(still_running),
         )
+    # Remember workers that are still winding down: they hold a connection to
+    # the library they started on, so ``reset-library`` must keep refusing
+    # while any of them runs (see :func:`running_job_types`).
+    detached: list[JobProgress] = getattr(app.state, "detached_jobs", None) or []  # type: ignore[union-attr]
+    detached = [p for p in detached if p.running]
+    detached.extend(p for p in running if p.running)
+    app.state.detached_jobs = detached  # type: ignore[union-attr]
     app.state.jobs = {}  # type: ignore[union-attr]
     return [p.job_type for p in running]
+
+
+def running_job_types(app: object) -> list[str]:
+    """Return the types of all running jobs, including detached ones.
+
+    Detached jobs are workers that :func:`cancel_all_jobs` asked to stop on a
+    library change but that had not stopped yet; they no longer appear in
+    ``app.state.jobs`` yet may still hold a DB connection.
+    """
+    jobs = getattr(app.state, "jobs", None) or {}  # type: ignore[union-attr]
+    detached = getattr(app.state, "detached_jobs", None) or []  # type: ignore[union-attr]
+    types = [jt for jt, p in jobs.items() if getattr(p, "running", False)]
+    types += [f"{p.job_type} (stopping)" for p in detached if p.running]
+    return types
 
 
 def _job_status_dict(p: JobProgress) -> dict:

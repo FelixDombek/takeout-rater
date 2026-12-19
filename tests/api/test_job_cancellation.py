@@ -203,3 +203,20 @@ def test_switching_to_known_library_cancels_running_jobs(tmp_path: Path) -> None
     assert app.state.jobs == {}
     # The new library can start a rescan straight away.
     assert client.get("/api/jobs/status", params={"job_type": "rescan"}).json()["running"] is False
+
+
+def test_reset_library_refuses_while_detached_worker_still_runs(tmp_path: Path) -> None:
+    """A worker detached by a library switch may still hold the DB open; reset must wait."""
+    app = create_app(tmp_path, open_library_db(tmp_path), db_root=tmp_path)
+    client = TestClient(app, follow_redirects=False)
+    stuck = _fake_running_job("cluster", stops=False)
+    app.state.jobs = {"cluster": stuck}
+    cancel_all_jobs(app, wait_seconds=0.1)
+
+    resp = client.post("/api/config/reset-library")
+    assert resp.status_code == 409
+    assert "cluster" in resp.json()["detail"]
+
+    stuck.running = False
+    stuck.done = True
+    assert jobs_mod.running_job_types(app) == []

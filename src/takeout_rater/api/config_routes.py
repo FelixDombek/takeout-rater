@@ -247,10 +247,9 @@ def reset_library(request: Request) -> JSONResponse:
     if photos_root is None or db_root is None:
         raise HTTPException(status_code=503, detail="Library not configured.")
 
-    jobs = getattr(request.app.state, "jobs", {}) or {}
-    running = [
-        job_type for job_type, progress in jobs.items() if getattr(progress, "running", False)
-    ]
+    from takeout_rater.api.jobs import running_job_types
+
+    running = running_job_types(request.app)
     if running:
         raise HTTPException(
             status_code=409,
