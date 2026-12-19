@@ -666,6 +666,7 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
             plan_scorer_groups,
             run_scorer_group,
         )
+        from takeout_rater.scoring.scorers.base import LibraryScorer, ScorerNotApplicableError
         from takeout_rater.scoring.scorers.registry import list_scorers
 
         worker_conn = _open_worker_conn(request.app)
@@ -745,7 +746,15 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
                 cls = cls_by_id[item[0]]
                 return cls.gpu_memory_estimate_mb(item[1]), cls.gpu_memory_share_key(item[1])
 
-            groups = plan_scorer_groups(scorer_variants, _cost, default_group_budget_mb())
+            # Whole-library scorers (outliers, personal taste) get a pass each,
+            # so one that cannot run is skipped without taking others with it.
+            library_items = [
+                item for item in scorer_variants if issubclass(cls_by_id[item[0]], LibraryScorer)
+            ]
+            image_items = [item for item in scorer_variants if item not in library_items]
+            groups = plan_scorer_groups(image_items, _cost, default_group_budget_mb()) + [
+                [item] for item in library_items
+            ]
             progress.diagnostics["score_passes_total"] = len(groups)
             completed = 0
             for g_idx, group in enumerate(groups):
@@ -795,6 +804,19 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
                         on_progress=_cb,
                         on_diagnostics=_diag_cb,
                         cancel_check=progress.cancel_event.is_set,
+                    )
+                except ScorerNotApplicableError as exc:
+                    # "Score all" skips scorers that cannot run on this library
+                    # (e.g. personal taste without favourites); an explicit run
+                    # of that scorer still fails with the explanation.  Library
+                    # scorers run in passes of their own, so a skip never drops
+                    # other scorers.
+                    if scorer_id:
+                        raise
+                    _log.info("Skipping %s: %s", names, exc)
+                    skipped = str(progress.diagnostics.get("score_skipped", ""))
+                    progress.diagnostics["score_skipped"] = (
+                        f"{skipped}, {names}" if skipped else names
                     )
                 finally:
                     # Release models (VRAM, thread pools) before the next pass.
