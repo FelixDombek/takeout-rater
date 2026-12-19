@@ -27,16 +27,27 @@
     grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
     gap: 0.35rem 1rem;
   }
+  /* Each row stays on one line: the value is pinned to the right edge and,
+     when it is too long to fit beside the key, simply covers the end of the
+     key instead of wrapping onto a second line. */
   .job-diagnostics-row {
-    display: flex;
-    justify-content: space-between;
-    gap: 0.75rem;
+    position: relative;
+    min-width: 0;
+    white-space: nowrap;
     border-bottom: 1px dotted #ddd;
     padding-bottom: 0.15rem;
   }
+  .job-diagnostics-row span:first-child {
+    display: block;
+    overflow: hidden;
+  }
   .job-diagnostics-row span:last-child {
+    position: absolute;
+    top: 0;
+    right: 0;
+    padding-left: 0.5rem;
+    background: #fff;
     font-variant-numeric: tabular-nums;
-    white-space: nowrap;
     text-align: right;
   }
   .job-diagnostics-section {
@@ -72,13 +83,16 @@
       <h2>🔄 Rescan library</h2>
       <span class="badge-running" id="badge-rescan" style="display:none;">Running…</span>
       <button class="btn btn-primary btn-run" id="btn-rescan" onclick="startJob('rescan')">Run Rescan</button>
+      <button class="btn btn-cancel" id="btn-cancel-rescan" style="display:none;" onclick="cancelJob('rescan')">✕ Cancel</button>
     </div>
     <p class="desc">
       Re-process <strong>existing</strong> assets through the indexing pipeline: re-parses
       sidecar metadata and regenerates thumbnails. Use <em>Missing only</em> to update
       assets that haven't been processed at the current indexer version (e.g. after an
       upgrade, or when thumbnails failed to generate), or <em>Full</em> to re-index
-      everything and regenerate all thumbnails. Scores and cluster data are never modified.
+      everything and regenerate all thumbnails. Both modes first <strong>remove</strong> photos
+      whose files are gone from disk, with their scores, thumbnails and other data; scores
+      and clusters of the remaining photos are never modified.
     </p>
     <div class="job-options">
       <label><strong>Mode:</strong></label>
@@ -110,7 +124,9 @@
     </div>
     <p class="desc">
       Scan the Takeout folder and <strong>discover new photos</strong> to add to the library.
-      Use this after adding new Takeout archives or if the initial setup index was interrupted.
+      Photos whose files are gone from disk are <strong>removed</strong>, with their scores,
+      thumbnails and other data.
+      Use this after adding or deleting Takeout archives, or if the initial setup index was interrupted.
       To fix thumbnails or metadata for already-indexed photos, use <em>Rescan library</em> above.
     </p>
     <div class="progress-bar-wrap" id="prog-wrap-index"><div class="progress-bar" id="prog-bar-index"></div></div>
@@ -237,7 +253,10 @@
           ['Indexed', 'assets_indexed'],
           ['Index workers', 'index_workers'],
           ['New rows', 'assets_new'],
-          ['Existing rows', 'assets_existing']
+          ['Existing rows', 'assets_existing'],
+          ['Removed (missing)', 'assets_pruned'],
+          ['Stale paths removed', 'asset_paths_pruned'],
+          ['Paths promoted', 'asset_paths_promoted']
         ]
       },
       {
@@ -280,6 +299,7 @@
           ['Scan', 'scan_seconds'],
           ['CLIP warmup wait', 'clip_warmup_wait_seconds'],
           ['Processing', 'processing_seconds'],
+          ['Remove missing', 'prune_seconds'],
           ['SHA reads', 'sha_seconds'],
           ['Sidecars', 'sidecar_seconds'],
           ['DB claims', 'db_claim_seconds'],
@@ -363,6 +383,7 @@
         } else {
           right.textContent = String(diagnostics[key] || '');
         }
+        row.title = left.textContent + ': ' + right.textContent;
         row.appendChild(left);
         row.appendChild(right);
         grid.appendChild(row);
@@ -381,10 +402,15 @@
     setJobBadge(jt, data.running);
     setJobBtn(jt, data.running);
 
-    // Show cancel button (and hide run button) while index is running.
+    // Show the cancel button (if the card has one) while the job is running;
+    // disable it once a cancel was requested so it is not clicked twice.
+    var cancelBtn = document.getElementById('btn-cancel-' + jt);
+    if (cancelBtn) {
+      cancelBtn.style.display = data.running ? '' : 'none';
+      cancelBtn.disabled = !!(data.running && data.cancelled);
+      cancelBtn.textContent = (data.running && data.cancelled) ? 'Cancelling\u2026' : '\u2715 Cancel';
+    }
     if (jt === 'index') {
-      var cancelBtn = document.getElementById('btn-cancel-index');
-      if (cancelBtn) cancelBtn.style.display = data.running ? '' : 'none';
       renderIndexDiagnostics(data.diagnostics || {});
     }
 
@@ -403,6 +429,11 @@
 
     if (data.error) {
       setJobStatus(jt, '✗ ' + data.error, 'error');
+      setJobProgress(jt, null);
+    } else if (data.done && data.cancelled) {
+      // Cancelled runs (by the user or by loading another library) are not
+      // successes: no green tick and no full progress bar.
+      setJobStatus(jt, data.message || 'Cancelled.', '');
       setJobProgress(jt, null);
     } else if (data.done) {
       setJobStatus(jt, '✓ ' + data.message, 'ok');
@@ -523,6 +554,7 @@
 
   window.cancelJob = function(jobType) {
     fetch('/api/jobs/' + jobType + '/cancel', { method: 'POST' })
+      .then(function() { pollJob(jobType); })
       .catch(function(err) { showError('Cancel failed: ' + err.message); });
   };
 })();
