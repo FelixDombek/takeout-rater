@@ -1,4 +1,4 @@
--- Migration: version 18 → 19
+-- Migration: version 19 → 20
 -- Index score values per metric so "sort by score" can walk the index in
 -- order instead of sorting every scored asset on each browse page (and so
 -- min/max score ranges become index range scans).  asset_id is included as

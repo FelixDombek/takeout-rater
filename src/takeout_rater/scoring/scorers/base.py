@@ -215,6 +215,17 @@ class BaseScorer(ABC):
             spec's ``default_variant_id`` when ``None`` is passed.
     """
 
+    #: ``True`` for scorers that only need the stored CLIP ViT-L/14 image
+    #: embedding (``clip_embeddings``).  The pipeline then calls
+    #: :meth:`score_clip_embeddings` for assets that have one and falls back
+    #: to :meth:`score_batch` on the thumbnail for the rest.
+    consumes_clip_embeddings: bool = False
+
+    #: ``False`` for scorers that decode images with something other than
+    #: :func:`takeout_rater.scoring.shared_decode.open_rgb` (e.g. OpenCV), so
+    #: a shared pass does not decode thumbnails on their behalf.
+    uses_shared_decode: bool = True
+
     def __init__(self, variant_id: str | None = None, **kwargs: Any) -> None:
         self.variant_id = variant_id or self.spec().default_variant_id
         super().__init__(**kwargs)
@@ -246,6 +257,27 @@ class BaseScorer(ABC):
         """
         return cls(variant_id=variant_id, **kwargs)  # type: ignore[call-arg]
 
+    @classmethod
+    def gpu_memory_estimate_mb(cls, variant_id: str | None = None) -> int:
+        """Rough GPU memory held by this variant's loaded model(s), in MiB.
+
+        Used only to decide which scorer variants can stay loaded together
+        in one shared-decode pass (see
+        :func:`takeout_rater.scoring.pipeline.plan_scorer_groups`).  It should
+        cover the weights (activations are freed between scorers).  CPU-only
+        scorers return ``0``.  The default is deliberately conservative.
+        """
+        return 1024
+
+    @classmethod
+    def gpu_memory_share_key(cls, variant_id: str | None = None) -> str | None:
+        """Key of a model shared with other scorers, counted once per group.
+
+        LAION and CLIP-IQA both use the CLIP ViT-L/14 singleton, so loading
+        both costs the backbone only once.
+        """
+        return None
+
     # ------------------------------------------------------------------
     # Instance API
     # ------------------------------------------------------------------
@@ -269,6 +301,19 @@ class BaseScorer(ABC):
             those declared by the active :class:`VariantSpec`.
         """
 
+    def score_clip_embeddings(self, embeddings: Any) -> list[dict[str, float]]:
+        """Score assets from their stored, L2-normalised CLIP ViT-L/14 embeddings.
+
+        Only called when :attr:`consumes_clip_embeddings` is ``True``.
+
+        Args:
+            embeddings: ``numpy`` float32 array of shape ``(N, 768)``.
+
+        Returns:
+            One metric dict per row, like :meth:`score_batch`.
+        """
+        raise NotImplementedError
+
     def score_one(
         self,
         image_path: Path,
@@ -278,3 +323,46 @@ class BaseScorer(ABC):
         """Convenience wrapper: score a single image."""
         results = self.score_batch([image_path], variant_id=variant_id)
         return results[0]
+
+
+class LibraryScorer(BaseScorer):
+    """A scorer whose values depend on the whole library, not one image.
+
+    Example: semantic outlier detection, where a photo's score depends on how
+    close its nearest neighbours are.  Such scores cannot be computed one batch
+    at a time, so :func:`~takeout_rater.scoring.pipeline.run_scorer` calls
+    :meth:`score_library` once instead of :meth:`score_batch`, and stores the
+    returned rows like any other score (so they sort and filter the same way).
+    """
+
+    def score_batch(
+        self,
+        image_paths: list[Path],
+        *,
+        variant_id: str | None = None,
+    ) -> list[dict[str, float]]:
+        raise NotImplementedError(
+            f"{type(self).__name__} scores the whole library; use score_library()"
+        )
+
+    @abstractmethod
+    def pending_count(self, conn: Any, *, scorer_version: str) -> int:
+        """Return how many scoreable assets lack a current-version score.
+
+        ``run_scorer`` skips the run when this is 0 and ``skip_existing`` is set;
+        otherwise the whole library is rescored, since adding photos changes
+        everyone's neighbours.
+        """
+
+    @abstractmethod
+    def score_library(
+        self,
+        conn: Any,
+        *,
+        on_progress: Callable[[int, int], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> list[tuple[int, dict[str, float]]] | None:
+        """Score every scoreable asset; return ``(asset_id, metrics)`` pairs.
+
+        Returns ``None`` when cancelled (nothing is written).
+        """

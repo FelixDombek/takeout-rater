@@ -59,6 +59,7 @@ def test_jobs_status_returns_list_by_default(client_no_db: TestClient) -> None:
         "geocode",
         "ocr",
         "trips",
+        "smart_albums",
     }
 
 
@@ -199,6 +200,67 @@ def test_score_worker_runs_to_completion_with_empty_library(tmp_path: Path) -> N
     assert jobs["score"].error is None
 
 
+def test_score_worker_runs_variants_in_one_shared_pass(tmp_path: Path) -> None:
+    """All three simple variants fit one pass: one decode per thumbnail, all scored."""
+    import threading
+    import time
+
+    from PIL import Image
+
+    import takeout_rater.api.jobs as jobs_mod
+    from takeout_rater.db.connection import open_library_db
+    from takeout_rater.db.queries import upsert_asset
+    from takeout_rater.indexing.thumbnailer import thumb_path_for_id
+    from takeout_rater.ui.app import create_app
+
+    conn = open_library_db(tmp_path)
+    app = create_app(tmp_path, conn, db_root=tmp_path)
+    thumbs_dir = tmp_path / "thumbs"
+    app.state.thumbs_dir = thumbs_dir
+    for i in range(3):
+        aid = upsert_asset(
+            conn,
+            {
+                "relpath": f"p/{i}.jpg",
+                "filename": f"{i}.jpg",
+                "ext": ".jpg",
+                "size_bytes": 1,
+                "mime": "image/jpeg",
+                "indexed_at": int(time.time()),
+            },
+        )
+        thumb = thumb_path_for_id(thumbs_dir, aid)
+        thumb.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (20, 10), color=(i * 40, 50, 60)).save(thumb, "JPEG")
+    conn.commit()
+    client = TestClient(app, follow_redirects=False)
+
+    threads: list[threading.Thread] = []
+    original_thread = threading.Thread
+
+    class _TrackingThread(original_thread):
+        def start(self) -> None:
+            threads.append(self)
+            super().start()
+
+    jobs_mod.threading.Thread = _TrackingThread  # type: ignore[assignment]
+    try:
+        resp = client.post("/api/jobs/score/start", json={"scorer_id": "simple"})
+        assert resp.status_code == 200
+    finally:
+        jobs_mod.threading.Thread = original_thread  # type: ignore[assignment]
+    threads[0].join(timeout=10)
+
+    job = app.state.jobs["score"]  # type: ignore[union-attr]
+    assert job.error is None and job.done is True
+    assert job.current_scorer_ids == []
+    assert job.diagnostics["score_passes_total"] == 1
+    assert job.diagnostics["score_variants_completed"] == 3
+    assert job.diagnostics["score_shared_decodes"] == 3
+    n = conn.execute("SELECT COUNT(DISTINCT variant_id) FROM asset_scores").fetchone()[0]
+    assert n == 3
+
+
 # ---------------------------------------------------------------------------
 # POST /api/jobs/cluster/start
 # ---------------------------------------------------------------------------
@@ -266,6 +328,29 @@ def test_start_export_job_requires_metric_when_scorer_given(
 ) -> None:
     resp = client_with_db.post("/api/jobs/export/start", json={"scorer_id": "blur"})
     assert resp.status_code == 400
+
+
+def test_start_export_job_rejects_unknown_folder_mode(client_with_db: TestClient) -> None:
+    resp = client_with_db.post("/api/jobs/export/start", json={"folder_mode": "bogus"})
+    assert resp.status_code == 400
+    assert "folder_mode" in resp.json()["detail"]
+
+
+def test_start_export_job_rejects_bad_categories(client_with_db: TestClient) -> None:
+    resp = client_with_db.post(
+        "/api/jobs/export/start",
+        json={"folder_mode": "category", "categories": "Only one category"},
+    )
+    assert resp.status_code == 400
+    assert "Categories" in resp.json()["detail"]
+
+
+def test_export_categories_endpoint(client_with_db: TestClient) -> None:
+    resp = client_with_db.get("/api/export/categories")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert "Nature/Beach:" in data["categories"]
+    assert 0 < data["min_confidence"] < 1
 
 
 def test_start_export_job_conflicts_when_running(
@@ -977,3 +1062,87 @@ def test_run_index_fills_missing_phash_for_existing_asset(
     phash_count = check_conn.execute("SELECT COUNT(*) FROM phash").fetchone()[0]
     check_conn.close()
     assert phash_count == 1, "phash must be computed even for assets already in the DB"
+
+
+def test_close_scorers_closes_and_drops_all() -> None:
+    import takeout_rater.api.jobs as jobs_mod
+
+    closed: list[int] = []
+
+    class _S:
+        def __init__(self, n: int) -> None:
+            self.n = n
+
+        def close(self) -> None:
+            closed.append(self.n)
+
+    scorers: list[object] = [_S(1), object(), _S(2)]
+    jobs_mod._close_scorers(scorers)
+    assert closed == [1, 2]
+    assert scorers == []
+
+
+def test_rescan_removes_photos_missing_from_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rescan deletes rows (and thumbnails) of photos whose files are gone."""
+    import time  # noqa: E402
+
+    from PIL import Image  # noqa: E402
+
+    from takeout_rater.db.connection import open_library_db  # noqa: E402
+    from takeout_rater.db.queries import upsert_asset  # noqa: E402
+    from takeout_rater.indexing.thumbnailer import thumb_path_for_id  # noqa: E402
+
+    album_dir = tmp_path / "Album"
+    album_dir.mkdir()
+    conn = open_library_db(tmp_path)
+    ids = {}
+    for name in ("keep.jpg", "gone.jpg"):
+        path = album_dir / name
+        Image.new("RGB", (64, 64), color=(10, 20, 30)).save(path, "JPEG")
+        ids[name] = upsert_asset(
+            conn,
+            {
+                "relpath": f"Album/{name}",
+                "filename": name,
+                "ext": ".jpg",
+                "mime": "image/jpeg",
+                "size_bytes": path.stat().st_size,
+            },
+        )
+    conn.execute(
+        "INSERT INTO asset_scores (asset_id, scorer_id, variant_id, metric_key, value)"
+        " VALUES (?, 's', 'v', 'm', 1.0)",
+        (ids["gone.jpg"],),
+    )
+    conn.commit()
+    conn.close()
+    thumbs_dir = tmp_path / "takeout-rater" / "thumbs"
+    gone_thumb = thumb_path_for_id(thumbs_dir, ids["gone.jpg"])
+    gone_thumb.parent.mkdir(parents=True, exist_ok=True)
+    gone_thumb.write_bytes(b"x")
+    (album_dir / "gone.jpg").unlink()
+
+    monkeypatch.setattr(
+        "takeout_rater.scoring.scorers.clip_backbone.get_clip_model",
+        lambda: (_ for _ in ()).throw(ImportError("clip unavailable in test")),
+    )
+    app = create_app(tmp_path, open_library_db(tmp_path), db_root=tmp_path)
+    client = TestClient(app, follow_redirects=False)
+
+    assert client.post("/api/jobs/rescan/start", json={"mode": "missing_only"}).status_code == 200
+    deadline = time.monotonic() + 10
+    while app.state.jobs["rescan"].running and time.monotonic() < deadline:
+        time.sleep(0.05)
+    progress = app.state.jobs["rescan"]
+
+    assert progress.done and not progress.error
+    assert "1 missing photo(s) removed" in progress.message
+    check = open_library_db(tmp_path)
+    remaining = [r[0] for r in check.execute("SELECT relpath FROM assets")]
+    scores = check.execute("SELECT COUNT(*) FROM asset_scores").fetchone()[0]
+    check.close()
+    assert remaining == ["Album/keep.jpg"]
+    assert scores == 0
+    assert not gone_thumb.exists()
