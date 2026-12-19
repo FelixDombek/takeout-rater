@@ -470,6 +470,9 @@ def run_index(
     # are only consulted for existing assets (is_new=False) so that a
     # previously-aborted indexing run — where the asset row was committed but
     # phash/CLIP were not saved — is corrected on the next run.
+    # Library size before this run adds anything; the missing-file cleanup
+    # uses it to refuse to delete every previously indexed photo.
+    _assets_before = int(conn.execute("SELECT COUNT(*) FROM assets").fetchone()[0])
     _ids_with_phash: frozenset[int] = frozenset(
         r[0] for r in conn.execute("SELECT asset_id FROM phash").fetchall()
     )
@@ -1461,6 +1464,7 @@ def run_index(
             photos_root,
             thumbs_dir,
             {a.relpath for a in assets},
+            assets_before=_assets_before,
             cancel_check=cancel_check,
         )
         progress.pruned = pruned.assets_removed

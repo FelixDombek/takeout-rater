@@ -197,7 +197,7 @@ def test_prune_skips_when_every_photo_would_go(tmp_path: Path) -> None:
     shutil.rmtree(photos / "Album")
     result = prune_missing_assets(conn, other, db_root / "thumbs", {"c.jpg"})
     assert result.assets_removed == 0
-    assert "all 2 photos" in result.skipped_reason
+    assert "all 2 previously indexed photos" in result.skipped_reason
     assert len(_ids_by_relpath(conn)) == 2
     conn.close()
 
@@ -215,4 +215,62 @@ def test_cancelled_index_does_not_prune(tmp_path: Path) -> None:
 
     assert progress.pruned == 0
     assert "Album/a.jpg" in _ids_by_relpath(conn)
+    conn.close()
+
+
+def test_reindex_against_wrong_folder_keeps_old_library(tmp_path: Path) -> None:
+    """New photos indexed from a wrong folder must not hide a full wipe."""
+    photos = tmp_path / "photos"
+    _photo(photos / "Album" / "a.jpg", 1)
+    _photo(photos / "Album" / "b.jpg", 2)
+    db_root = tmp_path / "state"
+    conn = open_library_db(db_root)
+    run_index(photos, conn, db_root=db_root)
+
+    other = tmp_path / "other"
+    _photo(other / "c.jpg", 9)
+    progress = run_index(other, conn, db_root=db_root)
+
+    assert progress.pruned == 0
+    assert "previously indexed" in progress.prune_skipped_reason
+    assert {"Album/a.jpg", "Album/b.jpg", "c.jpg"} <= set(_ids_by_relpath(conn))
+    conn.close()
+
+
+def test_face_cluster_gets_new_representative(tmp_path: Path) -> None:
+    photos = tmp_path / "photos"
+    for i in range(3):
+        _photo(photos / "Album" / f"p{i}.jpg", i)
+    db_root = tmp_path / "state"
+    conn = open_library_db(db_root)
+    run_index(photos, conn, db_root=db_root)
+    ids = _ids_by_relpath(conn)
+    conn.execute("INSERT INTO face_detection_runs (id, model_id, started_at) VALUES (1, 'm', 0)")
+    conn.execute(
+        "INSERT INTO face_cluster_runs (id, detection_run_id, method, created_at)"
+        " VALUES (1, 1, 'm', 0)"
+    )
+    conn.execute(
+        "INSERT INTO face_clusters (id, run_id, label, created_at) VALUES (1, 1, 'Ann', 0)"
+    )
+    for face_id, rel in enumerate(("Album/p0.jpg", "Album/p1.jpg", "Album/p2.jpg"), start=1):
+        conn.execute(
+            "INSERT INTO face_embeddings (id, asset_id, run_id, bbox_x1, bbox_y1, bbox_x2,"
+            " bbox_y2, embedding, computed_at) VALUES (?, ?, 1, 0, 0, 1, 1, x'00', 0)",
+            (face_id, ids[rel]),
+        )
+        conn.execute(
+            "INSERT INTO face_cluster_members (cluster_id, face_id, distance,"
+            " is_representative) VALUES (1, ?, ?, ?)",
+            (face_id, face_id * 0.1, 1 if face_id == 1 else 0),
+        )
+    conn.commit()
+
+    (photos / "Album" / "p0.jpg").unlink()
+    run_index(photos, conn, db_root=db_root)
+
+    reps = conn.execute(
+        "SELECT face_id FROM face_cluster_members WHERE is_representative = 1"
+    ).fetchall()
+    assert [r[0] for r in reps] == [2]
     conn.close()

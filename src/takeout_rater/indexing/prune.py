@@ -90,6 +90,7 @@ def prune_missing_assets(
     thumbs_dir: Path,
     seen_relpaths: set[str],
     *,
+    assets_before: int | None = None,
     cancel_check: Callable[[], bool] | None = None,
 ) -> PruneResult:
     """Delete assets whose files no longer exist under *photos_root*.
@@ -101,6 +102,10 @@ def prune_missing_assets(
             are deleted from it.
         seen_relpaths: Relpaths the scan just found.  Paths in this set are
             known to exist and are not stat'd again.
+        assets_before: Number of assets in the library before this indexing
+            run added new ones.  Used by the "would remove everything" guard,
+            so photos just indexed from a wrong folder don't hide that every
+            previously indexed photo is about to be deleted.
         cancel_check: Returns ``True`` to stop before anything is written.
 
     Returns:
@@ -144,9 +149,13 @@ def prune_missing_assets(
         else:
             remove_ids.append(int(asset_id))
 
-    if remove_ids and len(remove_ids) >= total_assets:
+    # Assets added by this run were just seen on disk and are never removed, so
+    # compare against the library as it was before the run.
+    baseline = total_assets if assets_before is None else min(assets_before, total_assets)
+    if remove_ids and len(remove_ids) >= baseline:
         result.skipped_reason = (
-            f"all {total_assets} photos would be removed; is the photos folder correct?"
+            f"all {baseline} previously indexed photos would be removed,"
+            " so check that the photos folder is correct"
         )
         return result
     if not (remove_ids or promote or stale_path_ids):
@@ -222,6 +231,16 @@ def _tidy_groupings(conn: sqlite3.Connection) -> None:
         "          WHERE cm.cluster_id = c.cluster_id"
         "          ORDER BY cm.distance IS NULL, cm.distance, cm.asset_id LIMIT 1)"
         "  FROM (SELECT cluster_id FROM cluster_members GROUP BY cluster_id"
+        "        HAVING MAX(is_representative) = 0) c)"
+    )
+    # Face clusters whose representative face was removed get their closest face.
+    conn.execute(
+        "UPDATE face_cluster_members SET is_representative = 1"
+        " WHERE rowid IN ("
+        "  SELECT (SELECT fm.rowid FROM face_cluster_members fm"
+        "          WHERE fm.cluster_id = c.cluster_id"
+        "          ORDER BY fm.distance IS NULL, fm.distance, fm.face_id LIMIT 1)"
+        "  FROM (SELECT cluster_id FROM face_cluster_members GROUP BY cluster_id"
         "        HAVING MAX(is_representative) = 0) c)"
     )
     # Unnamed face clusters left with no faces.
