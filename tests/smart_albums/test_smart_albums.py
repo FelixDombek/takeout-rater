@@ -178,8 +178,13 @@ _PARAMS = SuggestParams(n_albums=3, min_photos=5, terms_per_name=1)
 
 
 def test_migration_from_v18_adds_tables() -> None:
+    # Start from a real schema with the v19 tables removed, so later
+    # migrations (which touch existing tables) also have what they need.
     conn = sqlite3.connect(":memory:")
-    conn.executescript("PRAGMA user_version = 18;")
+    migrate(conn)
+    conn.executescript(
+        "DROP TABLE smart_album_assets; DROP TABLE smart_albums; PRAGMA user_version = 18;"
+    )
     migrate(conn)
     assert conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
