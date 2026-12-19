@@ -57,6 +57,21 @@ def _file_missing(path: Path) -> bool:
     return False
 
 
+def list_library_relpaths(photos_root: Path) -> set[str]:
+    """Return the relpath of every file under *photos_root*.
+
+    A plain directory listing (no per-file ``stat``), for callers such as
+    Rescan that don't scan the tree themselves.  Paths use ``/`` separators
+    like stored relpaths.
+    """
+    found: set[str] = set()
+    for dirpath, _dirs, filenames in os.walk(photos_root):
+        rel_dir = Path(dirpath).relative_to(photos_root).as_posix()
+        prefix = "" if rel_dir == "." else rel_dir + "/"
+        found.update(prefix + name for name in filenames)
+    return found
+
+
 def _chunks(ids: list[int]) -> Iterable[list[int]]:
     for i in range(0, len(ids), _CHUNK):
         yield ids[i : i + _CHUNK]

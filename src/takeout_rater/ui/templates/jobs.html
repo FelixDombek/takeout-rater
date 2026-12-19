@@ -90,7 +90,9 @@
       sidecar metadata and regenerates thumbnails. Use <em>Missing only</em> to update
       assets that haven't been processed at the current indexer version (e.g. after an
       upgrade, or when thumbnails failed to generate), or <em>Full</em> to re-index
-      everything and regenerate all thumbnails. Scores and cluster data are never modified.
+      everything and regenerate all thumbnails. Both modes first <strong>remove</strong> photos
+      whose files are gone from disk, with their scores, thumbnails and other data; scores
+      and clusters of the remaining photos are never modified.
     </p>
     <div class="job-options">
       <label><strong>Mode:</strong></label>
