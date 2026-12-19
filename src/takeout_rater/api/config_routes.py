@@ -190,6 +190,12 @@ def set_path(body: _PhotosPathBody, request: Request) -> JSONResponse:
     db_root = _resolve_db_root(body.db_root, p)
 
     photos_root = p
+    # Jobs belong to the library they were started on: stop them all before
+    # the new library takes over.
+    from takeout_rater.api.jobs import cancel_all_jobs
+
+    cancel_all_jobs(request.app)
+
     set_current_library(photos_root, db_root)
 
     # Open (or create) the library DB and update the live app state so that
@@ -351,6 +357,12 @@ def switch_library(body: _SwitchLibraryBody, request: Request) -> JSONResponse:
 
     photos_path = _resolve_user_dir(photos_root_raw, "Photos root")
     photos_root = photos_path
+
+    # Jobs belong to the library they were started on: stop them all before
+    # the new library takes over.
+    from takeout_rater.api.jobs import cancel_all_jobs
+
+    cancel_all_jobs(request.app)
 
     set_current_library(photos_root, db_root_path)
 

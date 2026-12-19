@@ -72,6 +72,7 @@
       <h2>🔄 Rescan library</h2>
       <span class="badge-running" id="badge-rescan" style="display:none;">Running…</span>
       <button class="btn btn-primary btn-run" id="btn-rescan" onclick="startJob('rescan')">Run Rescan</button>
+      <button class="btn btn-cancel" id="btn-cancel-rescan" style="display:none;" onclick="cancelJob('rescan')">✕ Cancel</button>
     </div>
     <p class="desc">
       Re-process <strong>existing</strong> assets through the indexing pipeline: re-parses
@@ -381,10 +382,15 @@
     setJobBadge(jt, data.running);
     setJobBtn(jt, data.running);
 
-    // Show cancel button (and hide run button) while index is running.
+    // Show the cancel button (if the card has one) while the job is running;
+    // disable it once a cancel was requested so it is not clicked twice.
+    var cancelBtn = document.getElementById('btn-cancel-' + jt);
+    if (cancelBtn) {
+      cancelBtn.style.display = data.running ? '' : 'none';
+      cancelBtn.disabled = !!(data.running && data.cancelled);
+      cancelBtn.textContent = (data.running && data.cancelled) ? 'Cancelling\u2026' : '\u2715 Cancel';
+    }
     if (jt === 'index') {
-      var cancelBtn = document.getElementById('btn-cancel-index');
-      if (cancelBtn) cancelBtn.style.display = data.running ? '' : 'none';
       renderIndexDiagnostics(data.diagnostics || {});
     }
 
@@ -403,6 +409,11 @@
 
     if (data.error) {
       setJobStatus(jt, '✗ ' + data.error, 'error');
+      setJobProgress(jt, null);
+    } else if (data.done && data.cancelled) {
+      // Cancelled runs (by the user or by loading another library) are not
+      // successes: no green tick and no full progress bar.
+      setJobStatus(jt, data.message || 'Cancelled.', '');
       setJobProgress(jt, null);
     } else if (data.done) {
       setJobStatus(jt, '✓ ' + data.message, 'ok');
@@ -523,6 +534,7 @@
 
   window.cancelJob = function(jobType) {
     fetch('/api/jobs/' + jobType + '/cancel', { method: 'POST' })
+      .then(function() { pollJob(jobType); })
       .catch(function(err) { showError('Cancel failed: ' + err.message); });
   };
 })();
