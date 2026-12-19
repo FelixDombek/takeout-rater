@@ -148,3 +148,61 @@ def test_run_scorer_writes_taste_rows_and_diagnostics(tmp_path: Path) -> None:
 
     # Nothing pending: a skip_existing re-run writes nothing.
     assert run_scorer(conn, PersonalTasteScorer(), tmp_path) == 0
+
+
+# ── "Score all" skips the scorer when there are too few favourites ───────────
+
+
+def _run_score_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: dict) -> object:
+    import threading
+
+    from fastapi.testclient import TestClient
+
+    import takeout_rater.api.jobs as jobs_mod
+    import takeout_rater.scoring.scorers.registry as registry
+    from takeout_rater.db.connection import open_library_db
+    from takeout_rater.scoring.scorers.semantic_outlier import SemanticOutlierScorer
+    from takeout_rater.ui.app import create_app
+
+    conn = open_library_db(tmp_path)
+    x, _ = _library(n=60)
+    fav = np.zeros(len(x), dtype=bool)
+    fav[:3] = True  # fewer than MIN_POSITIVES
+    _store(conn, x, fav)
+    conn.commit()
+
+    classes = [PersonalTasteScorer, SemanticOutlierScorer]
+    monkeypatch.setattr(registry, "list_scorers", lambda available_only=False: classes)
+    threads: list[threading.Thread] = []
+
+    class _TrackingThread(threading.Thread):
+        def start(self) -> None:
+            threads.append(self)
+            super().start()
+
+    monkeypatch.setattr(jobs_mod.threading, "Thread", _TrackingThread)
+    app = create_app(tmp_path, conn, db_root=tmp_path)
+    client = TestClient(app, follow_redirects=False)
+    assert client.post("/api/jobs/score/start", json=body).status_code == 200
+    assert len(threads) == 1
+    threads[0].join(timeout=10)
+    return app.state.jobs["score"]
+
+
+def test_score_all_skips_taste_without_enough_favourites(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    progress = _run_score_job(tmp_path, monkeypatch, {})
+    assert progress.done is True
+    assert progress.error is None
+    assert "Personal taste" in str(progress.diagnostics["score_skipped"])
+    # The other scorer still ran after the skipped one.
+    assert progress.diagnostics["score_variants_completed"] == 4
+
+
+def test_explicit_taste_run_reports_why_it_cannot_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    progress = _run_score_job(tmp_path, monkeypatch, {"scorer_id": "personal_taste"})
+    assert progress.done is True
+    assert progress.error is not None and "at least" in progress.error

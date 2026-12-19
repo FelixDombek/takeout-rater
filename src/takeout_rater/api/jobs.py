@@ -556,6 +556,7 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
 
         from takeout_rater.db.connection import enable_bulk_writes
         from takeout_rater.scoring.pipeline import DEFAULT_SCORE_BATCH_SIZE, run_scorer_by_id
+        from takeout_rater.scoring.scorers.base import ScorerNotApplicableError
         from takeout_rater.scoring.scorers.registry import list_scorers
 
         worker_conn = _open_worker_conn(request.app)
@@ -652,17 +653,29 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
                         time.perf_counter() - score_job_started
                     )
 
-                run_scorer_by_id(
-                    worker_conn,
-                    sid,
-                    thumbs_dir,
-                    variant_id=vid,
-                    batch_size=score_batch_size,
-                    skip_existing=not rerun,
-                    on_progress=_cb,
-                    on_diagnostics=_diag_cb,
-                    cancel_check=progress.cancel_event.is_set,
-                )
+                try:
+                    run_scorer_by_id(
+                        worker_conn,
+                        sid,
+                        thumbs_dir,
+                        variant_id=vid,
+                        batch_size=score_batch_size,
+                        skip_existing=not rerun,
+                        on_progress=_cb,
+                        on_diagnostics=_diag_cb,
+                        cancel_check=progress.cancel_event.is_set,
+                    )
+                except ScorerNotApplicableError as exc:
+                    # "Score all" skips scorers that cannot run on this library
+                    # (e.g. personal taste without favourites); an explicit run
+                    # of that scorer still fails with the explanation.
+                    if scorer_id:
+                        raise
+                    _log.info("Skipping %s: %s", display_name, exc)
+                    skipped = str(progress.diagnostics.get("score_skipped", ""))
+                    progress.diagnostics["score_skipped"] = (
+                        f"{skipped}, {display_name}" if skipped else display_name
+                    )
                 progress.diagnostics["score_variants_completed"] = idx + 1
                 progress.diagnostics["score_job_seconds"] = time.perf_counter() - score_job_started
 

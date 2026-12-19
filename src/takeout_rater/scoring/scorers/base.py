@@ -280,6 +280,14 @@ class BaseScorer(ABC):
         return results[0]
 
 
+class ScorerNotApplicableError(ValueError):
+    """Raised when a scorer cannot run on this library (e.g. missing user data).
+
+    "Score all" skips the scorer and carries on with the others; an explicit
+    run of that scorer reports the message as the job error.
+    """
+
+
 class LibraryScorer(BaseScorer):
     """A scorer whose values depend on the whole library, not one image.
 

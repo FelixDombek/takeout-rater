@@ -25,6 +25,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from takeout_rater.scoring.scorers.base import ScorerNotApplicableError
+
 #: Regularisation strengths, relative to the mean feature variance.
 DEFAULT_LAMBDAS: tuple[float, ...] = (0.001, 0.01, 0.1, 1.0)
 
@@ -156,7 +158,7 @@ def fit_taste_direction(
         cancel_check: Returns ``True`` to abort; the function then returns ``None``.
 
     Raises:
-        ValueError: When there are fewer than :data:`MIN_POSITIVES` favourites
+        ScorerNotApplicableError: When there are fewer than :data:`MIN_POSITIVES` favourites
             or no non-favourite photos.
     """
     x = np.asarray(matrix, dtype=np.float32)
@@ -166,13 +168,13 @@ def fit_taste_direction(
     n_pos = int(y.sum())
     n_neg = int(y.size - n_pos)
     if n_pos < MIN_POSITIVES:
-        raise ValueError(
+        raise ScorerNotApplicableError(
             f"Personal taste needs at least {MIN_POSITIVES} favourite photos with "
             f"embeddings; found {n_pos}. Mark favourites in Google Photos before "
             "exporting your Takeout, then re-index."
         )
     if n_neg == 0:
-        raise ValueError("Personal taste needs some photos that are not favourites.")
+        raise ScorerNotApplicableError("Personal taste needs some photos that are not favourites.")
 
     yf = y.astype(np.float64)
     w = np.where(y, 0.5 / n_pos, 0.5 / n_neg)
