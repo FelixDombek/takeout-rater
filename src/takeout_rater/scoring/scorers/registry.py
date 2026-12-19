@@ -22,6 +22,7 @@ from takeout_rater.scoring.scorers.face_quality import FaceQualityScorer
 from takeout_rater.scoring.scorers.laion import AestheticScorer
 from takeout_rater.scoring.scorers.nima import NIMAScorer
 from takeout_rater.scoring.scorers.nsfw import NSFWScorer
+from takeout_rater.scoring.scorers.personal_taste import PersonalTasteScorer
 from takeout_rater.scoring.scorers.pyiqa_adapter import PyIQAScorer
 from takeout_rater.scoring.scorers.semantic_outlier import SemanticOutlierScorer
 from takeout_rater.scoring.scorers.simple import SimpleScorer
@@ -38,6 +39,7 @@ _SCORER_CLASSES: list[type[BaseScorer]] = [
     CafeStyleScorer,
     FaceQualityScorer,
     SemanticOutlierScorer,
+    PersonalTasteScorer,
 ]
 
 

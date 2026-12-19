@@ -180,6 +180,7 @@ def _run_library_scorer(
     compute_start = time.perf_counter()
     results = scorer.score_library(conn, on_progress=on_progress, cancel_check=cancel_check)
     diagnostics["score_batch_seconds"] = time.perf_counter() - compute_start
+    diagnostics.update(getattr(scorer, "last_diagnostics", None) or {})
     if results is None:  # cancelled
         emit_diagnostics()
         return 0

@@ -281,3 +281,8 @@ by how far its nearest neighbours are in embedding space.  Subclass
 `score_library()` once and stores the returned rows in `asset_scores`, so the
 metrics sort and filter like any other score.  With `skip_existing` the run is
 skipped when nothing is pending; otherwise every asset is rescored.
+
+`PersonalTasteScorer` (`scorers/personal_taste.py`) is a second example: it
+fits one ridge-regression direction separating Google Photos favourites from
+the rest of the library.  A `LibraryScorer` may set a `last_diagnostics` dict
+in `score_library()`; `run_scorer` merges it into the job diagnostics.
