@@ -377,6 +377,8 @@ def _start_index_job(app: object, photos_root: Path, db_root: Path) -> None:
                 )
             elif p.phase == "loading_models":
                 msg = "Loading CLIP model\u2026"
+            elif p.phase == "pruning":
+                msg = "Removing photos that are no longer on disk\u2026"
             elif p.phase == "processing":
                 if p.found > 0:
                     msg = f"Processing\u2026 {p.indexed}\u202f/\u202f{p.found}"
@@ -387,6 +389,7 @@ def _start_index_job(app: object, photos_root: Path, db_root: Path) -> None:
             progress.message = msg
 
         worker_conn = _open(_db_root)
+        pruned_any = False
         try:
             perf = get_performance_settings()
             result = run_index(
@@ -403,6 +406,7 @@ def _start_index_job(app: object, photos_root: Path, db_root: Path) -> None:
             progress.total = result.found
             progress.processed = result.indexed
             progress.current_item = ""
+            pruned_any = result.pruned > 0
             if result.error:
                 progress.error = result.error
                 progress.message = f"Error: {result.error}"
@@ -410,6 +414,14 @@ def _start_index_job(app: object, photos_root: Path, db_root: Path) -> None:
                 progress.message = f"Indexing cancelled — {result.indexed} photo(s) processed."
             else:
                 progress.message = f"Indexed {result.indexed} photo(s)."
+                if result.pruned:
+                    progress.message += (
+                        f" Removed {result.pruned} photo(s) that are no longer on disk."
+                    )
+                elif result.prune_skipped_reason:
+                    progress.message += (
+                        f" Skipped removing missing photos: {result.prune_skipped_reason}."
+                    )
                 named = _geocode_after_index(worker_conn, progress, jobs)
                 if named:
                     progress.message += f" Added place names for {named} photo(s)."
@@ -426,6 +438,11 @@ def _start_index_job(app: object, photos_root: Path, db_root: Path) -> None:
             # CLIP L/14 embeddings may have been written (even on error or
             # cancel); drop the cached search matrix so the next search reloads.
             _invalidate_clip_caches(app.state)
+            if pruned_any:
+                # Removed photos also leave other backbones' cached matrices stale.
+                from takeout_rater.api.search import invalidate_search_indexes
+
+                invalidate_search_indexes(app.state)
 
     thread = threading.Thread(target=_worker, daemon=True, name="takeout-rater-indexer")
     thread.start()

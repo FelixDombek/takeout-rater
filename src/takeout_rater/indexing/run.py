@@ -141,10 +141,13 @@ class IndexProgress:
         found: Total number of image files discovered during scanning.
         indexed: Number of assets upserted into the database so far.
         phase: Current phase — ``"scanning"`` while :func:`scan_photos_tree` is
-            running; ``"processing"`` for the parallel per-file worker phase.
+            running; ``"processing"`` for the parallel per-file worker phase;
+            ``"pruning"`` while rows for files gone from disk are removed.
         total_dirs: Total number of directories to scan (filled during scan).
         dirs_scanned: Number of directories fully processed so far.
         current_dir: Name of the directory most recently processed.
+        pruned: Number of assets removed because their files are gone.
+        prune_skipped_reason: Why the missing-file cleanup did not run, or ``""``.
     """
 
     running: bool = False
@@ -157,6 +160,8 @@ class IndexProgress:
     total_dirs: int = 0
     dirs_scanned: int = 0
     current_dir: str = ""
+    pruned: int = 0
+    prune_skipped_reason: str = ""
     diagnostics: dict[str, int | float | str] = field(default_factory=dict)
 
     @property
@@ -273,6 +278,10 @@ def run_index(
         "scan_seconds": 0.0,
         "clip_warmup_wait_seconds": 0.0,
         "processing_seconds": 0.0,
+        "prune_seconds": 0.0,
+        "assets_pruned": 0,
+        "asset_paths_pruned": 0,
+        "asset_paths_promoted": 0,
         "sha_seconds": 0.0,
         "sidecar_seconds": 0.0,
         "db_claim_seconds": 0.0,
@@ -1434,6 +1443,35 @@ def run_index(
         _ticker_stop.set()
         _ticker_thread.join(timeout=5)
     _diag_set("processing_seconds", time.perf_counter() - _processing_start)
+
+    # ── Phase 3: Remove photos whose files are gone from disk ────────────────
+    # Runs after processing so a moved file (same content, new path) has
+    # already been attached to its existing asset as a duplicate path, and the
+    # prune step can promote that path instead of deleting the asset.
+    if not (cancel_check is not None and cancel_check()):
+        from takeout_rater.indexing.prune import prune_missing_assets
+
+        progress.phase = "pruning"
+        progress.diagnostics = _diag_snapshot()
+        if on_progress:
+            on_progress(progress)
+        _prune_start = time.perf_counter()
+        pruned = prune_missing_assets(
+            conn,
+            photos_root,
+            thumbs_dir,
+            {a.relpath for a in assets},
+            cancel_check=cancel_check,
+        )
+        progress.pruned = pruned.assets_removed
+        progress.prune_skipped_reason = pruned.skipped_reason
+        _diag_set("assets_pruned", pruned.assets_removed)
+        _diag_set("asset_paths_pruned", pruned.paths_removed)
+        _diag_set("asset_paths_promoted", pruned.paths_promoted)
+        _diag_set("prune_seconds", time.perf_counter() - _prune_start)
+        # The final state reports the last real indexing phase (existing contract).
+        progress.phase = "processing"
+
     # Final flush so the job sees the end state of every counter.
     with _progress_lock:
         _emit_progress(force=True)
