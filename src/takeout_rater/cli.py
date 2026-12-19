@@ -295,6 +295,10 @@ def _cmd_index(args: argparse.Namespace) -> int:
         return 1
 
     print(f"Indexed {result.indexed} photo(s).")
+    if result.pruned:
+        print(f"Removed {result.pruned} photo(s) that are no longer on disk.")
+    elif result.prune_skipped_reason:
+        print(f"Skipped removing missing photos: {result.prune_skipped_reason}.")
     print(f"Library: {library_state_dir(db_root)}")
     return 0
 
