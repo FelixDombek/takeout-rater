@@ -23,12 +23,14 @@ POST /api/jobs/export/start      – start best-of-cluster export
 POST /api/jobs/rescan/start      – start library rescan (update indexer_version)
 POST /api/jobs/rescan/cancel     – cancel the running library rescan
 POST /api/jobs/trips/start       – (re-)detect trips and events
+POST /api/jobs/smart_albums/start – (re-)suggest smart albums from CLIP clusters
 """
 
 from __future__ import annotations
 
 import logging
 import sqlite3
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -38,6 +40,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from takeout_rater.api.smart_albums import SmartAlbumsBody
 from takeout_rater.api.trips import TripDetectBody
 
 router = APIRouter()
@@ -60,6 +63,7 @@ _JOB_TYPES = (
     "geocode",
     "ocr",
     "trips",
+    "smart_albums",
 )
 
 
@@ -85,6 +89,8 @@ class JobProgress:
         current_variant_id: For the ``"score"`` job, the variant of the scorer
             currently being run.  Empty string when no variant is active or the
             scorer does not use variants.
+        current_scorer_ids: For the ``"score"`` job, every scorer in the
+            current shared-decode pass (several variants run together).
         job_type: One of ``"index"``, ``"score"``, ``"cluster"``,
             ``"export"``, ``"rescan"``.
         cancel_event: Set this event to request cancellation of the running
@@ -104,6 +110,7 @@ class JobProgress:
     current_item: str = ""
     current_scorer_id: str = ""
     current_variant_id: str = ""
+    current_scorer_ids: list[str] = field(default_factory=list)
     diagnostics: dict[str, object] = field(default_factory=dict)
     cancel_event: threading.Event = field(default_factory=threading.Event)
 
@@ -189,6 +196,7 @@ def _job_status_dict(p: JobProgress) -> dict:
         "current_item": p.current_item,
         "current_scorer_id": p.current_scorer_id,
         "current_variant_id": p.current_variant_id,
+        "current_scorer_ids": p.current_scorer_ids,
         "diagnostics": p.diagnostics,
         "cancelled": p.cancel_event.is_set(),
     }
@@ -606,6 +614,25 @@ class _ScoreStartBody(BaseModel):
     rerun: bool = False
 
 
+def _close_scorers(scorers: list[object]) -> None:
+    """Close and drop every scorer so its models are freed before the next pass.
+
+    Runs in its own frame so no loop variable or bound ``close`` method keeps
+    the last scorer (and its GPU weights) alive while the next pass loads.
+    """
+    for scorer in scorers:
+        close = getattr(scorer, "close", None)
+        if callable(close):
+            close()
+    scorers.clear()
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None and torch_mod.cuda.is_available():
+        import gc
+
+        gc.collect()
+        torch_mod.cuda.empty_cache()
+
+
 @router.post("/api/jobs/score/start")
 def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
     """Start a background scoring run.
@@ -633,8 +660,13 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
         import time
 
         from takeout_rater.db.connection import enable_bulk_writes
-        from takeout_rater.scoring.pipeline import DEFAULT_SCORE_BATCH_SIZE, run_scorer_by_id
-        from takeout_rater.scoring.scorers.base import ScorerNotApplicableError
+        from takeout_rater.scoring.pipeline import (
+            DEFAULT_SCORE_BATCH_SIZE,
+            default_group_budget_mb,
+            plan_scorer_groups,
+            run_scorer_group,
+        )
+        from takeout_rater.scoring.scorers.base import LibraryScorer, ScorerNotApplicableError
         from takeout_rater.scoring.scorers.registry import list_scorers
 
         worker_conn = _open_worker_conn(request.app)
@@ -700,43 +732,73 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
 
             total_pairs = len(scorer_variants)
             progress.diagnostics["score_variants_total"] = total_pairs
-            for idx, (sid, vid, display_name) in enumerate(scorer_variants):
+            cls_by_id = {cls.spec().scorer_id: cls for cls in list_scorers()}
+            for sid, _vid, _name in scorer_variants:
+                if not cls_by_id[sid].is_available():
+                    raise RuntimeError(
+                        f"Scorer {sid!r} is not available. Install the required "
+                        f"extras: {cls_by_id[sid].spec().requires_extras}"
+                    )
+
+            # Variants whose models fit in memory together share one pass, so
+            # each thumbnail is decoded once per pass instead of once per variant.
+            def _cost(item: tuple[str, str, str]) -> tuple[int, str | None]:
+                cls = cls_by_id[item[0]]
+                return cls.gpu_memory_estimate_mb(item[1]), cls.gpu_memory_share_key(item[1])
+
+            # Whole-library scorers (outliers, personal taste) get a pass each,
+            # so one that cannot run is skipped without taking others with it.
+            library_items = [
+                item for item in scorer_variants if issubclass(cls_by_id[item[0]], LibraryScorer)
+            ]
+            image_items = [item for item in scorer_variants if item not in library_items]
+            groups = plan_scorer_groups(image_items, _cost, default_group_budget_mb()) + [
+                [item] for item in library_items
+            ]
+            progress.diagnostics["score_passes_total"] = len(groups)
+            completed = 0
+            for g_idx, group in enumerate(groups):
                 if progress.cancel_event.is_set():
                     break
-                _scorer_label = f"{display_name} ({idx + 1}/{total_pairs})"
-                progress.current_scorer_id = sid
-                progress.current_variant_id = vid or ""
-                progress.message = f"Scoring with {_scorer_label}…"
+                names = ", ".join(name for _sid, _vid, name in group)
+                _pass_label = (
+                    f"pass {g_idx + 1}/{len(groups)}: {names}" if len(groups) > 1 else names
+                )
+                progress.current_scorer_id = group[0][0]
+                progress.current_variant_id = group[0][1] or ""
+                progress.current_scorer_ids = list(dict.fromkeys(sid for sid, _v, _n in group))
+                progress.message = f"Scoring {_pass_label}…"
                 progress.processed = 0
                 progress.total = 0
                 progress.diagnostics.update(
                     {
-                        "score_variants_completed": idx,
+                        "score_variants_completed": completed,
+                        "score_passes_completed": g_idx,
                         "score_job_seconds": time.perf_counter() - score_job_started,
-                        "scorer_id": sid,
-                        "variant_id": vid or "",
                     }
                 )
 
-                def _cb(scored: int, total: int, _label: str = _scorer_label) -> None:
+                def _cb(scored: int, total: int, _label: str = _pass_label) -> None:
                     progress.processed = scored
                     progress.total = total
-                    progress.message = f"Scoring with {_label}… {scored}\u202f/\u202f{total}"
+                    progress.message = f"Scoring {_label}… {scored}\u202f/\u202f{total}"
 
-                def _diag_cb(diagnostics: dict[str, object], _idx: int = idx) -> None:
+                def _diag_cb(diagnostics: dict[str, object], _done: int = completed) -> None:
                     progress.diagnostics.update(diagnostics)
                     progress.diagnostics["score_variants_total"] = total_pairs
-                    progress.diagnostics["score_variants_completed"] = _idx
+                    progress.diagnostics["score_variants_completed"] = _done
                     progress.diagnostics["score_job_seconds"] = (
                         time.perf_counter() - score_job_started
                     )
 
+                scorers = []
                 try:
-                    run_scorer_by_id(
+                    for sid, vid, _name in group:
+                        scorers.append(cls_by_id[sid].create(variant_id=vid))
+                    run_scorer_group(
                         worker_conn,
-                        sid,
+                        scorers,
                         thumbs_dir,
-                        variant_id=vid,
                         batch_size=score_batch_size,
                         skip_existing=not rerun,
                         on_progress=_cb,
@@ -746,17 +808,25 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
                 except ScorerNotApplicableError as exc:
                     # "Score all" skips scorers that cannot run on this library
                     # (e.g. personal taste without favourites); an explicit run
-                    # of that scorer still fails with the explanation.
+                    # of that scorer still fails with the explanation.  Library
+                    # scorers run in passes of their own, so a skip never drops
+                    # other scorers.
                     if scorer_id:
                         raise
-                    _log.info("Skipping %s: %s", display_name, exc)
+                    _log.info("Skipping %s: %s", names, exc)
                     skipped = str(progress.diagnostics.get("score_skipped", ""))
                     progress.diagnostics["score_skipped"] = (
-                        f"{skipped}, {display_name}" if skipped else display_name
+                        f"{skipped}, {names}" if skipped else names
                     )
-                progress.diagnostics["score_variants_completed"] = idx + 1
+                finally:
+                    # Release models (VRAM, thread pools) before the next pass.
+                    _close_scorers(scorers)
+                completed += len(group)
+                progress.diagnostics["score_variants_completed"] = completed
+                progress.diagnostics["score_passes_completed"] = g_idx + 1
                 progress.diagnostics["score_job_seconds"] = time.perf_counter() - score_job_started
 
+            progress.current_scorer_ids = []
             progress.current_scorer_id = ""
             progress.current_variant_id = ""
             if progress.cancel_event.is_set():
@@ -772,6 +842,7 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
             progress.current_item = ""
             progress.current_scorer_id = ""
             progress.current_variant_id = ""
+            progress.current_scorer_ids = []
             progress.running = False
             progress.done = True
         finally:
@@ -998,15 +1069,44 @@ def start_cluster_job(body: _ClusterStartBody, request: Request) -> JSONResponse
 class _ExportStartBody(BaseModel):
     scorer_id: str | None = None
     metric_key: str | None = None
+    #: ``flat`` | ``category`` (zero-shot CLIP) | ``trip`` | ``place``
+    folder_mode: str = "flat"
+    #: Custom category list for ``category`` mode (see ``parse_categories``).
+    categories: str | None = None
+    min_confidence: float | None = None
+
+
+@router.get("/api/export/categories")
+def get_export_categories() -> JSONResponse:
+    """Default zero-shot category list for the "Sort into folders by category" export."""
+    from takeout_rater.export.folders import (
+        DEFAULT_CATEGORIES,
+        DEFAULT_MIN_CONFIDENCE,
+        format_categories,
+    )
+
+    return JSONResponse(
+        {
+            "categories": format_categories(DEFAULT_CATEGORIES),
+            "min_confidence": DEFAULT_MIN_CONFIDENCE,
+        }
+    )
 
 
 @router.post("/api/jobs/export/start")
 def start_export_job(body: _ExportStartBody, request: Request) -> JSONResponse:
     """Start a background export run.
 
-    Copies the best representative from each cluster to the exports folder.
+    Copies the best representative from each cluster to the exports folder,
+    optionally sorted into sub-folders by CLIP category, trip or place.
     Returns ``409`` if an export job is already running.
     """
+    from takeout_rater.export.folders import (
+        DEFAULT_MIN_CONFIDENCE,
+        FOLDER_MODES,
+        parse_categories,
+    )
+
     _require_photos_root(request)
     jobs = _get_jobs(request.app)
 
@@ -1022,21 +1122,29 @@ def start_export_job(body: _ExportStartBody, request: Request) -> JSONResponse:
             status_code=400,
             detail="metric_key is required when scorer_id is specified.",
         )
+    folder_mode = body.folder_mode
+    if folder_mode not in FOLDER_MODES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"folder_mode must be one of {', '.join(FOLDER_MODES)}.",
+        )
+    categories = None
+    if folder_mode == "category" and body.categories and body.categories.strip():
+        try:
+            categories = parse_categories(body.categories)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Categories: {exc}") from exc
+    min_confidence = DEFAULT_MIN_CONFIDENCE if body.min_confidence is None else body.min_confidence
+    if not 0.0 <= min_confidence <= 1.0:
+        raise HTTPException(status_code=400, detail="min_confidence must be between 0 and 1.")
 
     progress = JobProgress(job_type="export", running=True, message="Starting…")
     jobs["export"] = progress
 
     def _worker() -> None:
-        import shutil
-
         from takeout_rater.db.connection import library_state_dir
-        from takeout_rater.db.queries import (
-            count_clusters,
-            get_asset_by_id,
-            get_asset_scores,
-            get_cluster_members,
-            list_clusters_with_representatives,
-        )
+        from takeout_rater.db.queries import count_clusters
+        from takeout_rater.export.run import export_picks, select_best_assets
 
         worker_conn = _open_worker_conn(request.app)
         try:
@@ -1044,7 +1152,6 @@ def start_export_job(body: _ExportStartBody, request: Request) -> JSONResponse:
                 progress.message = "No clusters found. Run 'Cluster' first."
                 progress.running = False
                 progress.done = True
-                worker_conn.close()
                 return
 
             photos_root = _configured_photos_root(request.app)
@@ -1062,70 +1169,46 @@ def start_export_job(body: _ExportStartBody, request: Request) -> JSONResponse:
             export_dir = library_state_dir(db_root) / "exports"
             export_dir.mkdir(parents=True, exist_ok=True)
 
-            _BATCH = 200
-            offset = 0
-            copied = 0
-            skipped = 0
+            progress.total = count_clusters(worker_conn)
+            progress.message = "Picking the best photo of each cluster…"
 
-            # Count total clusters for progress reporting
-            total_clusters = count_clusters(worker_conn)
-            progress.total = total_clusters
+            def _on_cluster(n: int) -> None:
+                progress.processed = n
 
-            while True:
-                clusters = list_clusters_with_representatives(
-                    worker_conn, limit=_BATCH, offset=offset
-                )
-                if not clusters:
-                    break
-                offset += len(clusters)
+            picks = select_best_assets(worker_conn, scorer_id, metric_key, on_cluster=_on_cluster)
 
-                for cluster_info in clusters:
-                    cluster_id = cluster_info["cluster_id"]
-                    members = get_cluster_members(worker_conn, cluster_id)
+            if folder_mode == "category":
+                progress.message = "Sorting photos into categories with CLIP…"
+            elif folder_mode != "flat":
+                progress.message = f"Sorting photos into folders by {folder_mode}…"
+            progress.total = len(picks)
+            progress.processed = 0
 
-                    if scorer_id and metric_key:
-                        best_asset_id: int | None = None
-                        best_score: float = float("-inf")
-                        for asset, _dist, _is_rep in members:
-                            scores = get_asset_scores(worker_conn, asset.id)
-                            for s in scores:
-                                if s["scorer_id"] == scorer_id and s["metric_key"] == metric_key:
-                                    if s["value"] > best_score:
-                                        best_score = s["value"]
-                                        best_asset_id = asset.id
-                                    break
-                        if best_asset_id is None:
-                            best_asset_id = next(
-                                (a.id for a, _d, is_rep in members if is_rep),
-                                members[0][0].id if members else None,
-                            )
-                    else:
-                        best_asset_id = next(
-                            (a.id for a, _d, is_rep in members if is_rep),
-                            members[0][0].id if members else None,
-                        )
+            def _on_copied(n: int, folder: str) -> None:
+                progress.processed = n
+                progress.current_item = folder
+                progress.message = f"Exported {n} file(s)…"
 
-                    if best_asset_id is None:
-                        continue
-
-                    asset = get_asset_by_id(worker_conn, best_asset_id)
-                    if asset is None:
-                        continue
-
-                    src = photos_root / asset.relpath
-                    if not src.exists():
-                        skipped += 1
-                        continue
-
-                    dest = export_dir / f"cluster{cluster_id:06d}_{asset.filename}"
-                    shutil.copy2(src, dest)
-                    copied += 1
-                    progress.processed = copied
-                    progress.message = f"Exported {copied} file(s)…"
-
-            progress.message = f"Export complete — {copied} file(s) copied to {export_dir}" + (
-                f" ({skipped} skipped)" if skipped else ""
+            result = export_picks(
+                worker_conn,
+                picks,
+                photos_root,
+                export_dir,
+                folder_mode=folder_mode,
+                categories=categories,
+                min_confidence=min_confidence,
+                on_copied=_on_copied,
             )
+
+            message = f"Export complete — {result.copied} file(s) copied to {export_dir}"
+            if folder_mode != "flat":
+                message += f" in {len(result.folders)} folder(s)"
+            if result.skipped:
+                message += f" ({result.skipped} skipped)"
+            if result.removed:
+                message += f"; replaced {result.removed} file(s) from the previous export"
+            progress.message = message
+            progress.current_item = ""
             progress.running = False
             progress.done = True
         except Exception as exc:  # noqa: BLE001
@@ -1426,13 +1509,18 @@ def start_rescan_job(body: _RescanStartBody, request: Request) -> JSONResponse:
 
                             from takeout_rater.scoring.scorers.clip_backbone import (
                                 get_clip_model,
+                                preprocess_clip_image_fast,
                             )
 
                             if _clip_bundle is None:
                                 _clip_bundle = get_clip_model()
-                            model, preprocess, _tokenizer, device = _clip_bundle
+                            model, _preprocess, _tokenizer, device = _clip_bundle
                             thumb_img = Image.open(io.BytesIO(thumb.read_bytes())).convert("RGB")
-                            img_tensor = preprocess(thumb_img).unsqueeze(0).to(device)
+                            # Same preprocessing as the indexer, so the LAION and
+                            # CLIP-IQA scorers can reuse this row.
+                            img_tensor = (
+                                preprocess_clip_image_fast(thumb_img).unsqueeze(0).to(device)
+                            )
                             with torch.no_grad():
                                 embedding = model.encode_image(img_tensor)
                                 embedding = embedding / embedding.norm(dim=-1, keepdim=True)
@@ -2464,5 +2552,80 @@ def cancel_trips_job(request: Request) -> JSONResponse:
     p = _get_jobs(request.app).get("trips")
     if p is None or not p.running:
         raise HTTPException(status_code=404, detail="No trip detection job is running.")
+    p.cancel_event.set()
+    return JSONResponse({"status": "cancelling"})
+
+
+# ---------------------------------------------------------------------------
+# POST /api/jobs/smart_albums/start  ·  POST /api/jobs/smart_albums/cancel
+# ---------------------------------------------------------------------------
+
+
+@router.post("/api/jobs/smart_albums/start")
+def start_smart_albums_job(request: Request, body: SmartAlbumsBody | None = None) -> JSONResponse:
+    """Cluster CLIP embeddings into named album suggestions in the background.
+
+    Progress is reported under job type ``"smart_albums"``.  Suggestions are
+    only replaced at the very end, so cancelling keeps the previous ones; kept
+    albums are never touched.  Returns ``409`` if the job is already running.
+    """
+    from takeout_rater.smart_albums.suggest import SuggestParams
+
+    _require_db(request)
+    jobs = _get_jobs(request.app)
+    existing = jobs.get("smart_albums")
+    if existing is not None and existing.running:
+        raise HTTPException(status_code=409, detail="Album suggestion is already running.")
+
+    params = SuggestParams(**(body or SmartAlbumsBody()).model_dump())
+    progress = JobProgress(job_type="smart_albums", running=True, message="Starting…")
+    jobs["smart_albums"] = progress
+    encoder = getattr(request.app.state, "smart_albums_text_encoder", None)  # tests
+
+    def _worker() -> None:
+        from takeout_rater.smart_albums.service import SuggestionCancelled, run_suggestions
+
+        worker_conn = _open_worker_conn(request.app)
+        try:
+
+            def _cb(message: str, step: int, n_steps: int) -> None:
+                progress.message = message
+                progress.processed = step
+                progress.total = n_steps
+
+            summary = run_suggestions(
+                worker_conn,
+                params,
+                encode_texts=encoder,
+                on_progress=_cb,
+                should_cancel=progress.cancel_event.is_set,
+            )
+            progress.diagnostics = summary
+            progress.processed = progress.total
+            progress.message = (
+                f"Suggested {summary['n_albums']} album(s) from "
+                f"{summary['n_photos']:,} photos in {summary['elapsed_s']} s."
+            )
+        except SuggestionCancelled:
+            progress.message = "Cancelled — previous suggestions kept."
+        except Exception as exc:  # noqa: BLE001
+            _log.exception("Smart album suggestion failed")
+            progress.error = str(exc)
+            progress.message = f"Error: {exc}"
+        finally:
+            progress.running = False
+            progress.done = True
+            worker_conn.close()
+
+    threading.Thread(target=_worker, daemon=True, name="takeout-rater-smart-albums").start()
+    return JSONResponse({"status": "started"})
+
+
+@router.post("/api/jobs/smart_albums/cancel")
+def cancel_smart_albums_job(request: Request) -> JSONResponse:
+    """Request cancellation of a running smart album suggestion job."""
+    p = _get_jobs(request.app).get("smart_albums")
+    if p is None or not p.running:
+        raise HTTPException(status_code=404, detail="No album suggestion job is running.")
     p.cancel_event.set()
     return JSONResponse({"status": "cancelling"})

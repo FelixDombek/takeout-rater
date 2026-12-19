@@ -193,3 +193,16 @@ def test_pipeline_cancel_writes_nothing(tmp_path: Path) -> None:
     n = run_scorer(conn, SemanticOutlierScorer.create(), tmp_path, cancel_check=lambda: True)
     assert n == 0
     assert get_asset_scores(conn, ids[0]) == []
+
+
+def test_run_scorer_group_runs_library_scorers_on_their_own(tmp_path: Path) -> None:
+    """ "Score all" passes go through run_scorer_group; library scorers must not
+    be fed thumbnails batch by batch (they have no score_batch)."""
+    from takeout_rater.scoring.pipeline import run_scorer_group
+
+    conn = _conn()
+    ids = _store(conn, _clustered())
+    counts = run_scorer_group(conn, [SemanticOutlierScorer()], tmp_path)
+    assert counts == {("semantic_outlier", "clip_l14"): len(ids)}
+    odd = {s["metric_key"]: s["value"] for s in get_asset_scores(conn, ids[-1])}
+    assert odd["outlier"] == pytest.approx(1.0)
