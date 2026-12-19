@@ -27,16 +27,27 @@
     grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
     gap: 0.35rem 1rem;
   }
+  /* Each row stays on one line: the value is pinned to the right edge and,
+     when it is too long to fit beside the key, simply covers the end of the
+     key instead of wrapping onto a second line. */
   .job-diagnostics-row {
-    display: flex;
-    justify-content: space-between;
-    gap: 0.75rem;
+    position: relative;
+    min-width: 0;
+    white-space: nowrap;
     border-bottom: 1px dotted #ddd;
     padding-bottom: 0.15rem;
   }
+  .job-diagnostics-row span:first-child {
+    display: block;
+    overflow: hidden;
+  }
   .job-diagnostics-row span:last-child {
+    position: absolute;
+    top: 0;
+    right: 0;
+    padding-left: 0.5rem;
+    background: #fff;
     font-variant-numeric: tabular-nums;
-    white-space: nowrap;
     text-align: right;
   }
   .job-diagnostics-section {
@@ -370,6 +381,7 @@
         } else {
           right.textContent = String(diagnostics[key] || '');
         }
+        row.title = left.textContent + ': ' + right.textContent;
         row.appendChild(left);
         row.appendChild(right);
         grid.appendChild(row);
