@@ -90,7 +90,9 @@
       sidecar metadata and regenerates thumbnails. Use <em>Missing only</em> to update
       assets that haven't been processed at the current indexer version (e.g. after an
       upgrade, or when thumbnails failed to generate), or <em>Full</em> to re-index
-      everything and regenerate all thumbnails. Scores and cluster data are never modified.
+      everything and regenerate all thumbnails. Both modes first <strong>remove</strong> photos
+      whose files are gone from disk, with their scores, thumbnails and other data; scores
+      and clusters of the remaining photos are never modified.
     </p>
     <div class="job-options">
       <label><strong>Mode:</strong></label>
@@ -122,7 +124,9 @@
     </div>
     <p class="desc">
       Scan the Takeout folder and <strong>discover new photos</strong> to add to the library.
-      Use this after adding new Takeout archives or if the initial setup index was interrupted.
+      Photos whose files are gone from disk are <strong>removed</strong>, with their scores,
+      thumbnails and other data.
+      Use this after adding or deleting Takeout archives, or if the initial setup index was interrupted.
       To fix thumbnails or metadata for already-indexed photos, use <em>Rescan library</em> above.
     </p>
     <div class="progress-bar-wrap" id="prog-wrap-index"><div class="progress-bar" id="prog-bar-index"></div></div>
@@ -249,7 +253,10 @@
           ['Indexed', 'assets_indexed'],
           ['Index workers', 'index_workers'],
           ['New rows', 'assets_new'],
-          ['Existing rows', 'assets_existing']
+          ['Existing rows', 'assets_existing'],
+          ['Removed (missing)', 'assets_pruned'],
+          ['Stale paths removed', 'asset_paths_pruned'],
+          ['Paths promoted', 'asset_paths_promoted']
         ]
       },
       {
@@ -292,6 +299,7 @@
           ['Scan', 'scan_seconds'],
           ['CLIP warmup wait', 'clip_warmup_wait_seconds'],
           ['Processing', 'processing_seconds'],
+          ['Remove missing', 'prune_seconds'],
           ['SHA reads', 'sha_seconds'],
           ['Sidecars', 'sidecar_seconds'],
           ['DB claims', 'db_claim_seconds'],

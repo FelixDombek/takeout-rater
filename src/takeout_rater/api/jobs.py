@@ -377,6 +377,8 @@ def _start_index_job(app: object, photos_root: Path, db_root: Path) -> None:
                 )
             elif p.phase == "loading_models":
                 msg = "Loading CLIP model\u2026"
+            elif p.phase == "pruning":
+                msg = "Removing photos that are no longer on disk\u2026"
             elif p.phase == "processing":
                 if p.found > 0:
                     msg = f"Processing\u2026 {p.indexed}\u202f/\u202f{p.found}"
@@ -387,6 +389,7 @@ def _start_index_job(app: object, photos_root: Path, db_root: Path) -> None:
             progress.message = msg
 
         worker_conn = _open(_db_root)
+        pruned_any = False
         try:
             perf = get_performance_settings()
             result = run_index(
@@ -403,6 +406,7 @@ def _start_index_job(app: object, photos_root: Path, db_root: Path) -> None:
             progress.total = result.found
             progress.processed = result.indexed
             progress.current_item = ""
+            pruned_any = result.pruned > 0
             if result.error:
                 progress.error = result.error
                 progress.message = f"Error: {result.error}"
@@ -410,6 +414,14 @@ def _start_index_job(app: object, photos_root: Path, db_root: Path) -> None:
                 progress.message = f"Indexing cancelled — {result.indexed} photo(s) processed."
             else:
                 progress.message = f"Indexed {result.indexed} photo(s)."
+                if result.pruned:
+                    progress.message += (
+                        f" Removed {result.pruned} photo(s) that are no longer on disk."
+                    )
+                elif result.prune_skipped_reason:
+                    progress.message += (
+                        f" Skipped removing missing photos: {result.prune_skipped_reason}."
+                    )
                 named = _geocode_after_index(worker_conn, progress, jobs)
                 if named:
                     progress.message += f" Added place names for {named} photo(s)."
@@ -426,6 +438,11 @@ def _start_index_job(app: object, photos_root: Path, db_root: Path) -> None:
             # CLIP L/14 embeddings may have been written (even on error or
             # cancel); drop the cached search matrix so the next search reloads.
             _invalidate_clip_caches(app.state)
+            if pruned_any:
+                # Removed photos also leave other backbones' cached matrices stale.
+                from takeout_rater.api.search import invalidate_search_indexes
+
+                invalidate_search_indexes(app.state)
 
     thread = threading.Thread(target=_worker, daemon=True, name="takeout-rater-indexer")
     thread.start()
@@ -1125,8 +1142,10 @@ class _RescanStartBody(BaseModel):
 def start_rescan_job(body: _RescanStartBody, request: Request) -> JSONResponse:
     """Start a background library rescan.
 
-    Re-processes existing assets through the indexing pipeline: re-parses
-    sidecar metadata, regenerates missing or stale thumbnails, and stamps
+    First removes assets whose files are gone from disk (see
+    :mod:`takeout_rater.indexing.prune`).  Then re-processes existing assets
+    through the indexing pipeline: re-parses sidecar metadata, regenerates
+    missing or stale thumbnails, and stamps
     ``indexer_version = CURRENT_INDEXER_VERSION`` on each asset.
 
     Body fields
@@ -1160,6 +1179,7 @@ def start_rescan_job(body: _RescanStartBody, request: Request) -> JSONResponse:
         )
 
         worker_conn = _open_worker_conn(request.app)
+        pruned_any = False
         try:
             # Use the same relpath root as browsing/indexing. Continue even if
             # original files are not accessible; metadata-only rescan still
@@ -1168,6 +1188,26 @@ def start_rescan_job(body: _RescanStartBody, request: Request) -> JSONResponse:
 
             thumbs_dir = _configured_thumbs_dir(request.app)
             thumbs_dir.mkdir(parents=True, exist_ok=True)
+
+            # Remove photos whose files are gone before deciding what to
+            # rescan, so missing files aren't processed (and silently skipped).
+            pruned = None
+            if photos_root is not None and not progress.cancel_event.is_set():
+                from takeout_rater.indexing.prune import (
+                    list_library_relpaths,
+                    prune_missing_assets,
+                )
+
+                progress.message = "Checking for photos that are no longer on disk\u2026"
+                pruned = prune_missing_assets(
+                    worker_conn,
+                    photos_root,
+                    thumbs_dir,
+                    list_library_relpaths(photos_root),
+                    cancel_check=progress.cancel_event.is_set,
+                )
+                if pruned.assets_removed or pruned.paths_promoted or pruned.paths_removed:
+                    pruned_any = True
 
             rows = list_asset_ids_needing_rescan(worker_conn, full=(mode == "full"))
             total = len(rows)
@@ -1406,6 +1446,14 @@ def start_rescan_job(body: _RescanStartBody, request: Request) -> JSONResponse:
             progress.processed = processed
             progress.current_item = ""
             extras: list[str] = []
+            if pruned is not None and pruned.assets_removed:
+                extras.append(f"{pruned.assets_removed} missing photo(s) removed")
+            elif (
+                pruned is not None
+                and pruned.skipped_reason
+                and pruned.skipped_reason != "cancelled"
+            ):
+                extras.append(f"missing photos not removed: {pruned.skipped_reason}")
             if skipped:
                 extras.append(f"{skipped} sidecar error(s)")
             if thumbs_ok:
@@ -1437,6 +1485,10 @@ def start_rescan_job(body: _RescanStartBody, request: Request) -> JSONResponse:
             # CLIP L/14 embeddings may have been written (even on error or
             # cancel); drop the cached search matrix so the next search reloads.
             _invalidate_clip_caches(request.app.state)
+            if pruned_any:
+                from takeout_rater.api.search import invalidate_search_indexes
+
+                invalidate_search_indexes(request.app.state)
 
     thread = threading.Thread(target=_worker, daemon=True, name="takeout-rater-rescan")
     thread.start()
