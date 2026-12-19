@@ -21,6 +21,7 @@ POST /api/jobs/score/start       – start scoring (optional scorer_id body fiel
 POST /api/jobs/cluster/start     – start clustering
 POST /api/jobs/export/start      – start best-of-cluster export
 POST /api/jobs/rescan/start      – start library rescan (update indexer_version)
+POST /api/jobs/rescan/cancel     – cancel the running library rescan
 POST /api/jobs/trips/start       – (re-)detect trips and events
 """
 
@@ -114,6 +115,66 @@ def _get_jobs(app: object) -> dict[str, JobProgress]:
         jobs = {}
         app.state.jobs = jobs  # type: ignore[union-attr]
     return jobs
+
+
+def cancel_all_jobs(app: object, wait_seconds: float = 5.0) -> list[str]:
+    """Cancel every running background job and give the app a fresh job table.
+
+    Called whenever a library is loaded (a new one via setup, or a known one
+    via switch-library).  Jobs belong to the library they were started on: each
+    worker holds its own connection to that library's DB, so letting them run
+    on would keep writing to the old library and block new jobs of the same
+    type (``409``) on the new one.
+
+    Sets every running job's cancel event, then waits up to *wait_seconds* for
+    the workers to reach a checkpoint and stop.  Afterwards ``app.state.jobs``
+    is replaced by an empty dict, so the new library starts with a clean job
+    list even if a worker is still winding down.  Such a worker only updates
+    its own (now detached) :class:`JobProgress` and its own DB connection.
+
+    Args:
+        app: The FastAPI application instance.
+        wait_seconds: How long to wait for cancelled workers to stop.
+
+    Returns:
+        The job types that were running when this was called.
+    """
+    jobs = _get_jobs(app)
+    running = [p for p in jobs.values() if p.running]
+    for p in running:
+        p.cancel_event.set()
+    deadline = time.monotonic() + max(0.0, wait_seconds)
+    while any(p.running for p in running) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    still_running = [p.job_type for p in running if p.running]
+    if still_running:
+        _log.warning(
+            "Library changed; job(s) still stopping in the background: %s",
+            ", ".join(still_running),
+        )
+    # Remember workers that are still winding down: they hold a connection to
+    # the library they started on, so ``reset-library`` must keep refusing
+    # while any of them runs (see :func:`running_job_types`).
+    detached: list[JobProgress] = getattr(app.state, "detached_jobs", None) or []  # type: ignore[union-attr]
+    detached = [p for p in detached if p.running]
+    detached.extend(p for p in running if p.running)
+    app.state.detached_jobs = detached  # type: ignore[union-attr]
+    app.state.jobs = {}  # type: ignore[union-attr]
+    return [p.job_type for p in running]
+
+
+def running_job_types(app: object) -> list[str]:
+    """Return the types of all running jobs, including detached ones.
+
+    Detached jobs are workers that :func:`cancel_all_jobs` asked to stop on a
+    library change but that had not stopped yet; they no longer appear in
+    ``app.state.jobs`` yet may still hold a DB connection.
+    """
+    jobs = getattr(app.state, "jobs", None) or {}  # type: ignore[union-attr]
+    detached = getattr(app.state, "detached_jobs", None) or []  # type: ignore[union-attr]
+    types = [jt for jt, p in jobs.items() if getattr(p, "running", False)]
+    types += [f"{p.job_type} (stopping)" for p in detached if p.running]
+    return types
 
 
 def _job_status_dict(p: JobProgress) -> dict:
@@ -1143,6 +1204,8 @@ def start_rescan_job(body: _RescanStartBody, request: Request) -> JSONResponse:
             _clip_bundle = None
 
             for asset_id, _relpath, sidecar_relpath in rows:
+                if progress.cancel_event.is_set():
+                    break
                 progress.current_item = sidecar_relpath or _relpath
                 updates: dict = {}
 
@@ -1356,9 +1419,11 @@ def start_rescan_job(body: _RescanStartBody, request: Request) -> JSONResponse:
                 named = _geocode_after_index(worker_conn, progress, jobs)
                 if named:
                     extras.append(f"{named} place name(s) updated")
-            progress.message = f"Rescan complete — {processed} asset(s) processed." + (
-                f" ({', '.join(extras)})" if extras else ""
-            )
+            if progress.cancel_event.is_set():
+                headline = f"Rescan cancelled — {processed}\u202f/\u202f{total} asset(s) processed."
+            else:
+                headline = f"Rescan complete — {processed} asset(s) processed."
+            progress.message = headline + (f" ({', '.join(extras)})" if extras else "")
             progress.running = False
             progress.done = True
         except Exception as exc:  # noqa: BLE001
@@ -1377,6 +1442,26 @@ def start_rescan_job(body: _RescanStartBody, request: Request) -> JSONResponse:
     thread.start()
 
     return JSONResponse({"status": "started"})
+
+
+# ---------------------------------------------------------------------------
+# POST /api/jobs/rescan/cancel
+# ---------------------------------------------------------------------------
+
+
+@router.post("/api/jobs/rescan/cancel")
+def cancel_rescan_job(request: Request) -> JSONResponse:
+    """Request cancellation of the running rescan (``404`` if none is running).
+
+    The worker stops before the next asset.  Assets already rescanned keep
+    their updates (each is complete on its own), so a later ``missing_only``
+    rescan resumes where this one stopped.
+    """
+    p = _get_jobs(request.app).get("rescan")
+    if p is None or not p.running:
+        raise HTTPException(status_code=404, detail="No rescan job is running.")
+    p.cancel_event.set()
+    return JSONResponse({"status": "cancelling"})
 
 
 # ---------------------------------------------------------------------------
