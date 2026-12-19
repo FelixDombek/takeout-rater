@@ -1056,3 +1056,69 @@ def test_close_scorers_closes_and_drops_all() -> None:
     jobs_mod._close_scorers(scorers)
     assert closed == [1, 2]
     assert scorers == []
+
+
+def test_rescan_removes_photos_missing_from_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rescan deletes rows (and thumbnails) of photos whose files are gone."""
+    import time  # noqa: E402
+
+    from PIL import Image  # noqa: E402
+
+    from takeout_rater.db.connection import open_library_db  # noqa: E402
+    from takeout_rater.db.queries import upsert_asset  # noqa: E402
+    from takeout_rater.indexing.thumbnailer import thumb_path_for_id  # noqa: E402
+
+    album_dir = tmp_path / "Album"
+    album_dir.mkdir()
+    conn = open_library_db(tmp_path)
+    ids = {}
+    for name in ("keep.jpg", "gone.jpg"):
+        path = album_dir / name
+        Image.new("RGB", (64, 64), color=(10, 20, 30)).save(path, "JPEG")
+        ids[name] = upsert_asset(
+            conn,
+            {
+                "relpath": f"Album/{name}",
+                "filename": name,
+                "ext": ".jpg",
+                "mime": "image/jpeg",
+                "size_bytes": path.stat().st_size,
+            },
+        )
+    conn.execute(
+        "INSERT INTO asset_scores (asset_id, scorer_id, variant_id, metric_key, value)"
+        " VALUES (?, 's', 'v', 'm', 1.0)",
+        (ids["gone.jpg"],),
+    )
+    conn.commit()
+    conn.close()
+    thumbs_dir = tmp_path / "takeout-rater" / "thumbs"
+    gone_thumb = thumb_path_for_id(thumbs_dir, ids["gone.jpg"])
+    gone_thumb.parent.mkdir(parents=True, exist_ok=True)
+    gone_thumb.write_bytes(b"x")
+    (album_dir / "gone.jpg").unlink()
+
+    monkeypatch.setattr(
+        "takeout_rater.scoring.scorers.clip_backbone.get_clip_model",
+        lambda: (_ for _ in ()).throw(ImportError("clip unavailable in test")),
+    )
+    app = create_app(tmp_path, open_library_db(tmp_path), db_root=tmp_path)
+    client = TestClient(app, follow_redirects=False)
+
+    assert client.post("/api/jobs/rescan/start", json={"mode": "missing_only"}).status_code == 200
+    deadline = time.monotonic() + 10
+    while app.state.jobs["rescan"].running and time.monotonic() < deadline:
+        time.sleep(0.05)
+    progress = app.state.jobs["rescan"]
+
+    assert progress.done and not progress.error
+    assert "1 missing photo(s) removed" in progress.message
+    check = open_library_db(tmp_path)
+    remaining = [r[0] for r in check.execute("SELECT relpath FROM assets")]
+    scores = check.execute("SELECT COUNT(*) FROM asset_scores").fetchone()[0]
+    check.close()
+    assert remaining == ["Album/keep.jpg"]
+    assert scores == 0
+    assert not gone_thumb.exists()
