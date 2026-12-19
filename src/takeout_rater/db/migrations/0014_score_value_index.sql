@@ -13,4 +13,4 @@ CREATE INDEX IF NOT EXISTS idx_asset_scores_metric_value
     ON asset_scores (scorer_id, variant_id, metric_key, value, asset_id);
 DROP INDEX IF EXISTS idx_asset_scores_scorer;
 
-PRAGMA user_version = 19;
+PRAGMA user_version = 20;

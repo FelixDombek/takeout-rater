@@ -564,15 +564,15 @@ def test_list_assets_orders_equal_timestamps_by_id() -> None:
     assert ids == list(range(10, 0, -1))
 
 
-def test_migration_19_adds_score_value_index() -> None:
+def test_migration_20_adds_score_value_index() -> None:
     conn = sqlite3.connect(":memory:")
     migrate(conn)
-    # Put the database back into its v18 shape, then migrate forward.
+    # Put the database back into its v19 shape, then migrate forward.
     conn.execute("DROP INDEX idx_asset_scores_metric_value")
     conn.execute(
         "CREATE INDEX idx_asset_scores_scorer ON asset_scores (scorer_id, variant_id, metric_key)"
     )
-    conn.execute("PRAGMA user_version = 18")
+    conn.execute("PRAGMA user_version = 19")
     migrate(conn)
     names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
     assert "idx_asset_scores_metric_value" in names
