@@ -29,7 +29,7 @@ import sqlite3
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import file_digest
 from itertools import islice
 from pathlib import Path
@@ -96,6 +96,10 @@ SQL"""
 
 class ImmichImportError(ValueError):
     """The export file cannot be imported; the message is shown to the user."""
+
+
+class _Cancelled(Exception):
+    """Raised while storing, to roll the transaction back."""
 
 
 @dataclass
@@ -255,8 +259,7 @@ def import_immich_faces(
 ) -> ImmichImportResult:
     """Import an Immich face export, replacing any earlier import.
 
-    Nothing is written until every photo is matched, so a cancelled or failed
-    import leaves the library as it was.
+    A cancelled or failed import leaves the library as it was.
 
     Args:
         conn: Open library database connection.
@@ -296,17 +299,27 @@ def import_immich_faces(
         if on_progress:
             on_progress(done, len(candidates), relpath)
     if should_cancel():
-        result.cancelled = True
-        return result
+        return replace(result, cancelled=True)
     if not matched:
         raise ImmichImportError(
             f"None of the {len(export.faces)} photos in the export has the same contents as a"
             " photo in this library, so nothing was imported."
         )
 
-    result.photos_matched = len(matched)
-    _store(conn, export, matched, thumbs_dir, source_name or export_path.name, result)
-    return result
+    stored = replace(result, photos_matched=len(matched))
+    try:
+        _store(
+            conn,
+            export,
+            matched,
+            thumbs_dir,
+            source_name or export_path.name,
+            stored,
+            should_cancel,
+        )
+    except _Cancelled:
+        return replace(result, cancelled=True)
+    return stored
 
 
 def _store(
@@ -316,7 +329,9 @@ def _store(
     thumbs_dir: Path | None,
     source_name: str,
     result: ImmichImportResult,
+    should_cancel: Callable[[], bool],
 ) -> None:
+    """Replace earlier imports with this one, in a single transaction."""
     now = int(time.time())
     params = json.dumps({"source": IMMICH_SOURCE, "file": source_name}, separators=(",", ":"))
     earlier_runs = [
@@ -334,6 +349,8 @@ def _store(
             (export.model, params, now, now),
         ).fetchone()[0]
         for sha1, asset_id in matched.items():
+            if should_cancel():
+                raise _Cancelled
             faces = export.faces[sha1]
             thumb_w, thumb_h = _thumb_size(thumbs_dir, asset_id, faces[0].image_size)
             for index, face in enumerate(faces):
@@ -371,12 +388,14 @@ def _store(
             _store_person(conn, cluster_run_id, name, members, now)
             result.people += 1
             result.named_people += name is not None
+        for earlier in earlier_runs:
+            delete_face_detection_run(conn, earlier, commit=False)
+        if should_cancel():
+            raise _Cancelled
         conn.commit()
     except BaseException:
         conn.rollback()
         raise
-    for earlier in earlier_runs:
-        delete_face_detection_run(conn, earlier)
 
 
 def _store_person(

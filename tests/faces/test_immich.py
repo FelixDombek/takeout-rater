@@ -210,6 +210,39 @@ def test_cancelled_import_changes_nothing(conn: sqlite3.Connection, tmp_path: Pa
     assert _people(conn) == {"Ada": 1}
 
 
+def test_cancel_while_storing_changes_nothing(conn: sqlite3.Connection, tmp_path: Path) -> None:
+    _add_photo(conn, tmp_path, "a.jpg", b"photo a")
+    for name in ("Ada", "Eve"):
+        face = _face(b"photo a", person_id="p1", person_name=name)
+        # Cancelled as soon as the new detection run has been inserted.
+        result = import_immich_faces(
+            conn,
+            _write_export(tmp_path, [face]),
+            tmp_path,
+            should_cancel=lambda name=name: name == "Eve" and conn.in_transaction,
+        )
+    assert result.cancelled
+    assert result.faces_imported == 0
+    assert _people(conn) == {"Ada": 1}
+
+
+def test_failed_replacement_changes_nothing(
+    conn: sqlite3.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_photo(conn, tmp_path, "a.jpg", b"photo a")
+    export = _write_export(tmp_path, [_face(b"photo a", person_id="p1", person_name="Ada")])
+    import_immich_faces(conn, export, tmp_path)
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr("takeout_rater.faces.immich.delete_face_detection_run", fail)
+    with pytest.raises(sqlite3.OperationalError):
+        import_immich_faces(conn, export, tmp_path)
+    assert len(list_face_detection_runs(conn)) == 1
+    assert _people(conn) == {"Ada": 1}
+
+
 def test_detect_faces_keeps_the_import(conn: sqlite3.Connection, tmp_path: Path) -> None:
     asset_id = _add_photo(conn, tmp_path, "a.jpg", b"photo a")
     export = _write_export(tmp_path, [_face(b"photo a", person_id="p1", person_name="Ada")])

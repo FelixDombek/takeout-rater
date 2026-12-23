@@ -2829,12 +2829,16 @@ def get_latest_face_detection_run_id(conn: sqlite3.Connection) -> int | None:
     return row[0] if row else None
 
 
-def delete_face_detection_run(conn: sqlite3.Connection, run_id: int) -> bool:
+def delete_face_detection_run(
+    conn: sqlite3.Connection, run_id: int, *, commit: bool = True
+) -> bool:
     """Delete a face detection run, its embeddings, and dependent cluster runs.
 
     Face cluster runs may reference the detection run directly or indirectly
     through face embeddings.  Delete those cluster runs first so the UI cannot
     show person groups whose source detections no longer exist.
+
+    Pass ``commit=False`` to make the deletion part of the caller's transaction.
     """
     exists = conn.execute("SELECT 1 FROM face_detection_runs WHERE id = ?", (run_id,)).fetchone()
     if not exists:
@@ -2881,7 +2885,8 @@ def delete_face_detection_run(conn: sqlite3.Connection, run_id: int) -> bool:
         )
     conn.execute("DELETE FROM face_embeddings WHERE run_id = ?", (run_id,))
     result = conn.execute("DELETE FROM face_detection_runs WHERE id = ?", (run_id,))
-    conn.commit()
+    if commit:
+        conn.commit()
     return result.rowcount > 0
 
 
