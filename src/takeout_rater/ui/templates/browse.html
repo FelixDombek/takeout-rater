@@ -924,14 +924,15 @@ function savePreset() {
   // ── Date helpers ───────────────────────────────────────────────────────
   const DAY_NAMES = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
 
+  // Undated photos sort last and get a "No date" header of their own.
   function tsToDateKey(ts) {
-    if (!ts) return null;
+    if (!ts) return 'undated';
     const d = new Date(parseInt(ts, 10) * 1000);
     return d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate();
   }
 
   function tsToLabel(ts) {
-    if (!ts) return null;
+    if (!ts) return 'No date';
     const d   = new Date(parseInt(ts, 10) * 1000);
     const day = DAY_NAMES[d.getDay()];
     const dd  = String(d.getDate()).padStart(2, '0');

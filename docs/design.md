@@ -120,6 +120,9 @@ Unique on `(asset_id, scorer_id, variant_id, metric_key)`.
 ### Sidecar fields stored
 
 `*.supplemental-metadata.json` is the **primary metadata source**.
+`find_sidecar` in `indexing/scanner.py` knows the naming variants: edited photos
+(`a-edited.jpg`, localised) share the sidecar of `a.jpg`, and the one of `a(1).jpg`
+is `a.jpg.supplemental-metadata(1).json`.
 Fields are mapped to `assets` columns as follows:
 
 | Sidecar path | Column | Notes |

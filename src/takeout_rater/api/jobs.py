@@ -1317,6 +1317,7 @@ def start_rescan_job(body: _RescanStartBody, request: Request) -> JSONResponse:
             phash_ok = 0
             clip_ok = 0
 
+            from takeout_rater.indexing.scanner import find_sidecar
             from takeout_rater.indexing.thumbnailer import (
                 thumb_path_for_id,
             )
@@ -1344,6 +1345,13 @@ def start_rescan_job(body: _RescanStartBody, request: Request) -> JSONResponse:
                     break
                 progress.current_item = sidecar_relpath or _relpath
                 updates: dict = {}
+
+                # Look again for a sidecar that an earlier version didn't find.
+                if photos_root is not None and not sidecar_relpath:
+                    found = find_sidecar(photos_root / _relpath)
+                    if found is not None:
+                        sidecar_relpath = str(found.relative_to(photos_root))
+                        updates["sidecar_relpath"] = sidecar_relpath
 
                 # Re-parse sidecar when the library files are accessible.
                 if photos_root is not None and sidecar_relpath:
@@ -1415,6 +1423,7 @@ def start_rescan_job(body: _RescanStartBody, request: Request) -> JSONResponse:
                         "origin_device_type",
                         "origin_device_folder",
                         "app_source_package",
+                        "sidecar_relpath",
                         "indexer_version",
                     }
                 )
