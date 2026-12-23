@@ -253,7 +253,7 @@
 
   /* ── More like this panel ──────────────────────────────── (see similarity-panel.css) */
 </style>
-<link rel="stylesheet" href="/static/similarity-panel.css">
+<link rel="stylesheet" href="{{ static_url('similarity-panel.css') }}">
 {% endblock %}
 
 {% from "_info_tabs.html" import info_tabs %}
@@ -697,7 +697,7 @@ loadEmbedCanvas();
 
 // ── Similarity panel (More like this / Search by image) ──────────────────
 </script>
-<script src="/static/similarity-panel.js"></script>
+<script src="{{ static_url('similarity-panel.js') }}"></script>
 <script>
 var _mltPanel = SimilarityPanel.init({ assetId: {{ asset.id }} });
 

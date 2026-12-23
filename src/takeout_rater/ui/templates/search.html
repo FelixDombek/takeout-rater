@@ -183,7 +183,7 @@
   /* Highlight active card when lightbox is open */
   .card.card--active { box-shadow: 0 0 0 3px #7ec8e3, 0 4px 10px rgba(0,0,0,.2); }
 </style>
-<link rel="stylesheet" href="/static/lightbox.css">
+<link rel="stylesheet" href="{{ static_url('lightbox.css') }}">
 {% endblock %}
 
 {% block content %}
@@ -749,7 +749,7 @@
   </div>
 </div>
 
-<script src="/static/lightbox.js"></script>
+<script src="{{ static_url('lightbox.js') }}"></script>
 <script>
 SharedLightbox.init({
   gridEl: document.getElementById('search-results'),

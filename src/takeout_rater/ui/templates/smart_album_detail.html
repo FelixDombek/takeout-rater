@@ -39,7 +39,7 @@
   .pagination .btn.active { background: #1a5cdb; color: #fff; border-color: #1a5cdb; }
   .pagination-info { font-size: 0.82rem; color: #666; }
 </style>
-<link rel="stylesheet" href="/static/lightbox.css">
+<link rel="stylesheet" href="{{ static_url('lightbox.css') }}">
 {% endblock %}
 
 {% block content %}
@@ -145,7 +145,7 @@
   </div>
 </div>
 
-<script src="/static/lightbox.js"></script>
+<script src="{{ static_url('lightbox.js') }}"></script>
 <script>
 SharedLightbox.init({
   gridEl: document.getElementById('photo-grid'),
