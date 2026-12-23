@@ -229,6 +229,13 @@ def test_timeline_seek_uses_the_filters(client: TestClient, db: sqlite3.Connecti
     assert client.get("/api/timeline/seek", params=seek).json() == {"page": 1}
 
 
+def test_sorting_by_score_does_not_turn_duplicates_on(client: TestClient) -> None:
+    """The Apply button must take ``dedupe`` from the URL, not from the sorted view."""
+    html = client.get("/assets?sort_by=simple:blur:sharpness").text
+    assert 'if (current.get("dedupe") === "0") params.set("dedupe", "0");' in html
+    assert html.count('params.set("dedupe", "0")') == 1
+
+
 def test_page_past_the_end_redirects_to_the_last_page(client: TestClient) -> None:
     resp = client.get("/assets?page=9&name=2019", follow_redirects=False)
     assert resp.status_code == 307

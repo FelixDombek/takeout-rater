@@ -658,8 +658,11 @@ const MAX_SORT_LEVELS = 4;
 function applySortFilters() {
   const params = new URLSearchParams();
   params.set("page", "1");
-  {% if not dedupe %} params.set("dedupe", "0"); {% endif %}
-  copyFilterParams(new URLSearchParams(window.location.search), params);
+  const current = new URLSearchParams(window.location.search);
+  // Only if asked for: score-sorted views never dedupe, so deriving this from
+  // the shown list would leave duplicates on after switching back to date.
+  if (current.get("dedupe") === "0") params.set("dedupe", "0");
+  copyFilterParams(current, params);
   readFilterInputs(params);
 
   const suffixes = ["", "_2", "_3", "_4"];
