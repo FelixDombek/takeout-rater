@@ -3,12 +3,13 @@
 Covers:
 - load_clip_embeddings_with_relpaths DB query
 - build_embedding_map with small synthetic data
-- GET /api/clip/embedding-map endpoint (empty, with data, cache, refresh)
+- /api/clip/embedding-map endpoints (background build, progress, cancel)
 """
 
 from __future__ import annotations
 
 import struct
+import threading
 import time
 from pathlib import Path
 
@@ -131,17 +132,130 @@ class TestBuildEmbeddingMap:
 # ---------------------------------------------------------------------------
 
 
+def _fake_map(total: int = 1, **params) -> dict:
+    params = {"clustering_method": "kmeans", "max_clusters": 24} | params
+    points = [
+        {"asset_id": i + 1, "x": float(i), "y": 0.0, "z": 0.0, "cluster_id": 0, "relpath": "a.jpg"}
+        for i in range(total)
+    ]
+    return {"points": points, "clusters": [], "total": total, "params": params}
+
+
+def _wait_until_idle(client: TestClient, timeout: float = 10.0) -> dict:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        state = client.get("/api/clip/embedding-map/progress").json()
+        if not state["active"]:
+            return state
+        time.sleep(0.01)
+    raise AssertionError("map build did not finish")
+
+
+class _HeldBuild:
+    """Replaces build_embedding_map with one that waits at the layout step."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.running = threading.Event()
+        self.release = threading.Event()
+        monkeypatch.setattr("takeout_rater.api.clip_routes.build_embedding_map", self._build)
+
+    def _build(self, rows, progress, clustering_method, max_clusters) -> dict:
+        progress.begin("layout")
+        progress.epoch(1, 200)
+        self.running.set()
+        while not self.release.wait(0.01):
+            progress.epoch(2, 200)
+        return _fake_map(clustering_method=clustering_method, max_clusters=max_clusters)
+
+
 class TestEmbeddingMapEndpoint:
-    def test_empty_returns_zero_total(self, client_with_db: TestClient) -> None:
-        r = client_with_db.get("/api/clip/embedding-map")
-        assert r.status_code == 200
-        data = r.json()
-        assert data["total"] == 0
-        assert data["points"] == []
-        assert data["clusters"] == []
+    def test_empty_library(self, client_with_db: TestClient) -> None:
+        assert client_with_db.get("/api/clip/embedding-map").status_code == 404
+        assert client_with_db.post("/api/clip/embedding-map/build").status_code == 202
+        state = _wait_until_idle(client_with_db)
+        assert state["error"] is None
+        assert state["has_result"] is True
+        data = client_with_db.get("/api/clip/embedding-map").json()
+        assert (data["total"], data["points"], data["clusters"]) == (0, [], [])
 
     def test_no_library_returns_503(self) -> None:
-        app = create_app(None, None)
-        client = TestClient(app, follow_redirects=False)
-        r = client.get("/api/clip/embedding-map")
-        assert r.status_code == 503
+        client = TestClient(create_app(None, None), follow_redirects=False)
+        assert client.get("/api/clip/embedding-map").status_code == 503
+        assert client.post("/api/clip/embedding-map/build").status_code == 503
+
+    def test_progress_before_any_build(self, client_with_db: TestClient) -> None:
+        state = client_with_db.get("/api/clip/embedding-map/progress").json()
+        assert state["active"] is False
+        assert state["has_result"] is False
+
+    def test_build_runs_without_a_waiting_request(
+        self, client_with_db: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        held = _HeldBuild(monkeypatch)
+        body = {"clustering_method": "hdbscan", "max_clusters": 7}
+        assert client_with_db.post("/api/clip/embedding-map/build", json=body).status_code == 202
+        assert held.running.wait(5)
+
+        # Any later page load sees the running build.
+        state = client_with_db.get("/api/clip/embedding-map/progress").json()
+        assert state["active"] is True
+        assert "Arranging photos" in state["message"]
+        assert state["eta_seconds"] is not None
+        assert client_with_db.post("/api/clip/embedding-map/build").status_code == 409
+
+        held.release.set()
+        assert _wait_until_idle(client_with_db)["has_result"] is True
+        assert client_with_db.get("/api/clip/embedding-map").json()["params"] == body
+
+    def test_cancel_keeps_previous_map(
+        self, client_with_db: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        assert client_with_db.post("/api/clip/embedding-map/cancel").status_code == 404
+        previous = _fake_map()
+        client_with_db.app.state.clip_embedding_map = previous
+        held = _HeldBuild(monkeypatch)
+        client_with_db.post("/api/clip/embedding-map/build")
+        assert held.running.wait(5)
+        assert client_with_db.post("/api/clip/embedding-map/cancel").status_code == 200
+        state = _wait_until_idle(client_with_db)
+        assert state["cancelled"] is True
+        assert state["error"] is None
+        assert client_with_db.app.state.clip_embedding_map is previous
+
+    def test_failure_is_reported(
+        self, client_with_db: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def _fail(*_args, **_kwargs):
+            raise RuntimeError("out of memory")
+
+        monkeypatch.setattr("takeout_rater.api.clip_routes.build_embedding_map", _fail)
+        client_with_db.post("/api/clip/embedding-map/build")
+        assert _wait_until_idle(client_with_db)["error"] == "out of memory"
+
+    def test_library_change_drops_map_and_late_result(
+        self, client_with_db: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from takeout_rater.api.jobs import cancel_all_jobs
+
+        app = client_with_db.app
+        app.state.clip_embedding_map = _fake_map()
+        # A build that only stops after the library was already replaced.
+        running, release = threading.Event(), threading.Event()
+
+        def _slow(*_args, **_kwargs) -> dict:
+            running.set()
+            release.wait(5)
+            return _fake_map()
+
+        monkeypatch.setattr("takeout_rater.api.clip_routes.build_embedding_map", _slow)
+        client_with_db.post("/api/clip/embedding-map/build")
+        assert running.wait(5)
+        job = app.state.jobs["embedding_map"]
+        assert cancel_all_jobs(app, wait_seconds=0) == ["embedding_map"]
+        assert app.state.clip_embedding_map is None
+        release.set()
+        deadline = time.monotonic() + 5
+        while job.running and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not job.running
+        assert app.state.clip_embedding_map is None

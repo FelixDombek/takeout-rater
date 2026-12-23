@@ -12,27 +12,55 @@ Endpoints
 GET  /api/clip/tags              – list all user-defined tags
 POST /api/clip/tags              – add a new user-defined tag
 DELETE /api/clip/tags/{term}     – remove a user-defined tag
-GET  /api/clip/embedding-map     – compute/return 3-D UMAP projection + clusters
+POST /api/clip/embedding-map/build    – start building the 3-D map in the background
+POST /api/clip/embedding-map/cancel   – cancel the running build
+GET  /api/clip/embedding-map/progress – step, fraction and remaining time of the build
+GET  /api/clip/embedding-map          – the most recently built map
 """
 
 from __future__ import annotations
 
+import logging
 import sqlite3
+import threading
 from collections.abc import Generator
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from takeout_rater.api.jobs import (
+    JobProgress,
+    _configured_thumbs_dir,
+    _get_jobs,
+    _open_worker_conn,
+    _require_db,
+)
+from takeout_rater.clustering.embedding_map import build_embedding_map, recluster_embedding_map
+from takeout_rater.clustering.embedding_map_progress import (
+    CLUSTER_ONLY,
+    FULL_BUILD,
+    STAGE_LOAD,
+    BuildCancelled,
+    BuildProgress,
+    load_timings,
+    save_timings,
+)
 from takeout_rater.db.queries import (
     delete_clip_user_tag,
     insert_clip_user_tag,
+    list_clip_embedding_asset_ids,
     list_clip_user_tags,
     load_clip_embeddings_with_relpaths,
 )
 
 router = APIRouter()
+_log = logging.getLogger(__name__)
+
+_JOB_TYPE = "embedding_map"
+_TIMINGS_FILENAME = "embedding-map-timings.json"
+_build_lock = threading.Lock()
 
 
 def _get_conn(request: Request) -> Generator[sqlite3.Connection, None, None]:
@@ -115,57 +143,158 @@ def remove_tag(
     return JSONResponse({"tags": tags})
 
 
+class _BuildMapRequest(BaseModel):
+    clustering_method: Literal["kmeans", "hdbscan"] = "kmeans"
+    max_clusters: int = Field(24, ge=1, le=200)
+
+
+@router.post("/api/clip/embedding-map/build", status_code=202)
+def start_embedding_map_build(
+    request: Request, body: _BuildMapRequest | None = None
+) -> JSONResponse:
+    """Start building the 3-D embedding map in the background.
+
+    The build belongs to the server, not to the page that asked for it: any
+    page can follow it with ``GET /api/clip/embedding-map/progress`` and fetch
+    the result from ``GET /api/clip/embedding-map`` when it is done.
+
+    When the photos are the same as in the current map, only the clustering is
+    redone.  The current map stays available until the new one is ready, also
+    when the build fails or is cancelled.
+
+    Returns ``409`` if a build is already running.
+    """
+    _require_db(request)
+    app = request.app
+    body = body or _BuildMapRequest()
+    with _build_lock:
+        jobs = _get_jobs(app)
+        existing = jobs.get(_JOB_TYPE)
+        if existing is not None and existing.running:
+            raise HTTPException(status_code=409, detail="The map is already being built.")
+        job = JobProgress(job_type=_JOB_TYPE, running=True, message="Starting…")
+        app.state.clip_map_progress = None
+        jobs[_JOB_TYPE] = job
+
+    timings_path = _configured_thumbs_dir(app).parent / _TIMINGS_FILENAME
+    previous = getattr(app.state, "clip_embedding_map", None)
+
+    def _is_current() -> bool:
+        # False once another library was loaded, which replaces the job table.
+        return _get_jobs(app).get(_JOB_TYPE) is job
+
+    def _worker() -> None:
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = _open_worker_conn(app)
+            asset_ids = list_clip_embedding_asset_ids(conn)
+            same_photos = previous is not None and asset_ids == [
+                p["asset_id"] for p in previous["points"]
+            ]
+            progress = BuildProgress(
+                CLUSTER_ONLY if same_photos else FULL_BUILD,
+                n=len(asset_ids),
+                clustering_method=body.clustering_method,
+                timings=load_timings(timings_path),
+                should_cancel=job.cancel_event.is_set,
+            )
+            if _is_current():
+                app.state.clip_map_progress = progress
+
+            if same_photos:
+                result = recluster_embedding_map(
+                    previous, progress, body.clustering_method, body.max_clusters
+                )
+            else:
+                progress.begin(STAGE_LOAD)
+                rows = load_clip_embeddings_with_relpaths(conn)
+                result = build_embedding_map(
+                    rows, progress, body.clustering_method, body.max_clusters
+                )
+            if job.cancel_event.is_set():
+                raise BuildCancelled
+            timings = progress.finish()
+            if asset_ids:
+                save_timings(timings_path, timings)
+            if _is_current():
+                app.state.clip_embedding_map = result
+            job.processed = job.total = result["total"]
+            job.message = f"Mapped {result['total']:,} photos."
+        except BuildCancelled:
+            job.message = "Cancelled."
+        except Exception as exc:  # noqa: BLE001
+            _log.exception("Embedding map build failed")
+            job.error = str(exc) or type(exc).__name__
+            job.message = f"Error: {job.error}"
+        finally:
+            if conn is not None:
+                conn.close()
+            job.done = True
+            job.running = False
+
+    threading.Thread(target=_worker, daemon=True, name="takeout-rater-embedding-map").start()
+    return JSONResponse({"status": "started"}, status_code=202)
+
+
+@router.post("/api/clip/embedding-map/cancel")
+def cancel_embedding_map_build(request: Request) -> JSONResponse:
+    """Request cancellation of the running build.
+
+    Takes effect at the next step or UMAP epoch.  Returns ``404`` when no
+    build is running.
+    """
+    job = _get_jobs(request.app).get(_JOB_TYPE)
+    if job is None or not job.running:
+        raise HTTPException(status_code=404, detail="The map is not being built.")
+    job.cancel_event.set()
+    return JSONResponse({"status": "cancelling"})
+
+
 @router.get("/api/clip/embedding-map/progress")
 def get_embedding_map_progress(request: Request) -> JSONResponse:
-    """Return the progress of the current or most-recent embedding-map build.
+    """Return the state of the current or most recent map build.
 
-    Intended to be polled by the frontend while ``/api/clip/embedding-map`` is
-    computing.  Safe to call at any time; returns a no-op response when no
-    build has been triggered yet.
+    Safe to call at any time.  Returns JSON::
 
-    Returns JSON::
+        {"active": true, "cancelled": false, "error": null,
+         "message": "...", "fraction": 0.0..1.0,
+         "elapsed_seconds": 12.3, "eta_seconds": 45.6 or null,
+         "has_result": false}
 
-        {"fraction": 0.0..1.0, "message": "...", "active": true|false}
-
-    ``active`` is ``true`` only while a build is in progress; it becomes
-    ``false`` once the build finishes (or if no build has ever started).
+    ``has_result`` tells whether ``GET /api/clip/embedding-map`` has a map to
+    return, which can be the one from an earlier build.
     """
-    progress = getattr(request.app.state, "clip_map_progress", None)
-    if progress is None:
-        return JSONResponse({"fraction": 0.0, "message": "", "active": False})
-    return JSONResponse(progress)
+    job = _get_jobs(request.app).get(_JOB_TYPE)
+    state: dict[str, object] = {
+        "active": False,
+        "cancelled": False,
+        "error": None,
+        "message": "",
+        "fraction": 0.0,
+        "elapsed_seconds": 0.0,
+        "eta_seconds": None,
+    }
+    if job is not None:
+        state |= {
+            "active": job.running,
+            "cancelled": job.cancel_event.is_set(),
+            "error": job.error,
+            "message": job.message,
+        }
+        progress: BuildProgress | None = getattr(request.app.state, "clip_map_progress", None)
+        if job.running and progress is not None:
+            state |= progress.snapshot()
+    state["has_result"] = getattr(request.app.state, "clip_embedding_map", None) is not None
+    return JSONResponse(state)
 
 
 @router.get("/api/clip/embedding-map")
-def get_embedding_map(
-    request: Request,
-    refresh: bool = False,
-    clustering_method: Literal["kmeans", "hdbscan"] = "kmeans",
-    max_clusters: int = Query(24, ge=1, le=200),
-    conn: sqlite3.Connection = Depends(_get_conn),  # noqa: B008
-) -> JSONResponse:
-    """Return a 3-D UMAP projection of all stored CLIP embeddings.
+def get_embedding_map(request: Request) -> JSONResponse:
+    """Return the most recently built 3-D map of all stored CLIP embeddings.
 
-    The pipeline is:
-    1. **StandardScaler** – per-dimension normalisation.
-    2. **PCA** – reduce 768 → 50 components to remove noise.
-    3. **UMAP** – project 50 → 3 dimensions (``metric="cosine"``).
-    4. **Clustering** – cluster the 3-D points with K-Means or HDBSCAN.
-    5. **Representative** – for each cluster, the asset closest to its
-       centroid is selected as the preview thumbnail.
-
-    The result is cached in ``app.state.clip_embedding_map`` and reused on
-    subsequent calls unless ``refresh=true`` is passed.
-
-    Query parameters
-    ----------------
-    refresh : bool
-        Pass ``true`` to force recomputation (e.g. after new embeddings have
-        been added).
-    clustering_method : "kmeans" | "hdbscan"
-        Algorithm used to group the 3-D points for colouring.
-    max_clusters : int
-        Maximum number of non-noise clusters to show.
+    The map is kept in memory until the library or its embeddings change.
+    Returns ``404`` when none has been built yet; start one with
+    ``POST /api/clip/embedding-map/build``.
 
     Returns
     -------
@@ -188,44 +317,8 @@ def get_embedding_map(
             }
         }
     """
-    params = {
-        "clustering_method": clustering_method,
-        "max_clusters": max_clusters,
-    }
-
-    # Return cached result when available and refresh not requested.
-    cached = getattr(request.app.state, "clip_embedding_map", None)
-    if cached is not None and not refresh and cached.get("params") == params:
-        return JSONResponse(cached)
-
-    # Initialise progress state visible to the polling endpoint.
-    app_state = request.app.state
-    app_state.clip_map_progress = {
-        "fraction": 0.0,
-        "message": "Loading embeddings from database…",
-        "active": True,
-    }
-
-    def _progress(fraction: float, message: str) -> None:
-        app_state.clip_map_progress = {
-            "fraction": fraction,
-            "message": message,
-            "active": True,
-        }
-
-    rows = load_clip_embeddings_with_relpaths(conn)
-    if not rows:
-        app_state.clip_map_progress = {"fraction": 1.0, "message": "", "active": False}
-        return JSONResponse({"points": [], "clusters": [], "total": 0, "params": params})
-
-    from takeout_rater.clustering.embedding_map import build_embedding_map
-
-    result = build_embedding_map(
-        rows,
-        progress_callback=_progress,
-        clustering_method=clustering_method,
-        max_clusters=max_clusters,
-    )
-    app_state.clip_map_progress = {"fraction": 1.0, "message": "Done", "active": False}
-    app_state.clip_embedding_map = result
+    _require_db(request)
+    result = getattr(request.app.state, "clip_embedding_map", None)
+    if result is None:
+        raise HTTPException(status_code=404, detail="The map has not been built yet.")
     return JSONResponse(result)

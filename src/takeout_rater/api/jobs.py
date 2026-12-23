@@ -65,6 +65,7 @@ _JOB_TYPES = (
     "ocr",
     "trips",
     "smart_albums",
+    "embedding_map",
 )
 
 
@@ -168,6 +169,8 @@ def cancel_all_jobs(app: object, wait_seconds: float = 5.0) -> list[str]:
     detached.extend(p for p in running if p.running)
     app.state.detached_jobs = detached  # type: ignore[union-attr]
     app.state.jobs = {}  # type: ignore[union-attr]
+    # The CLIP page shows the last map on load; it must not be the old library's.
+    app.state.clip_embedding_map = None  # type: ignore[union-attr]
     return [p.job_type for p in running]
 
 
