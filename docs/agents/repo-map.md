@@ -54,6 +54,8 @@ takeout-rater/
 | `indexing/sidecar.py` | `parse_sidecar()` — parse `*.supplemental-metadata.json` → `SidecarData` |
 | `indexing/thumbnailer.py` | `generate_thumbnail()` — 512 px JPEG thumbnail cache |
 | `indexing/run.py` | `run_index()` — main indexing pipeline with progress tracking |
+| `indexing/hashing.py` | `sha1_files()` — SHA-1 of photo files, by which Immich identifies photos |
+| `export/immich_scores.py` | `send_scores()` — send scores to the Immich add-on in `/immich-addon` (own README) |
 | **Database** | |
 | `db/schema.py` | Migration runner (`migrate()`), `CURRENT_SCHEMA_VERSION = 6` |
 | `db/connection.py` | `open_library_db()` — open / create the library database |

@@ -24,6 +24,8 @@ POST /api/jobs/rescan/start      – start library rescan (update indexer_versio
 POST /api/jobs/rescan/cancel     – cancel the running library rescan
 POST /api/jobs/trips/start       – (re-)detect trips and events
 POST /api/jobs/smart_albums/start – (re-)suggest smart albums from CLIP clusters
+POST /api/jobs/send_immich_scores/start  – send scores to Immich
+POST /api/jobs/send_immich_scores/cancel – cancel the running send
 """
 
 from __future__ import annotations
@@ -61,6 +63,7 @@ _JOB_TYPES = (
     "detect_faces",
     "cluster_faces",
     "import_immich_faces",
+    "send_immich_scores",
     "geocode",
     "ocr",
     "trips",
@@ -2272,6 +2275,100 @@ def cancel_import_immich_faces_job(request: Request) -> JSONResponse:
     p = _get_jobs(request.app).get("import_immich_faces")
     if p is None or not p.running:
         raise HTTPException(status_code=404, detail="No Immich import is currently running.")
+    p.cancel_event.set()
+    return JSONResponse({"status": "cancelling"})
+
+
+# ---------------------------------------------------------------------------
+# POST /api/jobs/send_immich_scores/start
+# ---------------------------------------------------------------------------
+
+
+class _SendImmichScoresBody(BaseModel):
+    server_url: str
+    api_key: str
+
+
+@router.post("/api/jobs/send_immich_scores/start")
+def start_send_immich_scores_job(request: Request, body: _SendImmichScoresBody) -> JSONResponse:
+    """Send all scores to an Immich server that runs the takeout-rater add-on.
+
+    The API key is only used for this job and not stored; see
+    :mod:`takeout_rater.export.immich_scores`.
+
+    Returns ``400`` for an unusable address or key and ``409`` if a send is
+    already running.
+    """
+    from takeout_rater.export.immich_scores import ImmichClient, ImmichSendError, send_scores
+    from takeout_rater.scoring.scorers.registry import list_specs
+
+    photos_root = _require_photos_root(request)
+    jobs = _get_jobs(request.app)
+    existing = jobs.get("send_immich_scores")
+    if existing is not None and existing.running:
+        raise HTTPException(status_code=409, detail="Scores are already being sent.")
+    try:
+        client = ImmichClient(body.server_url, body.api_key)
+    except ImmichSendError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    progress = JobProgress(
+        job_type="send_immich_scores", running=True, message="Connecting to Immich…"
+    )
+    jobs["send_immich_scores"] = progress
+
+    def _worker() -> None:
+        worker_conn = None
+
+        def _cb(processed: int, total: int, current: str) -> None:
+            progress.processed = processed
+            progress.total = total
+            progress.current_item = current
+            progress.message = f"Sending scores… {processed:,} / {total:,} photos"
+
+        try:
+            worker_conn = _open_worker_conn(request.app)
+            result = send_scores(
+                worker_conn,
+                photos_root,
+                client,
+                list_specs(),
+                on_progress=_cb,
+                should_cancel=progress.cancel_event.is_set,
+            )
+            progress.message = (
+                f"{'Cancelled' if result.cancelled else 'Done'} — Immich now has"
+                f" {result.metrics} score(s) for {result.matched:,} photo(s)."
+            )
+            missing = result.processed - result.matched - result.unreadable
+            if missing > 0:
+                progress.message += f" {missing:,} photo(s) are not in Immich."
+            if result.unreadable:
+                progress.message += f" {result.unreadable:,} file(s) could not be read."
+        except ImmichSendError as exc:
+            progress.error = str(exc)
+        except Exception as exc:  # noqa: BLE001
+            _log.exception("Sending scores to Immich failed")
+            progress.error = str(exc)
+        finally:
+            if worker_conn is not None:
+                worker_conn.close()
+            if progress.error:
+                progress.message = f"Error: {progress.error}"
+            progress.current_item = ""
+            progress.running = False
+            progress.done = True
+
+    threading.Thread(target=_worker, daemon=True, name="takeout-rater-send-immich").start()
+    return JSONResponse({"status": "started"})
+
+
+@router.post("/api/jobs/send_immich_scores/cancel")
+def cancel_send_immich_scores_job(request: Request) -> JSONResponse:
+    """Request cancellation of the running send (``404`` if none is running)."""
+    p = _get_jobs(request.app).get("send_immich_scores")
+    if p is None or not p.running:
+        raise HTTPException(status_code=404, detail="No scores are being sent.")
     p.cancel_event.set()
     return JSONResponse({"status": "cancelling"})
 
