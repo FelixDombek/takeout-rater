@@ -2404,6 +2404,16 @@ def get_clip_embeddings_for_assets(
     return out
 
 
+def list_clip_embedding_asset_ids(conn: sqlite3.Connection) -> list[int]:
+    """Return the ids :func:`load_clip_embeddings_with_relpaths` would load, in order."""
+    rows = conn.execute(
+        "SELECT ce.asset_id FROM clip_embeddings ce"
+        " JOIN assets a ON a.id = ce.asset_id"
+        " ORDER BY ce.asset_id"
+    )
+    return [row[0] for row in rows]
+
+
 def load_clip_embeddings_with_relpaths(
     conn: sqlite3.Connection,
 ) -> list[tuple[int, bytes, str]]:

@@ -168,6 +168,7 @@
     border-radius: 3px;
     margin-bottom: 0.3rem;
   }
+  .viz-controls .btn:disabled { opacity: 0.55; cursor: default; }
   /* Loading / empty state */
   #viz-overlay {
     position: absolute;
@@ -195,6 +196,8 @@
     border-radius: 4px;
     transition: width 0.4s ease;
   }
+  #viz-overlay.over-map { background: rgba(13,13,26,0.72); }
+  #viz-overlay .viz-progress-times { font-size: 0.8rem; color: #999; }
 
   /* Cluster legend */
   #viz-legend {
@@ -247,7 +250,8 @@
       3-D projection of all image embeddings computed with UMAP (via PCA → UMAP).
       Visually similar images cluster together. <strong>Drag</strong> to rotate,
       <strong>scroll</strong> to zoom, <strong>right-drag</strong> to pan.
-      Click any point to open that photo.
+      Click any point to open that photo. The map is built in the background, so you can
+      leave this page meanwhile.
     </p>
     <div class="viz-controls">
       <label class="viz-control" for="viz-method">
@@ -263,7 +267,8 @@
                value="{{ max_clusters_default|default(24) }}"
                data-default-max-clusters="{{ max_clusters_default|default(24) }}">
       </label>
-      <button class="btn btn-primary" id="btn-build-viz" onclick="loadViz(true)">Build / Refresh</button>
+      <button class="btn btn-primary" id="btn-build-viz" onclick="buildViz()">Build / Refresh</button>
+      <button class="btn" id="btn-cancel-viz" onclick="cancelViz()" style="display:none">Cancel</button>
       <span class="viz-info" id="viz-info-text"></span>
     </div>
     <div id="viz-canvas-wrap">
@@ -543,46 +548,6 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     if (el) el.style.display = 'none';
   }
 
-  var _elapsedTimer = null;
-  function startElapsedTimer() {
-    stopElapsedTimer();
-    var startTime = Date.now();
-    _elapsedTimer = setInterval(function () {
-      var elapsed = Math.round((Date.now() - startTime) / 1000);
-      var el = document.getElementById('viz-elapsed');
-      if (el) el.textContent = elapsed + 's';
-    }, 1000);
-  }
-  function stopElapsedTimer() {
-    if (_elapsedTimer !== null) {
-      clearInterval(_elapsedTimer);
-      _elapsedTimer = null;
-    }
-  }
-
-  var _progressPollTimer = null;
-  function startProgressPoll() {
-    stopProgressPoll();
-    _progressPollTimer = setInterval(function () {
-      fetch('/api/clip/embedding-map/progress')
-        .then(function (r) { return r.json(); })
-        .then(function (p) {
-          var fill = document.getElementById('viz-progress-fill');
-          var msg  = document.getElementById('viz-progress-msg');
-          if (fill) fill.style.width = (p.fraction * 100).toFixed(1) + '%';
-          if (msg && p.message) msg.textContent = p.message;
-          if (!p.active) stopProgressPoll();
-        })
-        .catch(function () {});
-    }, 1000);
-  }
-  function stopProgressPoll() {
-    if (_progressPollTimer !== null) {
-      clearInterval(_progressPollTimer);
-      _progressPollTimer = null;
-    }
-  }
-
   function getVizParams() {
     var methodEl = document.getElementById('viz-method');
     var maxEl = document.getElementById('viz-max-clusters');
@@ -597,69 +562,154 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     };
   }
 
-  // ── Main entry point ─────────────────────────────────────────────────────
-  window.loadViz = function(forceRefresh) {
-    var btn = document.getElementById('btn-build-viz');
-    var info = document.getElementById('viz-info-text');
-    if (btn) btn.disabled = true;
-    if (info) info.textContent = '';
+  // ── Build progress ───────────────────────────────────────────────────────
+  // The build runs on the server. This page only follows it, so it can be left
+  // and reopened (or opened twice) at any time.
+  var POLL_MS = 1000;
+  var EMPTY_HINT = '<span>Click <strong>Build / Refresh</strong> to generate the visualization.</span>';
+  var following = false;
 
-    showOverlay(
-      '<div class="viz-progress-bar-wrap"><div class="viz-progress-bar" id="viz-progress-fill"></div></div>' +
-      '<span id="viz-progress-msg">Loading embeddings from database\u2026</span>' +
-      '<span style="font-size:0.75rem;color:#777">Elapsed: <span id="viz-elapsed">0s</span></span>'
-    );
-    startElapsedTimer();
-    startProgressPoll();
-    console.log('loading embeddings');
-    if (!initialized) {
-      console.log('initializing three.js');
-      initThree();
-      console.log('initializing raycaster');
-      initRaycaster();
-      console.log('initializing point cloud');
+  function setBuilding(active) {
+    document.getElementById('btn-build-viz').disabled = active;
+    var cancel = document.getElementById('btn-cancel-viz');
+    cancel.style.display = active ? '' : 'none';
+    if (!active) cancel.disabled = false;
+  }
+
+  function setInfo(text) {
+    document.getElementById('viz-info-text').textContent = text;
+  }
+
+  function hasPoints() {
+    return !!(vizData && vizData.total);
+  }
+
+  function formatEta(seconds) {
+    if (seconds < 5) return 'a few seconds left';
+    // The estimate is not accurate to the second; don't suggest that it is.
+    var step = seconds < 60 ? 5 : seconds < 600 ? 10 : 60;
+    return 'about ' + formatJobEta(Math.round(seconds / step) * step) + ' left';
+  }
+
+  function renderProgress(p) {
+    if (!document.getElementById('viz-progress-fill')) {
+      showOverlay(
+        '<div class="viz-progress-bar-wrap"><div class="viz-progress-bar" id="viz-progress-fill"></div></div>' +
+        '<span id="viz-progress-msg"></span>' +
+        '<span class="viz-progress-times" id="viz-progress-times"></span>'
+      );
     }
+    document.getElementById('viz-overlay').classList.toggle('over-map', hasPoints());
+    document.getElementById('viz-progress-fill').style.width = (p.fraction * 100).toFixed(1) + '%';
+    document.getElementById('viz-progress-msg').textContent =
+      p.cancelled ? 'Cancelling after the current step\u2026' : p.message;
+    var times = formatJobEta(Math.round(p.elapsed_seconds)) + ' elapsed';
+    if (p.eta_seconds !== null && !p.cancelled) times += ' \u00b7 ' + formatEta(p.eta_seconds);
+    document.getElementById('viz-progress-times').textContent = times;
+  }
 
-    var params = getVizParams();
-    var qs = new URLSearchParams({
-      clustering_method: params.method,
-      max_clusters: String(params.maxClusters)
+  function fetchProgress() {
+    return fetch('/api/clip/embedding-map/progress').then(function(r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
     });
-    if (forceRefresh) qs.set('refresh', 'true');
-    var url = '/api/clip/embedding-map?' + qs.toString();
-    fetch(url)
+  }
+
+  function followBuild() {
+    if (following) return;
+    following = true;
+    setBuilding(true);
+    setInfo('');
+    (function poll() {
+      fetchProgress().then(function(p) {
+        if (p.active) {
+          renderProgress(p);
+          setTimeout(poll, POLL_MS);
+          return;
+        }
+        following = false;
+        setBuilding(false);
+        if (p.error) {
+          showError(p.error);
+        } else if (p.has_result) {
+          loadMap();
+        } else {
+          showOverlay(EMPTY_HINT);
+        }
+      }).catch(function() {
+        // A missed poll says nothing about the build; keep following it.
+        setTimeout(poll, POLL_MS * 3);
+      });
+    })();
+  }
+
+  function showError(message) {
+    showOverlay('<span style="color:#f87171">Error: ' + escHtml(message) + '</span>');
+  }
+
+  function loadMap() {
+    if (!hasPoints()) showOverlay('<span>Loading the map\u2026</span>');
+    return fetch('/api/clip/embedding-map')
       .then(function(r) {
         if (!r.ok) throw new Error('HTTP ' + r.status);
         return r.json();
       })
-      .then(function(data) {
-        stopElapsedTimer();
-        stopProgressPoll();
-        vizData = data;
-        if (!data.total || data.total === 0) {
-          showOverlay('<span>No CLIP embeddings found. Run indexing or rescan first.</span>');
-          if (info) info.textContent = '';
-          if (btn) btn.disabled = false;
-          return;
-        }
-        buildPointCloud(data);
-        buildLegend(data);
-        hideOverlay();
-        if (info) {
-          var methodLabel = params.method === 'hdbscan' ? 'HDBSCAN' : 'K-Means';
-          info.textContent = data.total + ' images · ' + data.clusters.length
-            + ' clusters · ' + methodLabel;
-        }
-        if (btn) btn.disabled = false;
+      .then(showMap)
+      .catch(function(err) { showError(String(err.message || err)); });
+  }
+
+  function showMap(data) {
+    vizData = data;
+    if (!data.total) {
+      showOverlay('<span>No CLIP embeddings found. Run indexing or rescan first.</span>');
+      return;
+    }
+    if (!initialized) {
+      initThree();
+      initRaycaster();
+    }
+    buildPointCloud(data);
+    buildLegend(data);
+    hideOverlay();
+    document.getElementById('viz-method').value = data.params.clustering_method;
+    document.getElementById('viz-max-clusters').value = data.params.max_clusters;
+    setInfo(data.total + ' images · ' + data.clusters.length + ' clusters · '
+      + (data.params.clustering_method === 'hdbscan' ? 'HDBSCAN' : 'K-Means'));
+  }
+
+  window.buildViz = function() {
+    var params = getVizParams();
+    setBuilding(true);
+    fetch('/api/clip/embedding-map/build', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        clustering_method: params.method,
+        max_clusters: params.maxClusters
+      })
+    })
+      .then(function(r) {
+        // 409: already being built, e.g. started from another tab. Follow that one.
+        if (!r.ok && r.status !== 409) throw new Error('HTTP ' + r.status);
+        followBuild();
       })
       .catch(function(err) {
-        stopElapsedTimer();
-        stopProgressPoll();
-        showOverlay('<span style="color:#f87171">Error: ' + escHtml(String(err)) + '</span>');
-        if (btn) btn.disabled = false;
-        if (info) info.textContent = '';
+        setBuilding(false);
+        showError(String(err.message || err));
       });
   };
+
+  window.cancelViz = function() {
+    document.getElementById('btn-cancel-viz').disabled = true;
+    fetch('/api/clip/embedding-map/cancel', { method: 'POST' }).catch(function() {});
+  };
+
+  // On page load: pick up a running build, or show the last map.
+  fetchProgress().then(function(p) {
+    if (p.active) followBuild();
+    else if (p.has_result) loadMap();
+    else if (p.error) showError(p.error);
+  }).catch(function() {});
 
   // ── User tag management ──────────────────────────────────────────────────
 

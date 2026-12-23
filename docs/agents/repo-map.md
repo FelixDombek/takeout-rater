@@ -61,6 +61,8 @@ takeout-rater/
 | `db/migrations/` | Single consolidated schema: `0001_initial_schema.sql` (version 6) |
 | **Clustering** | |
 | `clustering/builder.py` | `build_clusters()` — pHash-based near-duplicate grouping |
+| `clustering/embedding_map.py` | 3-D map of the CLIP embeddings (PCA → UMAP → clusters) shown on the CLIP page |
+| `clustering/embedding_map_progress.py` | Step tracking, remaining-time estimate and cancellation for the map build |
 | `clustering/phash.py` | `compute_dhash()`, `compute_phash_all()` — pHash via dhash algorithm |
 | **API routers** | |
 | `api/assets.py` | Routes: `GET /assets`, `GET /assets/{id}`, `GET /thumbs/{id}`, `GET /api/timeline`, `GET /api/timeline/seek` |

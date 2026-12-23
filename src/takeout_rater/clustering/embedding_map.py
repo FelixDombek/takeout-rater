@@ -34,28 +34,33 @@ JSON:
 from __future__ import annotations
 
 import contextlib
-import io
+import logging
 import math
-import struct
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterator
 from typing import Any
+
+from takeout_rater.clustering.embedding_map_progress import (
+    CLUSTER_ONLY,
+    STAGE_CLUSTER,
+    STAGE_FINALIZE,
+    STAGE_LAYOUT,
+    STAGE_NEIGHBORS,
+    STAGE_REDUCE,
+    BuildProgress,
+)
+
+_log = logging.getLogger(__name__)
 
 _DIM = 768  # ViT-L/14 embedding dimension
 _PCA_COMPONENTS = 50
 _UMAP_COMPONENTS = 3
 _UMAP_METRIC = "cosine"
+_COORD_DECIMALS = 4
 _MIN_UMAP_N = 15  # UMAP needs at least this many samples to be meaningful
 _MIN_CLUSTERS = 2  # always create at least 2 clusters when n ≥ 2
 _DEFAULT_MAX_CLUSTERS = 24  # cap to keep the legend readable
 _CLUSTERING_METHODS = {"kmeans", "hdbscan"}
-
-# Progress fractions at the end of each stage (cumulative).
-_FRAC_LOADED = 0.03
-_FRAC_SCALED = 0.07
-_FRAC_PCA = 0.15
-_FRAC_UMAP = 0.90  # epoch-level sub-progress fills _FRAC_PCA → _FRAC_UMAP
-_FRAC_CLUSTERING = 0.96
-_FRAC_DONE = 1.00
 
 
 def _n_clusters(n: int, max_clusters: int = _DEFAULT_MAX_CLUSTERS) -> int:
@@ -168,78 +173,153 @@ def _cluster_coords(
 
 
 @contextlib.contextmanager
-def _track_umap_epochs(
-    on_progress: Callable[[float, str], None],
-    base: float,
-    scale: float,
-):
-    """Temporarily replace ``umap.umap_.trange`` with an epoch-tracking version.
+def _track_umap_epochs(on_epoch: Callable[[int, int], None]) -> Iterator[None]:
+    """Call *on_epoch* with ``(done, total)`` after every UMAP layout epoch.
 
-    While the context is active, every tqdm ``update()`` call inside the UMAP
-    epoch loop forwards a fractional progress value to *on_progress* so the
-    caller can report per-epoch progress to the UI.  Output is redirected to a
-    ``StringIO`` sink so nothing is printed to the server console.
+    UMAP has no progress callback.  Its epoch loops iterate over
+    ``tqdm(range(n_epochs))``, so while the context is active that name is
+    replaced in the module holding the loops (``umap.layouts``).  An exception
+    raised by *on_epoch* aborts the layout, which is how a build is cancelled.
 
-    The patch is applied to the ``umap.umap_`` module directly.  If the module
-    is not importable the context silently yields without patching.
-
-    .. note::
-        This relies on ``umap-learn`` using ``tqdm.trange`` for its epoch loop
-        (true as of umap-learn 0.5.x).  If a future release changes its
-        progress-reporting mechanism the patch will silently have no effect —
-        the computation still completes correctly, but epoch-level progress
-        will not be reported.
+    Only loops run by the calling thread are tracked.  If a future release
+    drops ``tqdm`` the build still works, just without per-epoch progress.
     """
-    try:
-        import importlib
+    import umap.layouts as layouts
 
-        umap_impl = importlib.import_module("umap.umap_")
-    except ImportError:
+    original = getattr(layouts, "tqdm", None)
+    if original is None:
+        _log.warning("umap.layouts no longer uses tqdm; epoch progress is unavailable")
         yield
         return
 
-    orig_tqdm = getattr(umap_impl, "tqdm", None)
-    orig_trange = getattr(umap_impl, "trange", None)
-    if orig_tqdm is None:
-        yield
-        return
+    owner = threading.get_ident()
 
-    _sink = io.StringIO()
+    def _tracking_tqdm(iterable: Any = None, *args: Any, **kwargs: Any) -> Any:
+        if iterable is None or threading.get_ident() != owner:
+            return original(iterable, *args, **kwargs)
 
-    class _TrackingTqdm(orig_tqdm):  # type: ignore[valid-type]
-        def update(self, n: int = 1) -> bool | None:
-            result = super().update(n)
-            if self.total and self.total > 0:
-                on_progress(
-                    base + scale * min(1.0, self.n / self.total),
-                    f"UMAP projection – epoch {self.n}/{self.total}",
-                )
-            return result
+        def _epochs() -> Iterator[Any]:
+            total = len(iterable)
+            for done, item in enumerate(iterable, start=1):
+                yield item
+                on_epoch(done, total)
 
-    def _tracking_trange(*args: Any, **kwargs: Any) -> _TrackingTqdm:
-        kwargs.pop("disable", None)  # force-enable so update() fires
-        kwargs["file"] = _sink  # discard bar text output
-        return _TrackingTqdm(range(*args), **kwargs)
+        return _epochs()
 
-    def _tracking_tqdm(iterable: Any = None, *args: Any, **kwargs: Any) -> _TrackingTqdm:
-        kwargs.pop("disable", None)
-        kwargs["file"] = _sink
-        return _TrackingTqdm(iterable, *args, **kwargs)
-
-    umap_impl.tqdm = _tracking_tqdm
-    if orig_trange is not None:
-        umap_impl.trange = _tracking_trange
+    layouts.tqdm = _tracking_tqdm
     try:
         yield
     finally:
-        umap_impl.tqdm = orig_tqdm
-        if orig_trange is not None:
-            umap_impl.trange = orig_trange
+        layouts.tqdm = original
+
+
+def _empty_map(params: dict[str, Any]) -> dict[str, Any]:
+    return {"points": [], "clusters": [], "total": 0, "params": params}
+
+
+def _check_params(clustering_method: str, max_clusters: int) -> dict[str, Any]:
+    if clustering_method not in _CLUSTERING_METHODS:
+        raise ValueError(f"Unsupported clustering method: {clustering_method}")
+    if max_clusters < 1:
+        raise ValueError("max_clusters must be at least 1")
+    return {"clustering_method": clustering_method, "max_clusters": max_clusters}
+
+
+def _project(mat: Any, progress: BuildProgress) -> Any:
+    """Project the ``(N, 768)`` embedding matrix to ``(N, 3)`` coordinates."""
+    import numpy as np
+    from sklearn.decomposition import PCA
+    from sklearn.preprocessing import StandardScaler
+
+    n = mat.shape[0]
+    progress.begin(STAGE_REDUCE)
+    mat_scaled = StandardScaler().fit_transform(mat)
+    pca_components = min(_PCA_COMPONENTS, n - 1, mat_scaled.shape[1])
+    if pca_components < 1:
+        mat_pca = np.zeros((n, 1), dtype=float)
+    else:
+        mat_pca = PCA(n_components=pca_components, random_state=42).fit_transform(mat_scaled)
+
+    progress.begin(STAGE_NEIGHBORS)
+    if n >= _MIN_UMAP_N:
+        import umap
+
+        reducer = umap.UMAP(
+            n_components=_UMAP_COMPONENTS,
+            metric=_UMAP_METRIC,
+            n_neighbors=min(15, n - 1),
+            min_dist=0.1,
+            random_state=42,
+        )
+
+        def _on_epoch(done: int, total: int) -> None:
+            if done == 1:
+                progress.begin(STAGE_LAYOUT)
+            progress.epoch(done, total)
+
+        with _track_umap_epochs(_on_epoch):
+            return reducer.fit_transform(mat_pca).astype(float)
+
+    # Too few samples for UMAP: use the leading PCA components, padded to 3.
+    coords = np.zeros((n, _UMAP_COMPONENTS), dtype=float)
+    used = min(_UMAP_COMPONENTS, mat_pca.shape[1])
+    coords[:, :used] = mat_pca[:, :used]
+    return coords
+
+
+def _assemble(
+    asset_ids: list[int],
+    relpaths: list[str],
+    coords: Any,
+    params: dict[str, Any],
+    progress: BuildProgress,
+) -> dict[str, Any]:
+    """Cluster *coords* and build the JSON-ready result."""
+    import numpy as np
+
+    progress.begin(STAGE_CLUSTER)
+    cluster_labels, centroids = _cluster_coords(
+        coords,
+        method=params["clustering_method"],
+        max_clusters=params["max_clusters"],
+    )
+
+    progress.begin(STAGE_FINALIZE)
+    clusters = []
+    for cid in sorted(int(cid) for cid in centroids):
+        indices = np.where(cluster_labels == cid)[0]
+        representative = None
+        if indices.size:
+            # The photo closest to the cluster's centroid represents it.
+            dists = np.linalg.norm(coords[indices] - centroids[cid], axis=1)
+            representative = int(asset_ids[int(indices[np.argmin(dists)])])
+        clusters.append(
+            {
+                "cluster_id": cid,
+                "representative_asset_id": representative,
+                "size": int(indices.size),
+            }
+        )
+
+    points = [
+        {
+            "asset_id": int(asset_id),
+            "x": x,
+            "y": y,
+            "z": z,
+            "cluster_id": label,
+            "relpath": relpath,
+        }
+        for asset_id, relpath, (x, y, z), label in zip(
+            asset_ids, relpaths, coords.tolist(), cluster_labels.tolist(), strict=True
+        )
+    ]
+    return {"points": points, "clusters": clusters, "total": len(points), "params": params}
 
 
 def build_embedding_map(
     rows: list[tuple[int, bytes, str]],
-    progress_callback: Callable[[float, str], None] | None = None,
+    progress: BuildProgress | None = None,
     clustering_method: str = "kmeans",
     max_clusters: int = _DEFAULT_MAX_CLUSTERS,
 ) -> dict[str, Any]:
@@ -249,134 +329,54 @@ def build_embedding_map(
         rows: List of ``(asset_id, embedding_blob, relpath)`` tuples as
             returned by
             :func:`takeout_rater.db.queries.load_clip_embeddings_with_relpaths`.
-        progress_callback: Optional callable ``(fraction, message)`` invoked
-            at each pipeline stage.  *fraction* is in ``[0.0, 1.0]``.
-            During the UMAP step it is called once per epoch.
+        progress: Receives the current step and UMAP epoch, and can cancel
+            the build.
         clustering_method: ``"kmeans"`` or ``"hdbscan"``.
         max_clusters: Maximum number of non-noise clusters to show.
 
     Returns:
-        A dict with keys ``"points"``, ``"clusters"``, and ``"total"`` as
-        described in the module docstring.  Returns an empty-result dict when
-        *rows* is empty.
+        A dict with keys ``"points"``, ``"clusters"``, ``"total"`` and
+        ``"params"`` as described in the module docstring.  Returns an
+        empty-result dict when *rows* is empty.
+
+    Raises:
+        BuildCancelled: When *progress* reports a cancel request.
     """
+    params = _check_params(clustering_method, max_clusters)
     if not rows:
-        return {
-            "points": [],
-            "clusters": [],
-            "total": 0,
-            "params": {
-                "clustering_method": clustering_method,
-                "max_clusters": max_clusters,
-            },
-        }
-    if clustering_method not in _CLUSTERING_METHODS:
-        raise ValueError(f"Unsupported clustering method: {clustering_method}")
-    if max_clusters < 1:
-        raise ValueError("max_clusters must be at least 1")
+        return _empty_map(params)
+    if progress is None:
+        progress = BuildProgress(n=len(rows), clustering_method=clustering_method)
 
-    def _cb(frac: float, msg: str) -> None:
-        if progress_callback is not None:
-            progress_callback(frac, msg)
+    from takeout_rater.db.queries import blobs_to_matrix
 
+    mat = blobs_to_matrix([blob for _, blob, _ in rows], dim=_DIM)
+    # Rounded before clustering, so that recluster_embedding_map(), which only
+    # has the rounded coordinates, gives the same clusters as a full build.
+    coords = _project(mat, progress).round(_COORD_DECIMALS)
+    return _assemble([r[0] for r in rows], [r[2] for r in rows], coords, params, progress)
+
+
+def recluster_embedding_map(
+    previous: dict[str, Any],
+    progress: BuildProgress | None = None,
+    clustering_method: str = "kmeans",
+    max_clusters: int = _DEFAULT_MAX_CLUSTERS,
+) -> dict[str, Any]:
+    """Return *previous* with new clusters, keeping its 3-D coordinates.
+
+    Skips PCA and UMAP, which take most of the time and do not depend on the
+    clustering settings.  *previous* is not modified.
+    """
     import numpy as np
-    from sklearn.decomposition import PCA
-    from sklearn.preprocessing import StandardScaler
 
-    n = len(rows)
-    asset_ids = [r[0] for r in rows]
-    relpaths = [r[2] for r in rows]
-
-    # Decode float32 blobs → numpy matrix  (N, 768)
-    mat = np.empty((n, _DIM), dtype=np.float32)
-    for i, (_, blob, _) in enumerate(rows):
-        mat[i] = np.array(struct.unpack(f"{_DIM}f", blob), dtype=np.float32)
-    _cb(_FRAC_LOADED, "Scaling features…")
-
-    # 1. StandardScaler
-    mat_scaled = StandardScaler().fit_transform(mat)
-    _cb(_FRAC_SCALED, f"PCA reduction (768 → {min(_PCA_COMPONENTS, n - 1)})…")
-
-    # 2. PCA
-    pca_components = min(_PCA_COMPONENTS, n - 1, mat_scaled.shape[1])
-    if pca_components < 1:
-        mat_pca = np.zeros((n, 1), dtype=float)
-    else:
-        mat_pca = PCA(n_components=pca_components, random_state=42).fit_transform(mat_scaled)
-    _cb(_FRAC_PCA, "UMAP projection…")
-
-    # 3. UMAP (skip when too few samples — fall back to PCA[:3])
-    if n >= _MIN_UMAP_N:
-        import umap
-
-        n_neighbors = min(15, n - 1)
-        reducer = umap.UMAP(
-            n_components=_UMAP_COMPONENTS,
-            metric=_UMAP_METRIC,
-            n_neighbors=n_neighbors,
-            min_dist=0.1,
-            random_state=42,
-        )
-        with _track_umap_epochs(_cb, base=_FRAC_PCA, scale=_FRAC_UMAP - _FRAC_PCA):
-            coords = reducer.fit_transform(mat_pca).astype(float)
-    else:
-        # Pad PCA output to 3 columns if needed
-        if mat_pca.shape[1] < _UMAP_COMPONENTS:
-            pad = np.zeros((n, _UMAP_COMPONENTS - mat_pca.shape[1]))
-            coords = np.hstack([mat_pca, pad]).astype(float)
-        else:
-            coords = mat_pca[:, :_UMAP_COMPONENTS].astype(float)
-    _cb(_FRAC_UMAP, "Clustering…")
-
-    # 4. Clustering on 3-D coords
-    cluster_labels, centroids = _cluster_coords(
-        coords,
-        method=clustering_method,
-        max_clusters=max_clusters,
+    params = _check_params(clustering_method, max_clusters)
+    old = previous["points"]
+    if not old:
+        return _empty_map(params)
+    if progress is None:
+        progress = BuildProgress(CLUSTER_ONLY, len(old), clustering_method)
+    coords = np.array([(p["x"], p["y"], p["z"]) for p in old], dtype=float)
+    return _assemble(
+        [p["asset_id"] for p in old], [p["relpath"] for p in old], coords, params, progress
     )
-    _cb(_FRAC_CLUSTERING, "Finalizing…")
-
-    # 5. Representative per cluster: asset closest to its centroid
-    representative: dict[int, int] = {}  # cluster_id → index into rows
-    cluster_ids = sorted(int(cid) for cid in centroids)
-    for cid in cluster_ids:
-        mask = cluster_labels == cid
-        if not mask.any():
-            continue
-        indices = np.where(mask)[0]
-        dists = np.linalg.norm(coords[indices] - centroids[cid], axis=1)
-        representative[cid] = int(indices[np.argmin(dists)])
-
-    # Build output
-    points = [
-        {
-            "asset_id": int(asset_ids[i]),
-            "x": round(float(coords[i, 0]), 4),
-            "y": round(float(coords[i, 1]), 4),
-            "z": round(float(coords[i, 2]), 4),
-            "cluster_id": int(cluster_labels[i]),
-            "relpath": relpaths[i],
-        }
-        for i in range(n)
-    ]
-
-    clusters = [
-        {
-            "cluster_id": cid,
-            "representative_asset_id": int(asset_ids[representative[cid]])
-            if cid in representative
-            else None,
-            "size": int((cluster_labels == cid).sum()),
-        }
-        for cid in cluster_ids
-    ]
-
-    return {
-        "points": points,
-        "clusters": clusters,
-        "total": n,
-        "params": {
-            "clustering_method": clustering_method,
-            "max_clusters": max_clusters,
-        },
-    }
