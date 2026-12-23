@@ -127,6 +127,31 @@ class TestBuildEmbeddingMap:
         }
 
 
+class TestHdbscanMemory:
+    @pytest.mark.parametrize(("n", "expected"), [(20, 2), (3000, 15)])
+    def test_neighbour_count_does_not_grow_with_library(
+        self, monkeypatch: pytest.MonkeyPatch, n: int, expected: int
+    ) -> None:
+        """HDBSCAN stores n * min_samples neighbours, so min_samples must stay small."""
+        import numpy as np
+        import sklearn.cluster
+
+        from takeout_rater.clustering.embedding_map import _cluster_coords
+
+        used = []
+        original = sklearn.cluster.HDBSCAN
+
+        def _recording(**kwargs):
+            used.append(kwargs.get("min_samples"))
+            return original(**kwargs)
+
+        monkeypatch.setattr(sklearn.cluster, "HDBSCAN", _recording)
+        coords = np.random.RandomState(0).randn(n, 3)
+        labels, _ = _cluster_coords(coords, "hdbscan", max_clusters=10)
+        assert len(labels) == n
+        assert used == [expected]
+
+
 # ---------------------------------------------------------------------------
 # API endpoint tests
 # ---------------------------------------------------------------------------

@@ -56,7 +56,7 @@ _COSTS = {
     STAGE_NEIGHBORS: (20.0, 1.0),
     STAGE_LAYOUT: (55.0, 1.0),
     "cluster:kmeans": (1.0, 1.0),
-    "cluster:hdbscan": (180.0, 2.2),
+    "cluster:hdbscan": (60.0, 2.0),
     STAGE_FINALIZE: (1.0, 1.0),
 }
 #: UMAP runs 500 epochs up to this many samples and 200 above it.
