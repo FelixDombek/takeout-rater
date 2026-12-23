@@ -53,6 +53,10 @@
   let assets = $state<AssetResponseDto[]>([]);
   let total = $state<number>();
   let nextOffset = $state<number | null>(null);
+  let loadedCount = $state(0);
+  // GalleryViewer and the photo viewer also take photos out of the list themselves, so count instead of tracking calls.
+  // Each one missing here has left the server's results as well, which moves the rest forward.
+  const removedCount = $derived(loadedCount - assets.length);
   let isLoading = $state(true);
   let controller: AbortController | undefined;
 
@@ -105,20 +109,24 @@
     controller?.abort();
     const current = (controller = new AbortController());
     isLoading = true;
+    const removedBefore = removedCount;
     try {
       const result = await searchByScore(search, { offset, size: PAGE_SIZE }, current.signal);
       if (offset === 0) {
         assetMultiSelectManager.clear();
         assets = result.items;
         total = result.total ?? undefined;
+        nextOffset = result.nextOffset;
         lastScrollY = 0;
         window.scrollTo(0, 0);
       } else {
-        // photos deleted since the previous page shift the rest, so skip any that are already here
+        // photos removed during the request may or may not have been in this page: overlap rather than skip some
+        nextOffset = result.nextOffset === null ? null : result.nextOffset - (removedCount - removedBefore);
+        total = total === undefined ? undefined : total - removedCount;
         const known = new Set(assets.map(({ id }) => id));
         assets.push(...result.items.filter(({ id }) => !known.has(id)));
       }
-      nextOffset = result.nextOffset;
+      loadedCount = assets.length;
     } catch (error) {
       if (!current.signal.aborted) {
         nextOffset = null;
@@ -135,18 +143,13 @@
 
   const loadNextPage = () => {
     if (nextOffset !== null && !isLoading) {
-      void load(JSON.parse(searchJson) as RaterSearch, nextOffset);
+      void load(JSON.parse(searchJson) as RaterSearch, Math.max(0, nextOffset - removedCount));
     }
   };
 
   const removeAssets = (ids: string[]) => {
     const removed = new Set(ids);
-    const remaining = assets.filter(({ id }) => !removed.has(id));
-    const count = assets.length - remaining.length;
-    assets = remaining;
-    total = total === undefined ? undefined : total - count;
-    // the server's list got shorter as well
-    nextOffset = nextOffset === null ? null : Math.max(0, nextOffset - count);
+    assets = assets.filter(({ id }) => !removed.has(id));
   };
 
   const onAlbumAddAssets = ({ assetIds }: { assetIds: string[] }) => {
@@ -219,7 +222,7 @@
       <div class="flex h-8 items-center gap-3" aria-live="polite">
         {#if total !== undefined}
           <Text size="small" color="muted" data-testid="rater-total">
-            {$t('items_count', { values: { count: total } })}
+            {$t('items_count', { values: { count: total - removedCount } })}
           </Text>
         {/if}
         {#if isLoading && assets.length > 0}
