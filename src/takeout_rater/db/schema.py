@@ -9,7 +9,7 @@ from pathlib import Path
 _MIGRATIONS_DIR = Path(__file__).parent / "migrations"
 
 # The single schema version this codebase targets.
-CURRENT_SCHEMA_VERSION: int = 21
+CURRENT_SCHEMA_VERSION: int = 22
 
 # Earliest schema version from which incremental migrations are supported.
 # Databases older than this must be fully rebuilt (full re-scan).
@@ -25,6 +25,7 @@ _INCREMENTAL_MIGRATIONS: dict[int, Path] = {
     19: _MIGRATIONS_DIR / "0013_smart_albums.sql",
     20: _MIGRATIONS_DIR / "0014_score_value_index.sql",
     21: _MIGRATIONS_DIR / "0015_excluded_folders.sql",
+    22: _MIGRATIONS_DIR / "0016_asset_sha1.sql",
 }
 
 

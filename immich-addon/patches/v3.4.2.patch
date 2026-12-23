@@ -1,0 +1,79 @@
+diff --git a/server/src/controllers/index.ts b/server/src/controllers/index.ts
+index b348480..e8c5596 100644
+--- a/server/src/controllers/index.ts
++++ b/server/src/controllers/index.ts
+@@ -45,6 +45,7 @@ import { UserController } from 'src/controllers/user.controller.js';
+ import { VideoStreamController } from 'src/controllers/video-stream.controller.js';
+ import { ViewController } from 'src/controllers/view.controller.js';
+ import { WorkflowController } from 'src/controllers/workflow.controller.js';
++import { RaterController } from 'src/rater/rater.controller.js';
+ 
+ export const controllers = [
+   ApiKeyController,
+@@ -79,6 +80,7 @@ export const controllers = [
+   PluginController,
+   QueueController,
+   SearchController,
++  RaterController,
+   ServerController,
+   SessionController,
+   SharedLinkController,
+diff --git a/server/src/repositories/index.ts b/server/src/repositories/index.ts
+index 303852d..d55fef8 100644
+--- a/server/src/repositories/index.ts
++++ b/server/src/repositories/index.ts
+@@ -1,3 +1,4 @@
++import { RaterRepository } from 'src/rater/rater.repository.js';
+ import { AccessRepository } from 'src/repositories/access.repository.js';
+ import { ActivityRepository } from 'src/repositories/activity.repository.js';
+ import { AlbumUserRepository } from 'src/repositories/album-user.repository.js';
+@@ -99,6 +100,7 @@ export const repositories = [
+   PluginRepository,
+   ProcessRepository,
+   SearchRepository,
++  RaterRepository,
+   SessionRepository,
+   ServerInfoRepository,
+   SharedLinkRepository,
+diff --git a/web/src/lib/components/asset-viewer/DetailPanel.svelte b/web/src/lib/components/asset-viewer/DetailPanel.svelte
+index 7aa3a97..50fefd1 100644
+--- a/web/src/lib/components/asset-viewer/DetailPanel.svelte
++++ b/web/src/lib/components/asset-viewer/DetailPanel.svelte
+@@ -11,6 +11,7 @@
+   import { getAlbumsByAssetQuery } from '#lib/queries/album.query.ts';
+   import { createPreloadedQuery } from '#lib/queries/client.ts';
+   import { getPublicConfigQuery } from '#lib/queries/config-public.query.ts';
++  import DetailPanelScores from '#lib/rater/DetailPanelScores.svelte';
+   import { Route } from '#lib/route.ts';
+   import { faceManager } from '#lib/stores/face.svelte.ts';
+   import { locale } from '#lib/stores/preferences.store.ts';
+@@ -140,6 +141,7 @@
+ 
+     <DetailPanelDescription {asset} {isOwner} />
+     <DetailPanelRating {asset} {isOwner} />
++    <DetailPanelScores assetId={asset.id} {isOwner} />
+     <DetailPanelPeople {asset} {isOwner} {previousRoute} />
+ 
+     <div class="p-4">
+diff --git a/web/src/lib/components/shared-components/side-bar/UserSidebar.svelte b/web/src/lib/components/shared-components/side-bar/UserSidebar.svelte
+index 597c718..cc4b968 100644
+--- a/web/src/lib/components/shared-components/side-bar/UserSidebar.svelte
++++ b/web/src/lib/components/shared-components/side-bar/UserSidebar.svelte
+@@ -29,6 +29,8 @@
+     mdiMagnify,
+     mdiMap,
+     mdiMapOutline,
++    mdiStar,
++    mdiStarOutline,
+     mdiTagMultipleOutline,
+     mdiToolbox,
+     mdiToolboxOutline,
+@@ -52,6 +54,8 @@
+     <NavbarItem title={$t('map')} href={Route.map()} icon={mdiMapOutline} activeIcon={mdiMap} />
+   {/if}
+ 
++  <NavbarItem title="Ratings" href="/ratings" icon={mdiStarOutline} activeIcon={mdiStar} />
++
+   {#if authManager.preferences.memories.enabled && authManager.preferences.memories.sidebarWeb}
+     <NavbarItem title={$t('memories')} href={Route.memories()} icon={mdiCardsOutline} activeIcon={mdiCards} />
+   {/if}

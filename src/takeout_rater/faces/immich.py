@@ -27,11 +27,8 @@ import json
 import logging
 import sqlite3
 import time
-from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from hashlib import file_digest
-from itertools import islice
 from pathlib import Path
 from typing import TextIO
 
@@ -39,12 +36,11 @@ import numpy as np
 
 from takeout_rater.db.queries import IMMICH_SOURCE, delete_face_detection_run
 from takeout_rater.faces.detector import EMBEDDING_DIM
+from takeout_rater.indexing.hashing import sha1_files
 from takeout_rater.indexing.thumbnailer import THUMB_MAX_PX, thumb_path_for_id
 
 logger = logging.getLogger(__name__)
 
-_HASH_WORKERS = 4
-_HASH_WINDOW = 32
 #: ``face_embeddings.model_id`` when the server has no customised model name.
 _DEFAULT_MODEL = "buffalo_l"
 
@@ -207,29 +203,6 @@ def _add_row(export: _Export, row: dict[str, str]) -> None:
     export.n_faces += 1
 
 
-def _sha1(path: Path) -> str | None:
-    try:
-        with path.open("rb") as fh:
-            return file_digest(fh, "sha1").hexdigest()
-    except OSError:
-        logger.warning("Could not read %s", path)
-        return None
-
-
-def _hash_candidates(
-    candidates: list[tuple[int, str]],
-    photos_root: Path,
-    should_cancel: Callable[[], bool],
-) -> Iterator[tuple[int, str, str | None]]:
-    """Yield ``(asset_id, relpath, sha1)``, reading a few files at a time."""
-    remaining = iter(candidates)
-    with ThreadPoolExecutor(max_workers=_HASH_WORKERS) as pool:
-        while not should_cancel() and (chunk := list(islice(remaining, _HASH_WINDOW))):
-            hashes = pool.map(_sha1, [photos_root / relpath for _, relpath in chunk])
-            for (asset_id, relpath), digest in zip(chunk, hashes, strict=True):
-                yield asset_id, relpath, digest
-
-
 def _thumb_size(
     thumbs_dir: Path | None, asset_id: int, image_size: tuple[int, int]
 ) -> tuple[float, float]:
@@ -291,7 +264,7 @@ def import_immich_faces(
     matched: dict[str, int] = {}
     if on_progress:
         on_progress(0, len(candidates), "")
-    hashed = _hash_candidates(candidates, photos_root, should_cancel)
+    hashed = sha1_files(candidates, photos_root, should_cancel)
     for done, (asset_id, relpath, digest) in enumerate(hashed, start=1):
         # Two assets with the same contents: the lowest id represents them.
         if digest in export.faces:

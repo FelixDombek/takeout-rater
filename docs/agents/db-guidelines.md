@@ -70,6 +70,13 @@
   `params_json`.  `clear_face_detection_data` keeps them, so an asset can have
   faces from two runs: always filter `face_embeddings` by `run_id`.
 
+### Hashes for Immich
+
+- `asset_sha1` (schema v22) caches the SHA-1 of file contents, by which Immich
+  identifies photos.  A row counts only while its `sha256` equals the asset's.
+  Filled by `takeout_rater.export.immich_scores` (Scoring → *Send scores to
+  Immich*).
+
 ### Indexer versioning
 
 - `assets.indexer_version` (INTEGER, nullable) tracks which version of the

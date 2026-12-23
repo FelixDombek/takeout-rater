@@ -313,4 +313,11 @@ CREATE TABLE IF NOT EXISTS excluded_folders (
     created_at  INTEGER NOT NULL
 );
 
-PRAGMA user_version = 21;
+-- SHA-1 of file contents, to find photos in Immich (added in schema v22, see 0016_asset_sha1.sql)
+CREATE TABLE IF NOT EXISTS asset_sha1 (
+    asset_id  INTEGER PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+    sha256    TEXT NOT NULL,                -- the asset's sha256 when sha1 was computed
+    sha1      TEXT NOT NULL
+);
+
+PRAGMA user_version = 22;
