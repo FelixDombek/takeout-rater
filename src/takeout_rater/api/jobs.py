@@ -562,8 +562,8 @@ def cancel_embed_job(request: Request) -> JSONResponse:
 def list_available_scorers() -> JSONResponse:
     """Return a list of scorers with metadata for the Scoring page.
 
-    Each item has ``id``, ``name``, ``description``, ``technical_description``,
-    ``version``, ``available``, and ``variants`` (incl. ``metrics``) fields.
+    Each item has ``id``, ``name``, ``description``, ``version``,
+    ``available``, and ``variants`` (incl. ``metrics``) fields.
     """
     from takeout_rater.scoring.scorers.registry import list_scorers
 
@@ -575,7 +575,6 @@ def list_available_scorers() -> JSONResponse:
                 "id": spec.scorer_id,
                 "name": spec.display_name,
                 "description": spec.description,
-                "technical_description": spec.technical_description,
                 "version": spec.version,
                 "available": cls.is_available(),
                 "requires_extras": list(spec.requires_extras),

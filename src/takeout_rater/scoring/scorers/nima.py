@@ -120,19 +120,12 @@ class NIMAScorer(BaseScorer):
             scorer_id="nima",
             display_name="NIMA",
             description=(
-                "Neural Image Assessment (NIMA) predicts how human viewers would rate a photo "
-                "on a 1–10 scale, using a neural network trained on professional photo ratings. "
-                "Four variants: two aesthetic quality models (composition, lighting, colour) and "
-                "two technical quality models (sharpness, noise, exposure). "
-                "Requires model download on first use (managed by pyiqa)."
-            ),
-            technical_description=(
-                "Neural Image Assessment (NIMA, Google 2018). Predicts the mean "
-                "human rating of image quality on a 1–10 scale. Backed by the "
-                "pyiqa library. Aesthetic variants: nima (inception_resnet_v2, AVA) and "
-                "nima-vgg16-ava (vgg16, AVA) — native output [1, 10]. Technical variants: "
-                "nima-koniq (inception_resnet_v2, KonIQ-10k; native output [0, 1], rescaled to "
-                "[1, 10]) and nima-spaq (inception_resnet_v2, SPAQ; native output [1, 100], rescaled to [1, 10])."
+                "Predicts the average rating human viewers would give a photo on a 1–10 "
+                "scale (NIMA: Neural Image Assessment, Google 2018). Four variants: two "
+                "judge aesthetics such as composition, lighting, and colour (trained on "
+                "AVA), and two judge technical quality such as sharpness, noise, and "
+                "exposure (trained on KonIQ-10k and SPAQ). Requires a model download on "
+                "first use (managed by the pyiqa library)."
             ),
             version="4",
             variants=(
@@ -140,9 +133,9 @@ class NIMAScorer(BaseScorer):
                     variant_id="aesthetic",
                     display_name="Aesthetic (AVA, inception_resnet_v2)",
                     description=(
-                        "NIMA trained on the AVA dataset (inception_resnet_v2 backbone).  "
-                        "Predicts perceived aesthetic quality: composition, colour harmony, "
-                        "and subject interest."
+                        "Rates composition, colour harmony, and subject interest, learned "
+                        "from photo contest votes (AVA dataset, Inception-ResNet-v2 "
+                        "backbone)."
                     ),
                     metrics=(
                         MetricSpec(
@@ -162,9 +155,8 @@ class NIMAScorer(BaseScorer):
                     variant_id="aesthetic-vgg16",
                     display_name="Aesthetic (AVA, VGG-16)",
                     description=(
-                        "NIMA trained on the AVA dataset (VGG-16 backbone).  "
-                        "Same aesthetic purpose as the inception_resnet_v2 variant "
-                        "with a different model architecture."
+                        "Same purpose and training photos as the variant above, with an "
+                        "older network design (AVA dataset, VGG-16 backbone)."
                     ),
                     metrics=(
                         MetricSpec(
@@ -184,9 +176,9 @@ class NIMAScorer(BaseScorer):
                     variant_id="technical",
                     display_name="Technical (KonIQ-10k)",
                     description=(
-                        "NIMA trained on the KonIQ-10k dataset.  Predicts technical "
-                        "quality: sharpness, noise level, and compression artefacts.  "
-                        "Native output [0, 1] is rescaled to [1, 10]."
+                        "Rates sharpness, noise, and compression artefacts, learned from "
+                        "a broad mix of internet photos (KonIQ-10k dataset, "
+                        "Inception-ResNet-v2 backbone)."
                     ),
                     metrics=(
                         MetricSpec(
@@ -206,8 +198,9 @@ class NIMAScorer(BaseScorer):
                     variant_id="technical-spaq",
                     display_name="Technical (SPAQ)",
                     description=(
-                        "NIMA trained on the SPAQ dataset of in-the-wild smartphone photos.  "
-                        "Predicts technical quality with a focus on real-world capture conditions."
+                        "Rates technical quality under real-world shooting conditions, "
+                        "learned from smartphone photos (SPAQ dataset, "
+                        "Inception-ResNet-v2 backbone)."
                     ),
                     metrics=(
                         MetricSpec(

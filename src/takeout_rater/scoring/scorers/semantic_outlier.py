@@ -76,22 +76,17 @@ class SemanticOutlierScorer(LibraryScorer):
             display_name="Semantic outliers",
             description=(
                 "Finds photos that look like nothing else in your library: odd one-offs, "
-                "accidental shots, screenshots, scans. Uses the search embeddings, so it "
-                "needs no download and runs in seconds to minutes. Re-run after indexing "
-                "new photos."
-            ),
-            technical_description=(
-                "Exact k-nearest-neighbour search (k=10, cosine) over stored image "
-                "embeddings; score = mean similarity to the k neighbours, plus its "
-                "percentile rank within the library. Blocked matrix product on GPU "
-                "(fp16) or CPU."
+                "accidental shots, screenshots, scans (lowest average cosine similarity "
+                "to the 10 nearest neighbours among the image embeddings, plus its "
+                "percentile rank). Uses the search embeddings, so it needs no download "
+                "and runs in seconds to minutes. Re-run after indexing new photos."
             ),
             version="1",
             variants=(
                 VariantSpec(
                     variant_id="clip_l14",
                     display_name="CLIP ViT-L/14",
-                    description="Uses the CLIP embeddings computed during indexing.",
+                    description="Uses the embeddings computed during indexing (CLIP ViT-L/14).",
                     primary_metric_key="outlier",
                     metrics=_METRICS,
                 ),
@@ -99,8 +94,8 @@ class SemanticOutlierScorer(LibraryScorer):
                     variant_id="siglip2",
                     display_name="SigLIP 2",
                     description=(
-                        "Uses SigLIP 2 search embeddings (run the SigLIP 2 embedding pass "
-                        "on the Search page first)."
+                        "Uses the newer search embeddings (SigLIP 2). Run the SigLIP 2 "
+                        "embedding pass on the Search page first."
                     ),
                     primary_metric_key="outlier",
                     metrics=_METRICS,

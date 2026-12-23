@@ -150,7 +150,7 @@ currently stored; they can be added in a later migration if needed.
 
 ### Concepts
 
-- **ScorerSpec** — static description: `scorer_id`, display name, `description` (layman-friendly), `technical_description` (algorithm/paper details), list of `VariantSpec`.
+- **ScorerSpec** — static description: `scorer_id`, display name, `description` (plain language, with technical terms in parentheses), list of `VariantSpec`.
 - **MetricSpec** — one output dimension: `key`, `display_name`, `description`, `min_value`, `max_value`, `higher_is_better`.
 - **VariantSpec** — one model/algorithm variant: `variant_id`, `display_name`, `description`, and the `MetricSpec` values that variant produces.  Variants within a scorer produce **non-comparable** scores and are stored separately.
 - **BaseScorer** — abstract class with `spec()`, `is_available()`, `create()`, and `score_batch()`.

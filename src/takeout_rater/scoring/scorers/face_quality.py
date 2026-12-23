@@ -184,19 +184,14 @@ class FaceQualityScorer(BaseScorer):
             scorer_id="face_quality",
             display_name="Face Quality",
             description=(
-                "Rates the people in each photo: are the eyes open, are they smiling, "
-                "facing the camera, in focus, and fully in the frame. Group shots are "
-                "judged by their worst face too, so one blink sinks the frame — handy "
-                "for picking the best shot of a burst."
-            ),
-            technical_description=(
-                "InsightFace buffalo_l SCRFD detection + 2d106det landmarks (eye aspect "
-                "ratio) + 1k3d68 (head yaw/pitch); FER+ (emotion-ferplus-8) happiness "
-                "probability for smiles; contrast-normalised Laplacian variance on a "
-                "≤48 px aligned face crop for sharpness; in-frame landmark fraction "
-                "and detection score for cut-off/occlusion. Faces < 35 % of the largest "
-                "face's height or with detection score < 0.6 are ignored. Per photo: worst face for eyes and "
-                "visibility, mean for the rest."
+                "Rates the people in each photo: are the eyes open (eye aspect ratio from "
+                "facial landmarks), are they smiling (FER+ happiness probability), facing "
+                "the camera (head yaw and pitch), in focus (Laplacian variance of the "
+                "face crop), and fully in the frame (share of landmarks inside the "
+                "image). Group shots are judged by their worst face too, so one blink "
+                "sinks the frame, which is handy for picking the best shot of a burst. "
+                "Faces are found with InsightFace (buffalo_l); tiny background faces and "
+                "uncertain detections are ignored."
             ),
             version="1",
             variants=(
@@ -204,7 +199,8 @@ class FaceQualityScorer(BaseScorer):
                     variant_id="buffalo_l",
                     display_name="InsightFace buffalo_l + FER+",
                     description=(
-                        "InsightFace detection and landmarks with the FER+ expression model."
+                        "Finds faces and facial landmarks with one model (InsightFace "
+                        "buffalo_l) and reads smiles with another (FER+)."
                     ),
                     primary_metric_key="face_count",
                     metrics=_METRICS,

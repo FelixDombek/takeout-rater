@@ -90,16 +90,11 @@ class CafeStyleScorer(BaseScorer):
             scorer_id="cafe_style",
             display_name="Style Classifier",
             description=(
-                "Classifies each image into one of five style categories using a BEiT Vision Transformer: "
-                "real_life (photo), anime, manga_like (illustrations/frames/speech bubbles), 3d, and other. "
-                "Each category gets a probability score from 0 to 1, with a sum of about 1.0 for the complete probability distribution. "
-                "Requires ~370 MB model download."
-            ),
-            technical_description=(
-                "Applies the cafeai/cafe_style BEiT Vision Transformer classifier to "
-                "predict the probability distribution over its native labels: real_life, "
-                "anime, 3d, manga_like, and other. These labels are used directly as "
-                "metric keys."
+                "Sorts each image into one of five styles: real-life photo, anime, "
+                "manga-like (illustrations, frames, speech bubbles), 3D render, and other "
+                "(cafeai/cafe_style, a BEiT Vision Transformer classifier). Each style "
+                "gets a probability from 0 to 1, and the five add up to about 1. Requires "
+                "~370 MB model download."
             ),
             version="2",
             variants=(
@@ -107,9 +102,9 @@ class CafeStyleScorer(BaseScorer):
                     variant_id="cafeai_v1",
                     display_name="CafeAI v1",
                     description=(
-                        "BEiT-based style classifier (cafeai/cafe_style on HuggingFace). "
-                        "Trained to distinguish real-life photos, anime, manga/illustration, "
-                        "3D renders, and other CGI styles."
+                        "Tells real-life photos, anime, manga and illustrations, 3D "
+                        "renders, and other styles apart (cafeai/cafe_style on Hugging "
+                        "Face)."
                     ),
                     metrics=(
                         MetricSpec(

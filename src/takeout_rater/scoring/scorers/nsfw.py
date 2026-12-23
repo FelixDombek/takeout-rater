@@ -72,15 +72,11 @@ class NSFWScorer(BaseScorer):
             scorer_id="nsfw",
             display_name="NSFW Detector",
             description=(
-                "Classifies whether a photo is safe for work or contains mature content, "
-                "using a neural network fine-tuned specifically for this task. Scores close "
-                "to 0 are safe; scores close to 1 suggest the image may be inappropriate. "
-                "Requires ~330 MB model download."
-            ),
-            technical_description=(
-                "Predicts the probability that an image is Not Safe For Work (NSFW) "
-                "using a Vision Transformer (ViT) fine-tuned classifier. "
-                "Scores close to 0 are safe; scores close to 1 are likely NSFW."
+                "Estimates whether a photo is safe for work or contains mature content, "
+                "using a neural network fine-tuned for this task "
+                "(Falconsai/nsfw_image_detection, a Vision Transformer classifier). The "
+                "score is a probability: close to 0 is safe, close to 1 is likely not "
+                "safe for work (NSFW). Requires ~330 MB model download."
             ),
             version="1",
             variants=(
@@ -88,8 +84,8 @@ class NSFWScorer(BaseScorer):
                     variant_id="falconsai_vit",
                     display_name="Falconsai ViT",
                     description=(
-                        "ViT-based NSFW image classifier "
-                        "(Falconsai/nsfw_image_detection on HuggingFace)."
+                        "The only available version (Falconsai/nsfw_image_detection on "
+                        "Hugging Face)."
                     ),
                     metrics=(
                         MetricSpec(

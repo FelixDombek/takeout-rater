@@ -134,6 +134,7 @@
   letter-spacing: 0.05em;
 }
 .lb-muted { color: #777; }
+.lb-score-name { cursor: help; }
 .lb-sidecar-pre {
   margin: 0.4rem 0 0;
   padding: 0.5rem;

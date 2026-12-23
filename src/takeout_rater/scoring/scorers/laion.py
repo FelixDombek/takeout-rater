@@ -146,16 +146,12 @@ class AestheticScorer(BaseScorer):
             scorer_id="aesthetic",
             display_name="Aesthetic Score",
             description=(
-                "Predicts how aesthetically pleasing a photo looks to human viewers, "
-                "using a neural network trained on crowd-sourced ratings from the AVA photo "
-                "competition. Higher scores indicate compositions, lighting, and colour "
-                "balance that people tend to rate highly. Requires ~900 MB CLIP model download."
-            ),
-            technical_description=(
-                "Predicts the aesthetic quality of an image using the LAION Aesthetic "
-                "Predictor v2. The model uses CLIP ViT-L/14 embeddings and a small MLP "
-                "trained on LAION, SAC, and AVA datasets. Scores range from 0 (poor) "
-                "to 10 (excellent)."
+                "Predicts how aesthetically pleasing a photo looks to human viewers on a "
+                "0–10 scale, using a neural network trained on crowd-sourced ratings "
+                "(LAION Aesthetic Predictor v2: a small MLP on CLIP ViT-L/14 embeddings, "
+                "trained on the SAC, LAION-Logos, and AVA datasets). Higher scores "
+                "indicate compositions, lighting, and colour balance that people tend to "
+                "rate highly. Requires ~900 MB CLIP model download."
             ),
             version="2",
             variants=(
@@ -163,8 +159,8 @@ class AestheticScorer(BaseScorer):
                     variant_id="laion_v2",
                     display_name="LAION Aesthetic v2",
                     description=(
-                        "MLP trained on LAION, SAC, and AVA datasets using CLIP "
-                        "ViT-L/14 embeddings (sac+logos+ava1-l14-linearMSE)."
+                        "The standard LAION model (sac+logos+ava1-l14-linearMSE on CLIP "
+                        "ViT-L/14 embeddings)."
                     ),
                     metrics=(
                         MetricSpec(
