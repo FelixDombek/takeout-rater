@@ -10,6 +10,13 @@
   .faces-page .subtitle { color: #666; font-size: 0.9rem; margin-bottom: 2rem; }
 
   .faces-page .toolbar { margin: 1.25rem 0; }
+  .immich-command {
+    max-height: 9rem; overflow: auto; margin: 0.4rem 0 0.75rem; padding: 0.6rem 0.75rem;
+    border: 1px solid #ddd; border-radius: 4px; background: #f7f7f7;
+    font-size: 0.75rem; white-space: pre;
+  }
+  .immich-steps { margin: 0 0 0.5rem; padding-left: 1.25rem; font-size: 0.85rem; color: #444; }
+  .immich-steps li { margin-bottom: 0.4rem; }
   .license-note {
     font-size: 0.75rem;
     color: #999;
@@ -150,6 +157,36 @@
       <div class="job-current-item" id="current-item-cluster_faces"></div>
       <div class="job-status" id="status-cluster_faces"></div>
     </div>
+
+    <div class="job-card" id="card-import_immich_faces">
+      <div class="job-card-header">
+        <h2>Import from Immich</h2>
+        <span class="badge-running" id="badge-import_immich_faces" style="display:none;">Running…</span>
+        <button class="btn" id="cancel-import_immich_faces" style="display:none;" onclick="cancelImmichImport()">Cancel</button>
+        <button class="btn btn-primary btn-run" id="btn-import_immich_faces" onclick="startImmichImport()">Import</button>
+      </div>
+      <p class="desc">
+        Bring over faces and <strong>named people</strong> from an Immich server instead of
+        detecting them again. Photos are matched by file contents, so only photos that were uploaded
+        to Immich unchanged are found. Importing again replaces the earlier import, including names
+        you changed here. <strong>Detect Faces</strong> does not remove imported faces.
+      </p>
+      <ol class="immich-steps">
+        <li>
+          On the machine that runs Immich, run this command. It only reads from Immich's database
+          and writes <code>immich-faces.csv.gz</code> to the current folder.
+          <button class="btn" type="button" id="immich-copy" onclick="copyImmichCommand()">Copy command</button>
+          <pre class="immich-command" id="immich-command" tabindex="0">{{ immich_export_command }}</pre>
+        </li>
+        <li>
+          Copy the file to this computer and choose it here:
+          <input type="file" id="immich-file" accept=".gz,.csv" aria-label="Immich export file">
+        </li>
+      </ol>
+      <div class="progress-bar-wrap" id="prog-wrap-import_immich_faces"><div class="progress-bar" id="prog-bar-import_immich_faces"></div></div>
+      <div class="job-current-item" id="current-item-import_immich_faces"></div>
+      <div class="job-status" id="status-import_immich_faces"></div>
+    </div>
   </div>
 
   <div class="toolbar">
@@ -216,7 +253,7 @@
   {% else %}
     <div class="empty-state">
       <h2>No face clusterings yet</h2>
-      <p>Run <strong>Face Detection</strong> and then <strong>Cluster Faces</strong>.</p>
+      <p>Run <strong>Face Detection</strong> and then <strong>Cluster Faces</strong>, or import from Immich.</p>
     </div>
   {% endif %}
 </div>
@@ -244,6 +281,9 @@
 
     setJobBadge(jt, data.running);
     setJobBtn(jt, data.running);
+    if (jt === 'import_immich_faces') {
+      document.getElementById('cancel-import_immich_faces').style.display = data.running ? '' : 'none';
+    }
 
     if (data.running) {
       _wasRunning[jt] = true;
@@ -260,7 +300,7 @@
     } else if (data.done) {
       setJobStatus(jt, '\u2713 ' + data.message, 'ok');
       setJobProgress(jt, 100);
-      if (jt === 'cluster_faces' && _wasRunning[jt]) {
+      if (jt !== 'detect_faces' && _wasRunning[jt] && !data.cancelled) {
         delete _wasRunning[jt];
         setTimeout(function() { window.location.reload(); }, 1200);
       } else {
@@ -295,7 +335,7 @@
     _pollers[jobType] = setInterval(function() { pollJob(jobType); }, 1000);
   }
 
-  ['detect_faces', 'cluster_faces'].forEach(function(jt) {
+  ['detect_faces', 'cluster_faces', 'import_immich_faces'].forEach(function(jt) {
     fetch('/api/jobs/status?job_type=' + jt)
       .then(function(r) { return r.json(); })
       .then(function(data) {
@@ -386,6 +426,54 @@
         setJobProgress(jobType, null);
         setJobBtn(jobType, false);
       });
+  };
+
+  window.copyImmichCommand = function() {
+    var pre = document.getElementById('immich-command');
+    var btn = document.getElementById('immich-copy');
+    function selectText() {
+      window.getSelection().selectAllChildren(pre);
+      btn.textContent = 'Press Ctrl+C';
+    }
+    // The clipboard API is missing when the page is opened over plain http from another machine.
+    if (!navigator.clipboard) { selectText(); return; }
+    navigator.clipboard.writeText(pre.textContent).then(function() {
+      btn.textContent = 'Copied';
+      setTimeout(function() { btn.textContent = 'Copy command'; }, 2000);
+    }, selectText);
+  };
+
+  window.startImmichImport = function() {
+    var jt = 'import_immich_faces';
+    var file = document.getElementById('immich-file').files[0];
+    if (!file) {
+      setJobStatus(jt, 'Choose the export file first.', 'error');
+      return;
+    }
+    var form = new FormData();
+    form.append('file', file);
+    setJobBtn(jt, true);
+    setJobStatus(jt, 'Reading the export file\u2026', 'info');
+    setJobProgress(jt, 0);
+    delete _jobStats[jt];
+    fetch('/api/jobs/' + jt + '/start', { method: 'POST', body: form })
+      .then(function(r) {
+        if (!r.ok) {
+          return r.json().then(function(d) { throw new Error(d.detail || r.statusText); });
+        }
+        // A small import can finish before the first poll; still show its new clustering.
+        _wasRunning[jt] = true;
+        startPolling(jt);
+      })
+      .catch(function(err) {
+        setJobStatus(jt, '\u2717 ' + err.message, 'error');
+        setJobProgress(jt, null);
+        setJobBtn(jt, false);
+      });
+  };
+
+  window.cancelImmichImport = function() {
+    fetch('/api/jobs/import_immich_faces/cancel', { method: 'POST' }).catch(function() { /* ignore */ });
   };
 
   window.deleteFaceRun = function(runId) {

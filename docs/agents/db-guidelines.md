@@ -63,6 +63,13 @@
 - Listing queries take `files: FileFilter | None` (filename regex, optional
   inversion, excluded folders).  Other pages do not apply it.
 
+### Imported faces
+
+- Faces imported from Immich (`takeout_rater.faces.immich`) are an ordinary
+  `face_detection_runs` / `face_cluster_runs` pair with `"source": "immich"` in
+  `params_json`.  `clear_face_detection_data` keeps them, so an asset can have
+  faces from two runs: always filter `face_embeddings` by `run_id`.
+
 ### Indexer versioning
 
 - `assets.indexer_version` (INTEGER, nullable) tracks which version of the

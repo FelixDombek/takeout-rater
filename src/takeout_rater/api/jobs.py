@@ -36,7 +36,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
@@ -60,6 +60,7 @@ _JOB_TYPES = (
     "embed",
     "detect_faces",
     "cluster_faces",
+    "import_immich_faces",
     "geocode",
     "ocr",
     "trips",
@@ -1803,6 +1804,9 @@ def start_detect_faces_job(body: _DetectFacesStartBody, request: Request) -> JSO
     existing = jobs.get("detect_faces")
     if existing is not None and existing.running:
         raise HTTPException(status_code=409, detail="A face detection job is already running.")
+    importing = jobs.get("import_immich_faces")
+    if importing is not None and importing.running:
+        raise HTTPException(status_code=409, detail="An Immich import is running.")
 
     model_pack = body.model_pack
     det_thresh = body.det_thresh
@@ -2103,6 +2107,9 @@ def start_cluster_faces_job(body: _ClusterFacesStartBody, request: Request) -> J
     existing = jobs.get("cluster_faces")
     if existing is not None and existing.running:
         raise HTTPException(status_code=409, detail="A face clustering job is already running.")
+    importing = jobs.get("import_immich_faces")
+    if importing is not None and importing.running:
+        raise HTTPException(status_code=409, detail="An Immich import is running.")
 
     if body.method not in ("hdbscan", "dbscan"):
         raise HTTPException(status_code=400, detail="method must be 'hdbscan' or 'dbscan'.")
@@ -2163,6 +2170,110 @@ def start_cluster_faces_job(body: _ClusterFacesStartBody, request: Request) -> J
     thread.start()
 
     return JSONResponse({"status": "started"})
+
+
+# ---------------------------------------------------------------------------
+# POST /api/jobs/import_immich_faces/start
+# ---------------------------------------------------------------------------
+
+
+@router.post("/api/jobs/import_immich_faces/start")
+def start_import_immich_faces_job(request: Request, file: UploadFile) -> JSONResponse:
+    """Start a background import of faces and named people from Immich.
+
+    ``file`` is the CSV (optionally gzipped) written by the export command on
+    the Faces page; see :mod:`takeout_rater.faces.immich`.  A new import
+    replaces the earlier one.
+
+    Returns ``409`` if an import, detection or clustering of faces is running.
+    """
+    import shutil
+    import tempfile
+
+    photos_root = _require_photos_root(request)
+    jobs = _get_jobs(request.app)
+    for job_type in ("import_immich_faces", "detect_faces", "cluster_faces"):
+        existing = jobs.get(job_type)
+        if existing is not None and existing.running:
+            raise HTTPException(status_code=409, detail="Another face job is already running.")
+
+    progress = JobProgress(
+        job_type="import_immich_faces", running=True, message="Reading the export file…"
+    )
+    jobs["import_immich_faces"] = progress
+
+    # The upload is closed when the request ends, so the worker needs a copy.
+    tmp_dir = Path(tempfile.mkdtemp(prefix="takeout-rater-immich-"))
+    export_path = tmp_dir / "export"
+    try:
+        with export_path.open("wb") as out:
+            shutil.copyfileobj(file.file, out, 1024 * 1024)
+    except OSError as exc:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        progress.running = False
+        progress.done = True
+        progress.error = f"Could not save the uploaded file: {exc}"
+        raise HTTPException(status_code=500, detail=progress.error) from exc
+    source_name = file.filename or "upload"
+
+    def _worker() -> None:
+        from takeout_rater.faces.immich import ImmichImportError, import_immich_faces
+
+        worker_conn = None
+
+        def _cb(processed: int, total: int, current: str) -> None:
+            progress.processed = processed
+            progress.total = total
+            progress.current_item = current
+            progress.message = f"Matching photos… {processed:,} / {total:,} files checked"
+
+        try:
+            worker_conn = _open_worker_conn(request.app)
+            result = import_immich_faces(
+                worker_conn,
+                export_path,
+                photos_root,
+                thumbs_dir=_configured_thumbs_dir(request.app),
+                source_name=source_name,
+                on_progress=_cb,
+                should_cancel=progress.cancel_event.is_set,
+            )
+            if result.cancelled:
+                progress.message = "Import cancelled — nothing was changed."
+            else:
+                progress.message = (
+                    f"Import complete — {result.faces_imported:,} of"
+                    f" {result.faces_in_export:,} face(s) in {result.photos_matched:,} of"
+                    f" {result.photos_in_export:,} photo(s), {result.people:,} people"
+                    f" ({result.named_people:,} named)."
+                )
+        except ImmichImportError as exc:
+            progress.error = str(exc)
+        except Exception as exc:  # noqa: BLE001
+            _log.exception("Immich face import failed")
+            progress.error = str(exc)
+        finally:
+            if worker_conn is not None:
+                worker_conn.close()
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            if progress.error:
+                progress.message = f"Error: {progress.error}"
+            progress.current_item = ""
+            progress.running = False
+            progress.done = True
+
+    threading.Thread(target=_worker, daemon=True, name="takeout-rater-import-immich").start()
+    return JSONResponse({"status": "started"})
+
+
+@router.post("/api/jobs/import_immich_faces/cancel")
+def cancel_import_immich_faces_job(request: Request) -> JSONResponse:
+    """Request cancellation of the running Immich import (``404`` if none is running)."""
+    p = _get_jobs(request.app).get("import_immich_faces")
+    if p is None or not p.running:
+        raise HTTPException(status_code=404, detail="No Immich import is currently running.")
+    p.cancel_event.set()
+    return JSONResponse({"status": "cancelling"})
 
 
 # ---------------------------------------------------------------------------

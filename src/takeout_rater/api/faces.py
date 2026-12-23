@@ -67,6 +67,7 @@ def faces_page(request: Request) -> HTMLResponse:
     """Render the face jobs and face-clustering runs page."""
     _require_db(request)
     from takeout_rater.db.queries import list_face_cluster_runs, list_face_detection_runs
+    from takeout_rater.faces.immich import EXPORT_COMMAND
 
     conn = _get_conn(request)
     try:
@@ -86,6 +87,7 @@ def faces_page(request: Request) -> HTMLResponse:
             "request": request,
             "detection_runs": detection_runs,
             "runs": runs,
+            "immich_export_command": EXPORT_COMMAND,
         },
     )
 

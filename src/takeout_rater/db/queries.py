@@ -2677,18 +2677,36 @@ def finish_face_detection_run(conn: sqlite3.Connection, run_id: int) -> None:
     conn.commit()
 
 
+#: ``source`` in the ``params_json`` of runs imported from Immich.
+IMMICH_SOURCE = "immich"
+
+
 def clear_face_detection_data(conn: sqlite3.Connection) -> None:
-    """Delete all face detection and face clustering data.
+    """Delete all locally computed face detection and face clustering data.
 
     A fresh face detection run should replace previous embeddings rather than
-    accumulating rows from old or aborted runs.  Face clustering rows reference
-    face embeddings and detection runs, so delete them first.
+    accumulating rows from old or aborted runs.  Faces and people imported from
+    Immich, and clusterings of those faces, are kept: detecting again cannot
+    bring them back.
+
+    Face clustering rows reference face embeddings and detection runs, so they
+    are deleted first.
     """
-    conn.execute("DELETE FROM face_cluster_members")
-    conn.execute("DELETE FROM face_clusters")
-    conn.execute("DELETE FROM face_cluster_runs")
-    conn.execute("DELETE FROM face_embeddings")
-    conn.execute("DELETE FROM face_detection_runs")
+    imported = "SELECT id FROM face_detection_runs WHERE json_extract(params_json, '$.source') = ?"
+    stale_cluster_runs = (
+        "SELECT id FROM face_cluster_runs WHERE detection_run_id IS NULL"
+        f" OR detection_run_id NOT IN ({imported})"
+    )
+    params = (IMMICH_SOURCE,)
+    conn.execute(
+        "DELETE FROM face_cluster_members WHERE cluster_id IN"
+        f" (SELECT id FROM face_clusters WHERE run_id IN ({stale_cluster_runs}))",
+        params,
+    )
+    conn.execute(f"DELETE FROM face_clusters WHERE run_id IN ({stale_cluster_runs})", params)
+    conn.execute(f"DELETE FROM face_cluster_runs WHERE id IN ({stale_cluster_runs})", params)
+    conn.execute(f"DELETE FROM face_embeddings WHERE run_id NOT IN ({imported})", params)
+    conn.execute(f"DELETE FROM face_detection_runs WHERE id NOT IN ({imported})", params)
     conn.commit()
 
 
@@ -2763,9 +2781,14 @@ def count_face_embeddings(conn: sqlite3.Connection, run_id: int | None = None) -
 
 
 def count_faces_for_asset(conn: sqlite3.Connection, asset_id: int) -> int:
-    """Return the number of detected faces for a specific asset."""
+    """Return the number of detected faces for a specific asset.
+
+    An Immich import and a local detection run can both cover an asset; the
+    run that found more faces counts, so that no face is counted twice.
+    """
     row = conn.execute(
-        "SELECT COUNT(*) FROM face_embeddings WHERE asset_id = ?",
+        "SELECT COALESCE(MAX(n), 0) FROM"
+        " (SELECT COUNT(*) AS n FROM face_embeddings WHERE asset_id = ? GROUP BY run_id)",
         (asset_id,),
     ).fetchone()
     return row[0] if row else 0

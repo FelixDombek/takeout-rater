@@ -51,8 +51,8 @@
         {% if asset.is_representative %}<span class="rep-badge">REP</span>{% endif %}
         {{ asset.filename }}
         <span class="member-meta">
-          confidence={{ "%.2f" | format(asset.det_score or 0) }}
-          {% if asset.distance is not none %} · distance={{ "%.4f" | format(asset.distance) }}{% endif %}
+          {% if asset.det_score is not none %}confidence={{ "%.2f" | format(asset.det_score) }}{% endif %}
+          {% if asset.distance is not none %}{% if asset.det_score is not none %} · {% endif %}distance={{ "%.4f" | format(asset.distance) }}{% endif %}
         </span>
       </div>
     </a>
