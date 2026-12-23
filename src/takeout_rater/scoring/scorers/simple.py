@@ -40,24 +40,19 @@ class SimpleScorer(BaseScorer):
             scorer_id="simple",
             display_name="Simple",
             description=(
-                "Three fast, Pillow-only image checks that need no model download: "
-                "sharpness (how in-focus the image is), luminosity (brightness and tonal "
-                "range), and noise (graininess from low-light or high-ISO shots). "
-                "Pick a variant to measure the property you care about."
+                "Three fast checks that need no model download: how in-focus the image is "
+                "(variance of an edge filter), how bright it is and how wide its tonal "
+                "range is (mean and standard deviation of greyscale intensity), and how "
+                "grainy it is (difference between the image and a slightly blurred copy, "
+                "as RMS). Pick a variant to measure the property you care about."
             ),
-            technical_description=(
-                "Three Pillow-based metrics: "
-                "(1) Blur/Sharpness — variance of FIND_EDGES filter output; "
-                "(2) Luminosity — mean greyscale intensity and greyscale standard deviation; "
-                "(3) Noise — RMS of blur-difference image (Gaussian radius 1). "
-                "All metrics are normalised to 0–100."
-            ),
+            scale="0–100",
             version="1",
             variants=(
                 VariantSpec(
                     variant_id="blur",
                     display_name="Blur / Sharpness",
-                    description="Edge-filter variance via Pillow — detects how sharp or blurry a photo is.",
+                    description="Detects how sharp or blurry a photo is (edge-filter variance).",
                     primary_metric_key="sharpness",
                     metrics=(
                         MetricSpec(
@@ -76,7 +71,10 @@ class SimpleScorer(BaseScorer):
                 VariantSpec(
                     variant_id="luminosity",
                     display_name="Luminosity / Contrast",
-                    description="Mean and std of greyscale intensity via Pillow — measures brightness and tonal range.",
+                    description=(
+                        "Measures brightness and tonal range (mean and standard deviation "
+                        "of greyscale intensity)."
+                    ),
                     primary_metric_key="brightness",
                     metrics=(
                         MetricSpec(
@@ -106,7 +104,10 @@ class SimpleScorer(BaseScorer):
                 VariantSpec(
                     variant_id="noise",
                     display_name="Noise Level",
-                    description="Gaussian blur-difference RMS via Pillow — estimates graininess.",
+                    description=(
+                        "Estimates graininess, typical of low-light or high-ISO shots "
+                        "(RMS difference from a Gaussian-blurred copy)."
+                    ),
                     primary_metric_key="noise",
                     metrics=(
                         MetricSpec(

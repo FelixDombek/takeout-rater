@@ -71,7 +71,6 @@ def test_spec_display_name_and_descriptions_not_empty() -> None:
     spec = CafeStyleScorer.spec()
     assert spec.display_name
     assert spec.description
-    assert spec.technical_description
 
 
 # ---------------------------------------------------------------------------

@@ -170,6 +170,7 @@
   .info-tabs .lb-detail-table td { padding: 0.3rem 0.5rem; vertical-align: top; }
   .info-tabs .lb-detail-table tr:nth-child(even) td { background: #f9f9f9; }
   .info-tabs .lb-muted { color: #999; }
+  .info-tabs .lb-score-name { cursor: help; }
 
   /* JSON / EXIF */
   .info-tabs .lb-sidecar-pre {
@@ -363,7 +364,7 @@
 
 {# ── Info tabs (shared macro) ────────────────────────────────────────── #}
 <div class="info-tabs">
-  {{ info_tabs(scores, sidecar_json, exif_data, phash_hex, asset.id, ocr=ocr) }}
+  {{ info_tabs(scores, sidecar_json, exif_data, phash_hex, asset.id, ocr=ocr, scorer_descriptions=scorer_descriptions) }}
 </div>
 
 {# ── More like this panel ──────────────────────────────────────────────────── #}

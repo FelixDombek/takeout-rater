@@ -5,11 +5,11 @@ to expose three state-of-the-art no-reference image quality metrics in a
 single scorer:
 
 - **MUSIQ** (Multi-Scale Image Quality Transformer, Google 2021): A Vision
-  Transformer fine-tuned on multiple IQA datasets (AVA, KonIQ, SPAQ).
+  Transformer; pyiqa's default weights are trained on KonIQ-10k.
   Processes images at native resolution without resizing; ~100 MB weights.
 
 - **TOPIQ** (Top-down Perceptual IQA, 2024): State-of-the-art NR-IQA using
-  semantic-aware top-down attention on a CLIP-pretrained backbone.
+  semantic-aware top-down attention on a ResNet-50 backbone.
 
 - **NIQE** (Natural Image Quality Evaluator, 2013): Opinion-free statistical
   quality estimator.  No training data required; uses pre-fitted parameters
@@ -114,27 +114,23 @@ class PyIQAScorer(BaseScorer):
             scorer_id="pyiqa",
             display_name="IQA-PyTorch Metrics",
             description=(
-                "A family of state-of-the-art no-reference image quality metrics. "
-                "Three variants: MUSIQ (a transformer model trained on multiple quality "
-                "datasets, ~100 MB), TOPIQ (semantic-aware quality via a CLIP backbone), "
-                "and NIQE (a statistics-based approach that needs no training data). "
-                "All scores are normalised so higher means better."
+                "Rates overall photo quality without needing a perfect original to "
+                "compare against (no-reference image quality assessment, from the "
+                "IQA-PyTorch library). Three variants: two neural networks trained on "
+                "human quality ratings (MUSIQ and TOPIQ-NR), and one purely statistical "
+                "method that never saw a human rating (NIQE). Requires a model download "
+                "on first use."
             ),
-            technical_description=(
-                "Collection of state-of-the-art no-reference image quality metrics "
-                "from the IQA-PyTorch (pyiqa) library. Includes MUSIQ (Google, 2021), "
-                "TOPIQ-NR (2024), and NIQE (2013). All scores are normalised to "
-                "[0, 1] with higher values indicating better quality."
-            ),
+            scale="0–1",
             version="1",
             variants=(
                 VariantSpec(
                     variant_id="musiq",
                     display_name="MUSIQ (Google, 2021)",
                     description=(
-                        "Multi-Scale Image Quality Transformer.  Vision Transformer "
-                        "fine-tuned on AVA, KonIQ, and SPAQ datasets.  Processes "
-                        "images at native resolution without distorting crops."
+                        "Looks at the photo at several sizes without cropping or "
+                        "distorting it (Multi-Scale Image Quality Transformer, trained on "
+                        "KonIQ-10k)."
                     ),
                     metrics=(
                         MetricSpec(
@@ -154,8 +150,9 @@ class PyIQAScorer(BaseScorer):
                     variant_id="topiq_nr",
                     display_name="TOPIQ-NR (2024)",
                     description=(
-                        "Top-down Perceptual IQA.  State-of-the-art no-reference "
-                        "scorer using semantic-aware attention on a CLIP backbone."
+                        "Uses what is in the photo to decide which areas matter most for "
+                        "quality (top-down semantic attention on a ResNet-50 backbone, "
+                        "trained on KonIQ-10k)."
                     ),
                     metrics=(
                         MetricSpec(
@@ -175,9 +172,9 @@ class PyIQAScorer(BaseScorer):
                     variant_id="niqe",
                     display_name="NIQE (2013)",
                     description=(
-                        "Natural Image Quality Evaluator.  Opinion-free statistical "
-                        "quality estimator using pre-fitted multivariate Gaussian "
-                        "patch statistics.  No training data required."
+                        "Measures how far the photo strays from the statistics of clean "
+                        "natural images, without learning from human ratings (Natural "
+                        "Image Quality Evaluator, multivariate Gaussian patch model)."
                     ),
                     metrics=(
                         MetricSpec(

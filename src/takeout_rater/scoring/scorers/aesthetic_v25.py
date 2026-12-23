@@ -186,26 +186,22 @@ class AestheticV25Scorer(BaseScorer):
             scorer_id="aesthetic_v25",
             display_name="Aesthetic Predictor V2.5",
             description=(
-                "Rates how beautiful or visually appealing a photo is on a 1–10 scale, "
-                "like the LAION aesthetic score but with a newer, stronger model that "
-                "handles everyday photos better. Around 5.5 and up is generally good. "
-                "Slower than LAION; requires a ~1.7 GB model download. "
-                "Model license: AGPL-3.0."
+                "Rates how beautiful or visually appealing a photo is, like the LAION "
+                "aesthetic score but with a newer, stronger model that handles everyday "
+                "photos better (Aesthetic Predictor V2.5: a small MLP head on SigLIP "
+                "so400m image embeddings, 384 px input). Around 5.5 and up is generally "
+                "good. Slower than LAION; requires a ~1.7 GB model download."
             ),
-            technical_description=(
-                "Aesthetic Predictor V2.5 (discus0434): MLP head on L2-normalised "
-                "pooled embeddings of google/siglip-so400m-patch14-384 (384 px input, "
-                "bicubic resize, no crop). Successor to LAION Aesthetic Predictor v2. "
-                "Vision tower in bfloat16 on CUDA when supported; head always float32; "
-                "clamped to 1–10."
-            ),
+            scale="1–10",
+            license="AGPL-3.0",
             version="1",
             variants=(
                 VariantSpec(
                     variant_id="siglip_so400m",
                     display_name="SigLIP so400m (V2.5)",
                     description=(
-                        "Aesthetic Predictor V2.5 head on google/siglip-so400m-patch14-384."
+                        "The only available version (V2.5 head on "
+                        "google/siglip-so400m-patch14-384)."
                     ),
                     metrics=(
                         MetricSpec(

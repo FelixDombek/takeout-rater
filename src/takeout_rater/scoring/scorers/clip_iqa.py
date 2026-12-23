@@ -87,24 +87,21 @@ class CLIPIQAScorer(BaseScorer):
             scorer_id="clip_iqa",
             display_name="CLIP-IQA Quality",
             description=(
-                "Uses a language-vision model (CLIP) to estimate photo quality without any "
-                "task-specific training. It compares the image against the text descriptions "
-                "'Good photo.' and 'Bad photo.' and reports how strongly the image resembles "
-                "the good one. Requires the aesthetic scorer's CLIP model (~900 MB)."
+                "Estimates photo quality without any quality-specific training by asking "
+                "a language-vision model whether the image looks more like a 'Good "
+                "photo.' or a 'Bad photo.' (CLIP-IQA: zero-shot CLIP ViT-L/14 text–image "
+                "similarity, softmax over the two prompts). Shares the ~900 MB CLIP model "
+                "with the aesthetic scorer."
             ),
-            technical_description=(
-                "Estimates perceptual image quality using zero-shot CLIP text–image "
-                "similarity. The score is the softmax probability that the image "
-                "matches 'Good photo.' over 'Bad photo.' using CLIP ViT-L/14."
-            ),
+            scale="0–1",
             version="3",
             variants=(
                 VariantSpec(
                     variant_id="vit_l14_openai",
                     display_name="CLIP ViT-L/14 (OpenAI)",
                     description=(
-                        "CLIP ViT-L/14 pre-trained on OpenAI's WIT dataset. "
-                        "Shared backbone with the aesthetic scorer."
+                        "Uses the same image model as the aesthetic scorer (CLIP ViT-L/14 "
+                        "with OpenAI weights)."
                     ),
                     metrics=(
                         MetricSpec(

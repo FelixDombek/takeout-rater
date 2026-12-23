@@ -624,6 +624,7 @@ def asset_detail(
         "request": request,
         "asset": asset,
         "scores": scores,
+        "scorer_descriptions": {spec.scorer_id: spec.tooltip() for spec in list_specs()},
         "alias_paths": alias_paths,
         "sidecar_json": sidecar_json,
         "exif_data": exif_data,

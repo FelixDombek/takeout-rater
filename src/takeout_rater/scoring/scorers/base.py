@@ -65,10 +65,13 @@ class ScorerSpec:
     Attributes:
         scorer_id: Stable machine-readable identifier (e.g. ``"aesthetic"``).
         display_name: Human-readable name shown in the UI.
-        description: Simplified, layman-friendly explanation shown by default in the UI.
-        technical_description: Concise technical description for readers familiar with
-            image-quality algorithms (e.g. cites the paper, algorithm, or metric formula).
-            Shown when the user toggles to "Technical" mode on the Scoring page.
+        description: Plain-language explanation shown on the Scoring page and as a
+            tooltip in the Scores tab.  Put technical terms (model, algorithm, paper,
+            formula) in parentheses after the plain wording they belong to.
+            Scale and license go in their own fields, not in this text.
+        scale: Range of the scores as shown in the UI (e.g. ``"1–10"``).
+        license: License of the model or package, when users should know about it
+            (e.g. ``"AGPL-3.0"``); empty otherwise.
         version: Implementation version string (e.g. ``"1"``).  Increment this
             whenever the scoring algorithm changes in a way that would produce
             different scores for the same image, so that previously scored
@@ -83,11 +86,21 @@ class ScorerSpec:
     scorer_id: str
     display_name: str
     description: str = ""
-    technical_description: str = ""
+    scale: str = ""
+    license: str = ""
     version: str = "1"
     variants: tuple[VariantSpec, ...] = field(default_factory=tuple)
     default_variant_id: str = "default"
     requires_extras: tuple[str, ...] = field(default_factory=tuple)
+
+    def tooltip(self) -> str:
+        """Return the description followed by the scale and license lines."""
+        lines = [self.description]
+        if self.scale:
+            lines.append(f"Scale: {self.scale}")
+        if self.license:
+            lines.append(f"License: {self.license}")
+        return "\n".join(lines)
 
     def metrics_for_variant(self, variant_id: str | None = None) -> tuple[MetricSpec, ...]:
         """Return the metrics produced by *variant_id*."""

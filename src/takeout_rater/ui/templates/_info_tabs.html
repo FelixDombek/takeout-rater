@@ -14,8 +14,9 @@
   asset_id     : int          – asset database ID
   clip_job_url : str          – URL for the "run CLIP embed" link (default /clip)
   ocr          : dict | None  – stored OCR row (text, n_lines, mean_score, …) or None
+  scorer_descriptions : dict – scorer_id → description, scale and license, shown as tooltips on the scores
 #}
-{% macro info_tabs(scores, sidecar_json, exif_data, phash_hex, asset_id, clip_job_url='/clip', ocr=None) %}
+{% macro info_tabs(scores, sidecar_json, exif_data, phash_hex, asset_id, clip_job_url='/clip', ocr=None, scorer_descriptions={}) %}
 <div class="lb-info-tabs">
   <div class="lb-tab-bar" role="tablist">
     <button class="lb-tab-btn active" role="tab" aria-selected="true"
@@ -43,7 +44,8 @@
     <table class="lb-detail-table lb-scores-table">
       {% for score in scores %}
       <tr>
-        <td>{{ score.scorer_id }}{% if score.variant_id != "default" %} <span class="lb-muted">({{ score.variant_id }})</span>{% endif %} – {{ score.metric_key }}</td>
+        {% set scorer_desc = scorer_descriptions.get(score.scorer_id) %}
+        <td{% if scorer_desc %} class="lb-score-name" title="{{ scorer_desc }}"{% endif %}>{{ score.scorer_id }}{% if score.variant_id != "default" %}: <span class="lb-muted">{{ score.variant_id }}</span>{% endif %} – {{ score.metric_key }}</td>
         <td style="text-align:right; font-variant-numeric:tabular-nums;">{{ "%.2f"|format(score.value) }}</td>
       </tr>
       {% endfor %}

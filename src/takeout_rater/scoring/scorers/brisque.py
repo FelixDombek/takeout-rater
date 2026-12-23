@@ -43,20 +43,22 @@ class BRISQUEScorer(BaseScorer):
             scorer_id="brisque",
             display_name="BRISQUE Quality",
             description=(
-                "Blind/Referenceless Image Spatial Quality Evaluator. Estimates perceptual image "
-                "quality using a statistical model of what natural, undistorted images look like. "
-                "Compression artefacts, noise, and blur are detected from local luminance "
-                "statistics. Photos that match natural image statistics score higher. "
-                "The algorithm parameters are pre-fitted and built in, no ML model required."
+                "Estimates how clean a photo looks by comparing it with the statistics of "
+                "natural, undistorted images (BRISQUE: Blind/Referenceless Image Spatial "
+                "Quality Evaluator, 2012). Detects compression artefacts, noise, and blur "
+                "from local brightness patterns (locally normalised luminance, rated by a "
+                "pre-trained support vector regression). Classical algorithm, no neural "
+                "network."
             ),
+            scale="0–100",
             version="1",
             variants=(
                 VariantSpec(
                     variant_id="default",
                     display_name="Default",
                     description=(
-                        "Standard BRISQUE with pre-fitted MVG parameters "
-                        "from the piq library (no model download required)."
+                        "The standard algorithm with its published parameters (from the "
+                        "piq library)."
                     ),
                     metrics=(
                         MetricSpec(
