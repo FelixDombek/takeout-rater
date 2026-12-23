@@ -1,4 +1,5 @@
 {% from "_info_tabs.html" import info_tabs %}
+{% from "_path_entry.html" import path_entry %}
 <div class="lb-detail-inner">
   <h2 class="lb-detail-title">{{ asset.title or asset.filename }}</h2>
   {% if asset.description %}
@@ -41,9 +42,9 @@
     <tr>
       <td>Path{{ 's' if alias_paths else '' }}</td>
       <td>
-        <small>{{ asset.relpath }}</small>
+        {{ path_entry(asset.relpath, excluded_folders) }}
         {% for alias in alias_paths %}
-        <br><small>{{ alias }}</small>
+        <br>{{ path_entry(alias, excluded_folders) }}
         {% endfor %}
       </td>
     </tr>

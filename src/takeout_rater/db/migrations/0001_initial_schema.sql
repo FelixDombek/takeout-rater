@@ -306,4 +306,11 @@ CREATE TABLE IF NOT EXISTS asset_places (
 CREATE INDEX IF NOT EXISTS idx_asset_places_place ON asset_places (country_code, admin1, city);
 CREATE INDEX IF NOT EXISTS idx_asset_places_city  ON asset_places (city);
 
-PRAGMA user_version = 20;
+-- Folders hidden from the Assets page (added in schema v21, see 0015_excluded_folders.sql)
+CREATE TABLE IF NOT EXISTS excluded_folders (
+    id          INTEGER PRIMARY KEY,
+    relpath     TEXT NOT NULL UNIQUE,       -- relative to the photos root, no trailing slash
+    created_at  INTEGER NOT NULL
+);
+
+PRAGMA user_version = 21;

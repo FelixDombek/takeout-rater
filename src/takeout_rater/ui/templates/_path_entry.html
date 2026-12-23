@@ -1,0 +1,14 @@
+{#
+  One line of an asset's "Path(s)" list: the relative path plus a tiny button
+  that puts its folder on the list of folders excluded from the Assets page
+  (or takes it off again).  Clicks are handled by exclude-folder.js, loaded on
+  every page.  Files directly in the photos root have no folder to exclude.
+#}
+{% macro path_entry(relpath, excluded_folders) %}
+{% set dir = relpath.rsplit('/', 1)[0] if '/' in relpath else '' %}
+<small>{{ relpath }}</small>
+{%- if dir %}
+<button type="button" class="exclude-dir-btn" data-exclude-dir="{{ dir }}"
+        aria-pressed="{{ 'true' if dir in excluded_folders else 'false' }}"></button>
+{%- endif %}
+{% endmacro %}
