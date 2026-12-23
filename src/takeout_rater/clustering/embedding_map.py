@@ -172,45 +172,63 @@ def _cluster_coords(
     return labels, centroids
 
 
+#: ``on_epoch`` callback of the build running in the current thread, if any.
+_epoch_listener = threading.local()
+_install_lock = threading.Lock()
+
+
+def _install_epoch_dispatcher() -> None:
+    """Make UMAP's epoch loops report to the calling thread's listener.
+
+    UMAP has no progress callback.  Its epoch loops iterate over
+    ``tqdm(range(n_epochs))``, so that name is wrapped, once and for good, in
+    the module holding the loops (``umap.layouts``).  Threads without a
+    listener get the original ``tqdm``.  Restoring it after each build would
+    break other builds: one for a library that was just switched away from can
+    still be winding down while the next one runs.
+    """
+    import umap.layouts as layouts
+
+    with _install_lock:
+        original = getattr(layouts, "tqdm", None)
+        if original is None:
+            _log.warning("umap.layouts no longer uses tqdm; epoch progress is unavailable")
+            return
+        if getattr(original, "reports_epochs", False):
+            return
+
+        def _dispatching_tqdm(iterable: Any = None, *args: Any, **kwargs: Any) -> Any:
+            on_epoch = getattr(_epoch_listener, "callback", None)
+            if iterable is None or on_epoch is None:
+                return original(iterable, *args, **kwargs)
+
+            def _epochs() -> Iterator[Any]:
+                total = len(iterable)
+                for done, item in enumerate(iterable, start=1):
+                    yield item
+                    on_epoch(done, total)
+
+            return _epochs()
+
+        _dispatching_tqdm.reports_epochs = True  # type: ignore[attr-defined]
+        layouts.tqdm = _dispatching_tqdm
+
+
 @contextlib.contextmanager
 def _track_umap_epochs(on_epoch: Callable[[int, int], None]) -> Iterator[None]:
     """Call *on_epoch* with ``(done, total)`` after every UMAP layout epoch.
 
-    UMAP has no progress callback.  Its epoch loops iterate over
-    ``tqdm(range(n_epochs))``, so while the context is active that name is
-    replaced in the module holding the loops (``umap.layouts``).  An exception
-    raised by *on_epoch* aborts the layout, which is how a build is cancelled.
-
-    Only loops run by the calling thread are tracked.  If a future release
-    drops ``tqdm`` the build still works, just without per-epoch progress.
+    Applies to layouts run by the calling thread.  An exception raised by
+    *on_epoch* aborts the layout, which is how a build is cancelled.  If a
+    future UMAP release drops ``tqdm`` the build still works, just without
+    per-epoch progress.
     """
-    import umap.layouts as layouts
-
-    original = getattr(layouts, "tqdm", None)
-    if original is None:
-        _log.warning("umap.layouts no longer uses tqdm; epoch progress is unavailable")
-        yield
-        return
-
-    owner = threading.get_ident()
-
-    def _tracking_tqdm(iterable: Any = None, *args: Any, **kwargs: Any) -> Any:
-        if iterable is None or threading.get_ident() != owner:
-            return original(iterable, *args, **kwargs)
-
-        def _epochs() -> Iterator[Any]:
-            total = len(iterable)
-            for done, item in enumerate(iterable, start=1):
-                yield item
-                on_epoch(done, total)
-
-        return _epochs()
-
-    layouts.tqdm = _tracking_tqdm
+    _install_epoch_dispatcher()
+    _epoch_listener.callback = on_epoch
     try:
         yield
     finally:
-        layouts.tqdm = original
+        _epoch_listener.callback = None
 
 
 def _empty_map(params: dict[str, Any]) -> dict[str, Any]:

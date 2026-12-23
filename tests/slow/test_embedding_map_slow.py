@@ -7,6 +7,7 @@ exercise the full UMAP pipeline.
 from __future__ import annotations
 
 import struct
+import threading
 import time
 from pathlib import Path
 
@@ -128,6 +129,37 @@ def test_umap_reports_every_epoch_and_can_be_cancelled() -> None:
     with pytest.raises(BuildCancelled):
         build_embedding_map(rows, _Recorder(n=30, should_cancel=lambda: len(epochs) >= 5))
     assert len(epochs) == 5
+
+
+def test_overlapping_builds_keep_their_own_epoch_tracking() -> None:
+    """A build that ends must not stop the tracking of one that still runs."""
+    import umap.layouts as layouts
+
+    from takeout_rater.clustering.embedding_map import _track_umap_epochs
+
+    old_entered, new_entered, old_left = (threading.Event() for _ in range(3))
+    seen: dict[str, list[int]] = {"old": [], "new": []}
+
+    def _old() -> None:
+        with _track_umap_epochs(lambda done, _total: seen["old"].append(done)):
+            old_entered.set()
+            assert new_entered.wait(5)
+            list(layouts.tqdm(range(2)))
+        old_left.set()
+
+    def _new() -> None:
+        assert old_entered.wait(5)
+        with _track_umap_epochs(lambda done, _total: seen["new"].append(done)):
+            new_entered.set()
+            assert old_left.wait(5)
+            list(layouts.tqdm(range(3)))
+
+    threads = [threading.Thread(target=target) for target in (_old, _new)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert seen == {"old": [1, 2], "new": [1, 2, 3]}
 
 
 @pytest.mark.parametrize("method", ["kmeans", "hdbscan"])
