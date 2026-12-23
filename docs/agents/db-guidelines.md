@@ -92,6 +92,7 @@
 |---------|-----------|--------------|
 | 1 | 8 | Baseline: `indexer_version` column introduced; rescan re-parses sidecar metadata |
 | 2 | 11 | Rescan now also regenerates thumbnails (`missing_only`: absent thumbs only; `full`: all thumbs) |
+| 3 | – | Finds the sidecars of edited (`a-edited.jpg`) and numbered (`a(1).jpg`) photos; rescan looks again for assets without one |
 
 ---
 

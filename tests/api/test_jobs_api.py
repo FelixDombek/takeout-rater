@@ -835,6 +835,56 @@ def test_rescan_worker_sets_indexer_version(tmp_path: Path) -> None:
     assert row[0] == CURRENT_INDEXER_VERSION
 
 
+def test_rescan_finds_sidecar_missed_by_earlier_version(tmp_path: Path) -> None:
+    """Assets indexed without a sidecar get one when the lookup now finds it."""
+    import json  # noqa: E402
+    import time  # noqa: E402
+
+    from fastapi.testclient import TestClient  # noqa: E402
+
+    from takeout_rater.db.connection import open_library_db  # noqa: E402
+    from takeout_rater.db.queries import upsert_asset  # noqa: E402
+    from takeout_rater.ui.app import create_app  # noqa: E402
+
+    (tmp_path / "Trip").mkdir()
+    (tmp_path / "Trip" / "a-bearbeitet.jpg").write_bytes(b"x")
+    sidecar = tmp_path / "Trip" / "a.jpg.supplemental-metadata.json"
+    sidecar.write_text(
+        json.dumps({"title": "a.jpg", "photoTakenTime": {"timestamp": "1599330566"}}),
+        encoding="utf-8",
+    )
+    conn = open_library_db(tmp_path)
+    asset_id = upsert_asset(
+        conn,
+        {
+            "relpath": "Trip/a-bearbeitet.jpg",
+            "filename": "a-bearbeitet.jpg",
+            "ext": ".jpg",
+            "mime": "image/jpeg",
+            "size_bytes": 1,
+            "indexer_version": 2,
+        },
+    )
+    conn.commit()
+
+    client = TestClient(create_app(tmp_path, conn, db_root=tmp_path))
+    resp = client.post("/api/jobs/rescan/start", json={"mode": "missing_only"})
+    assert resp.status_code == 200
+
+    check_conn = open_library_db(tmp_path)
+    deadline = time.monotonic() + 10
+    row = None
+    while time.monotonic() < deadline:
+        row = check_conn.execute(
+            "SELECT taken_at, sidecar_relpath FROM assets WHERE id = ?", (asset_id,)
+        ).fetchone()
+        if row[0] is not None:
+            break
+        time.sleep(0.05)
+    check_conn.close()
+    assert tuple(row) == (1599330566, str(sidecar.relative_to(tmp_path)))
+
+
 def test_rescan_full_regenerates_thumbnail_for_direct_photos_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

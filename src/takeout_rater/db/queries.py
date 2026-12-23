@@ -38,7 +38,8 @@ import regex
 #: that requires existing assets to be re-processed.  Version 1 is the
 #: baseline introduced with the "Rescan library" feature.  Version 2 adds
 #: thumbnail regeneration to the rescan pipeline (HEIC/orientation fixes).
-CURRENT_INDEXER_VERSION: int = 2
+#: Version 3 finds the sidecars of edited and numbered photos.
+CURRENT_INDEXER_VERSION: int = 3
 
 
 @dataclass

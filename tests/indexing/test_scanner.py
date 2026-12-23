@@ -10,6 +10,7 @@ from takeout_rater.indexing.scanner import (
     IMAGE_EXTENSIONS,
     SIDECAR_SUFFIX,
     AssetFile,
+    find_sidecar,
     scan_photos_tree,
 )
 
@@ -164,6 +165,64 @@ def test_scan_dir_associates_sidecar_fallback(tmp_path: Path) -> None:
     sidecar.write_text("{}", encoding="utf-8")
     result = scan_photos_tree(tmp_path)
     assert result[0].sidecar_path == sidecar
+
+
+_LONG = "original_8777a428-8351-4636-ae73-ed9e6d2e7d7f_20220614"
+
+
+@pytest.mark.parametrize(
+    ("image", "sidecar"),
+    [
+        # Numbered files carry the counter at the end of the sidecar name
+        ("a(1).jpg", "a.jpg.supplemental-metadata(1).json"),
+        ("a(1).jpg", "a(1).jpg.supplemental-metadata.json"),
+        ("a b(2).jpg", "a b.supplemental-metadata(2).json"),
+        # Edited photos share the sidecar of the original
+        ("a-bearbeitet.jpg", "a.jpg.supplemental-metadata.json"),
+        ("a-edited.jpg", "a.jpg.supplemental-metadata.json"),
+        ("a-edited.jpg", "a.HEIC.supplemental-metadata.json"),
+        ("a-EFFECTS-bearbeitet.jpg", "a-EFFECTS.jpg.supplemental-metadata.json"),
+        ("a-bearbeitet(1).jpg", "a.jpg.supplemental-metadata(1).json"),
+        ("a(1)-bearbeitet.jpg", "a(1).jpg.supplemental-metadata.json"),
+        # Exports that cut the name before ".json" to 46 characters
+        (
+            "Screenshot_20200716-111147_NYTimes.jpg",
+            "Screenshot_20200716-111147_NYTimes.jpg.supplem.json",
+        ),
+        (
+            "Screenshot_20200716-111147_NYTimes(1).jpg",
+            "Screenshot_20200716-111147_NYTimes.jpg.supplem(1).json",
+        ),
+        (f"{_LONG}.jpg", f"{_LONG}.jpg.supplemental-metadata.json"),
+    ],
+)
+def test_find_sidecar_name_variants(tmp_path: Path, image: str, sidecar: str) -> None:
+    (tmp_path / sidecar).write_text("{}", encoding="utf-8")
+    assert find_sidecar(tmp_path / image) == tmp_path / sidecar
+
+
+@pytest.mark.parametrize(
+    ("image", "sidecar"),
+    [
+        # A different photo that happens to have the same base name
+        ("a(1).jpg", "a.jpg.supplemental-metadata.json"),
+        ("a(1).jpg", "a.jpg.supplemental-metadata(2).json"),
+        ("a.jpg", "a.jpg.supplemental-metadata(1).json"),
+        ("a-bearbeitet(1).jpg", "a.jpg.supplemental-metadata.json"),
+        ("a-EFFECTS.jpg", "a.jpg.supplemental-metadata.json"),
+        (f"{_LONG}-x.jpg", f"{_LONG[:46]}.json"),
+    ],
+)
+def test_find_sidecar_rejects_other_photos(tmp_path: Path, image: str, sidecar: str) -> None:
+    (tmp_path / sidecar).write_text("{}", encoding="utf-8")
+    assert find_sidecar(tmp_path / image) is None
+
+
+def test_find_sidecar_prefers_own_sidecar(tmp_path: Path) -> None:
+    for name in ("a.jpg", "a-edited.jpg"):
+        (tmp_path / f"{name}.supplemental-metadata.json").write_text("{}", encoding="utf-8")
+    found = find_sidecar(tmp_path / "a-edited.jpg")
+    assert found == tmp_path / "a-edited.jpg.supplemental-metadata.json"
 
 
 def test_scan_missing_dir_raises(tmp_path: Path) -> None:
