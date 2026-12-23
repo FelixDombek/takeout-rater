@@ -35,14 +35,6 @@
   line-height: 1.4;
 }
 
-.sidebar-fav-btn {
-  display: block;
-  width: 100%;
-  text-align: center;
-  margin-bottom: 0.4rem;
-  font-size: 0.82rem;
-}
-
 .sidebar-divider {
   height: 1px;
   background: #e4e4e4;
@@ -123,3 +115,21 @@
   }
 }
 
+
+/* ── "Exclude this folder" buttons next to paths (exclude-folder.js) ─────── */
+.exclude-dir-btn {
+  padding: 0 0.3rem;
+  border: 1px solid #bbb;
+  border-radius: 3px;
+  background: transparent;
+  color: inherit;
+  font-size: 0.65rem;
+  line-height: 1.5;
+  vertical-align: middle;
+  cursor: pointer;
+  opacity: 0.75;
+}
+.exclude-dir-btn:hover, .exclude-dir-btn:focus-visible { opacity: 1; border-color: #c0392b; }
+.exclude-dir-btn::before { content: "🚫"; }
+.exclude-dir-btn[aria-pressed="true"] { border-color: #c0392b; opacity: 1; }
+.exclude-dir-btn[aria-pressed="true"]::before { content: "🚫 excluded ✕"; }

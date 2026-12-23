@@ -257,6 +257,7 @@
 {% endblock %}
 
 {% from "_info_tabs.html" import info_tabs %}
+{% from "_path_entry.html" import path_entry %}
 
 {% block content %}
 <div class="detail-nav-row">
@@ -336,9 +337,9 @@
       <tr>
         <td>Path{{ 's' if alias_paths else '' }}</td>
         <td>
-          <small>{{ asset.relpath }}</small>
+          {{ path_entry(asset.relpath, excluded_folders) }}
           {% for alias in alias_paths %}
-          <br><small>{{ alias }}</small>
+          <br>{{ path_entry(alias, excluded_folders) }}
           {% endfor %}
         </td>
       </tr>

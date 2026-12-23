@@ -69,6 +69,34 @@
 
   /* ── Presets ──────────────────────────────────────────────────────────── */
   .sidebar-presets { margin-bottom: 0.65rem; }
+  .filter-entry { margin-bottom: 0.7rem; font-size: 0.82rem; }
+  .filter-title { font-size: 0.78rem; font-weight: 600; color: #555; margin-bottom: 0.25rem; }
+  .filter-check { display: flex; align-items: center; gap: 0.35rem; cursor: pointer; }
+  .filter-name-row { display: flex; gap: 0.3rem; margin-bottom: 0.3rem; }
+  .filter-name-row input {
+    flex: 1;
+    min-width: 0;
+    font-size: 0.82rem;
+    padding: 0.22rem 0.35rem;
+    border: 1px solid #ccc;
+    border-radius: 4px;
+  }
+  .filter-name-row input[aria-invalid="true"] { border-color: #c0392b; }
+  .filter-name-row .btn { font-size: 0.78rem; padding: 0.2rem 0.5rem; }
+  .filter-error { color: #c0392b; font-size: 0.75rem; margin-bottom: 0.3rem; }
+  .filter-clear { font-size: 0.78rem; }
+  .excluded-folders { list-style: none; max-height: 12rem; overflow-y: auto; }
+  .excluded-folders li {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 0.35rem;
+    padding: 0.15rem 0;
+    font-size: 0.75rem;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+  }
+  .excluded-folders .exclude-dir-btn[aria-pressed]::before { content: "✕"; }
   .place-filter select {
     width: 100%;
     font-size: 0.82rem;
@@ -77,7 +105,6 @@
     border-radius: 4px;
     margin-bottom: 0.35rem;
   }
-  .place-filter .place-clear { font-size: 0.78rem; }
   .sidebar-presets select {
     width: 100%;
     font-size: 0.82rem;
@@ -314,31 +341,61 @@
 {# ── Sidebar ─────────────────────────────────────────────────────────────── #}
 <aside class="browse-sidebar app-sidebar">
 
-  {# Photo count + favorites toggle #}
+  {# Photo count #}
   <div class="sidebar-count">
     <span class="toolbar-count">
       {% if total == 0 %}
-        {% if sort_by and total_indexed %}No scored photos for this metric
+        {% if filters_active %}No photos match the filters
+        {% elif sort_by and total_indexed %}No scored photos for this metric
         {% else %}No photos indexed yet{% endif %}
       {% else %}
         {{ total }} {% if dedupe %}unique {% endif %}photo{{ "s" if total != 1 else "" }}
       {% endif %}
       {% if favorited == "1" %}<br>(favorites only){% endif %}
+      {% if name_regex and not name_error %}<br>filename {{ "does not match" if name_not else "matches" }} “{{ name_regex }}”{% endif %}
       {% if place %}<br>in {{ [place.city, place.admin1, (place_facets.countries | selectattr("code", "equalto", place.country_code) | map(attribute="name") | first) if place.country_code else none] | select | unique | join(", ") }}{% endif %}
+      {% if excluded_folders %}<br>{{ excluded_folders | length }} folder{{ "s" if excluded_folders | length != 1 else "" }} excluded{% endif %}
       {% if sort_by %}<br>sorted by score{% endif %}
       {% if min_score is not none or max_score is not none %}<br>filtered by range{% endif %}
     </span>
-    {% if favorited == "1" %}
-      <a class="btn sidebar-fav-btn" href="/assets?page=1">All photos</a>
-    {% else %}
-      <a class="btn sidebar-fav-btn" href="/assets?favorited=1&page=1">⭐ Favorites only</a>
+  </div>
+
+  <div class="sidebar-divider"></div>
+  {# autocomplete=off: a reload must show the URL's filters, not leftover input #}
+  <form id="filter-form" autocomplete="off" onsubmit="applyFilters(); return false;">
+  <div class="sidebar-section-title">Filters</div>
+
+  <div class="filter-entry">
+    <label class="filter-check">
+      <input type="checkbox" id="filter-favorited" onchange="applyFilters()"{% if favorited == "1" %} checked{% endif %}>
+      ⭐ Favorites only
+    </label>
+  </div>
+
+  <div class="filter-entry" id="name-filter">
+    <label class="filter-title" for="filter-name">🔤 Filename</label>
+    <div class="filter-name-row">
+      <input type="text" id="filter-name" value="{{ name_regex }}" maxlength="500" spellcheck="false"
+             placeholder="regex, e.g. ^IMG_2019"
+             title="Regular expression searched anywhere in the filename, ignoring upper/lower case. Use ^ and $ to match the start and end."
+             {%- if name_error %} aria-invalid="true" aria-describedby="filter-name-error"{% endif %}>
+      <button type="submit" class="btn">Go</button>
+    </div>
+    {% if name_error %}
+    <div class="filter-error" id="filter-name-error">Not a valid regex, filter ignored: {{ name_error }}</div>
+    {% endif %}
+    <label class="filter-check">
+      <input type="checkbox" id="filter-name-not" onchange="nameNotChanged()"{% if name_not %} checked{% endif %}>
+      Invert (hide matches)
+    </label>
+    {% if name_regex %}
+    <a class="filter-clear" href="#" onclick="clearNameFilter(); return false;">✕ Clear filename filter</a>
     {% endif %}
   </div>
 
   {% if places_total %}
-  <div class="sidebar-divider"></div>
-  <div class="place-filter" id="place-filter">
-    <div class="sidebar-section-title">📍 Place</div>
+  <div class="filter-entry place-filter" id="place-filter">
+    <div class="filter-title">📍 Place</div>
     <select id="place-country" aria-label="Country" onchange="placeFilterChanged('country')">
       <option value="">— all countries —</option>
       {% for c in place_facets.countries %}
@@ -360,14 +417,32 @@
     </select>
     {% endif %}
     {% if place %}
-    <a class="place-clear" href="#" onclick="placeFilterChanged('clear'); return false;">✕ Clear place filter</a>
+    <a class="filter-clear" href="#" onclick="placeFilterChanged('clear'); return false;">✕ Clear place filter</a>
     {% endif %}
   </div>
   {% elif has_geotagged %}
-  <div class="sidebar-divider"></div>
-  <div class="sidebar-section-title">📍 Place</div>
+  <div class="filter-entry">
+  <div class="filter-title">📍 Place</div>
   <p class="sidebar-note">No place names yet. Run <a href="/jobs#card-geocode">Look up place names</a> on the Jobs page to filter by country and city.</p>
+  </div>
   {% endif %}
+
+  <div class="filter-entry" id="excluded-folders">
+    <div class="filter-title">🚫 Excluded folders</div>
+    {% if excluded_folders %}
+    <ul class="excluded-folders">
+      {% for folder in excluded_folders %}
+      <li>
+        <span>{{ folder }}</span>
+        <button type="button" class="exclude-dir-btn" data-exclude-dir="{{ folder }}" aria-pressed="true"></button>
+      </li>
+      {% endfor %}
+    </ul>
+    {% else %}
+    <p class="sidebar-note">None. Open a photo and click 🚫 next to its path to hide that folder.</p>
+    {% endif %}
+  </div>
+  </form>
 
   {% if sort_options %}
   <div class="sidebar-divider"></div>
@@ -525,7 +600,9 @@
 {% else %}
   <div class="empty-state">
     <h2>No photos found</h2>
-    {% if sort_by and total_indexed %}
+    {% if filters_active %}
+    <p>No photos match the current filters. Change them in the sidebar.</p>
+    {% elif sort_by and total_indexed %}
     <p>No photos have been scored with this metric yet.
        Run the scorer from the <a href="/jobs">Jobs</a> page or use
        <code>takeout-rater score &lt;path&gt;</code> first, then select the metric from the Sort by dropdown.</p>
@@ -581,10 +658,9 @@ const MAX_SORT_LEVELS = 4;
 function applySortFilters() {
   const params = new URLSearchParams();
   params.set("page", "1");
-  const fav = {{ (favorited | tojson) if favorited else "null" }};
-  if (fav) params.set("favorited", fav);
   {% if not dedupe %} params.set("dedupe", "0"); {% endif %}
-  copyPlaceParams(new URLSearchParams(window.location.search), params);
+  copyFilterParams(new URLSearchParams(window.location.search), params);
+  readFilterInputs(params);
 
   const suffixes = ["", "_2", "_3", "_4"];
   for (let i = 0; i < MAX_SORT_LEVELS; i++) {
@@ -667,12 +743,70 @@ function sortSelectChanged(level) {
 
 const PLACE_PARAMS = ["country", "region", "city"];
 
-/** Copy the place filter params (country/region/city) from one query to another. */
-function copyPlaceParams(from, to) {
-  PLACE_PARAMS.forEach(function (k) {
+const FILTER_PARAMS = ["favorited", "name", "name_not"].concat(PLACE_PARAMS);
+
+/** Copy the sidebar filter params from one query to another. */
+function copyFilterParams(from, to) {
+  FILTER_PARAMS.forEach(function (k) {
     const v = from.get(k);
     if (v) to.set(k, v);
   });
+}
+
+/** Write the favorites and filename inputs into a query. */
+function readFilterInputs(params) {
+  const name = document.getElementById("filter-name").value;
+  const set = function (k, v) { if (v) params.set(k, v); else params.delete(k); };
+  set("favorited", document.getElementById("filter-favorited").checked ? "1" : "");
+  set("name", name);
+  set("name_not", name && document.getElementById("filter-name-not").checked ? "1" : "");
+}
+
+/** Navigate to the current view with the favorites and filename inputs applied. */
+function applyFilters() {
+  const params = new URLSearchParams(window.location.search);
+  params.set("page", "1");
+  readFilterInputs(params);
+  window.location.href = "/assets?" + params.toString();
+}
+
+/** Inverting means nothing without an expression, so wait for one. */
+function nameNotChanged() {
+  if (document.getElementById("filter-name").value) applyFilters();
+}
+
+function clearNameFilter() {
+  document.getElementById("filter-name").value = "";
+  applyFilters();
+}
+
+// Back/forward may restore this page as it was left, with the inputs already
+// changed; put them back to what the shown list is filtered by.
+window.addEventListener("pageshow", function (e) {
+  if (e.persisted) document.getElementById("filter-form").reset();
+});
+
+/**
+ * Reload after the excluded folders changed.  Photos above the current spot may
+ * have come or gone, so in date order look up which page the photo at the top
+ * of the view is on now and return there.
+ */
+function reloadBrowse() {
+  const top = window._vs && window._vs.topCard();
+  const params = new URLSearchParams(window.location.search);
+  if (!top || !top.ts || params.get("sort_by")) { window.location.reload(); return; }
+  const query = new URLSearchParams({ timestamp: top.ts });
+  copyFilterParams(params, query);
+  if (params.get("dedupe")) query.set("dedupe", params.get("dedupe"));
+  fetch("/api/timeline/seek?" + query.toString())
+    .then(function (r) { return r.json(); })
+    .then(function (d) {
+      params.set("page", d.page);
+      history.replaceState({ vsPage: d.page, vsCard: top.id, vsCardTop: top.top }, "",
+                           "/assets?" + params.toString());
+    })
+    .catch(function () { /* stay on the same page number */ })
+    .finally(function () { window.location.reload(); });
 }
 
 /**
@@ -682,6 +816,7 @@ function copyPlaceParams(from, to) {
 function placeFilterChanged(level) {
   const params = new URLSearchParams(window.location.search);
   params.set("page", "1");
+  readFilterInputs(params);
   const drop = { country: ["region", "city"], region: ["city"], city: [], clear: PLACE_PARAMS };
   (drop[level] || []).forEach(function (k) { params.delete(k); });
   if (level !== "clear") {
@@ -1170,7 +1305,8 @@ function savePreset() {
     const card = Array.from(grid.querySelectorAll('.card[data-lb-id][data-page="' + p + '"],'
                                                   + '.card[data-lb-id][data-page="' + (p + 1) + '"]'))
       .find(function (c) { return c.getBoundingClientRect().bottom > 0; });
-    return card ? { id: card.dataset.lbId, top: Math.round(card.getBoundingClientRect().top) } : null;
+    return card ? { id: card.dataset.lbId, ts: card.dataset.ts,
+                    top: Math.round(card.getBoundingClientRect().top) } : null;
   }
 
   function restoreTopCard(anchor) {
@@ -1259,6 +1395,7 @@ function savePreset() {
     ensurePage: ensurePage,
     scrollToPage: scrollToPage,
     totalPages: function () { return totalPages; },
+    topCard: topCard,
   };
 
   // ── Boot ──────────────────────────────────────────────────────────────
@@ -1461,7 +1598,16 @@ function savePreset() {
     document.body.style.overflow = '';
     lbImg.src = '';
     lbDetails.innerHTML = '<div class="lb-details-loading">Loading…</div>';
+    if (foldersChanged) reloadBrowse();
   }
+
+  // Folders excluded from within the viewer take effect once it is closed;
+  // changes made in the sidebar apply right away.
+  let foldersChanged = false;
+  document.addEventListener('excluded-folders-changed', function () {
+    foldersChanged = true;
+    if (!lbCard) reloadBrowse();
+  });
 
   // Step to the neighbouring card in DOM order; at the edge of the loaded
   // range, load the adjacent page first.
@@ -1536,10 +1682,9 @@ function savePreset() {
   function browseParams(page) {
     const p = new URLSearchParams();
     p.set('page', page);
-    if (favParam)   p.set('favorited', favParam);
     if (dedupeParam !== '1') p.set('dedupe', dedupeParam);
     if (sortByParam) p.set('sort_by', sortByParam);
-    copyPlaceParams(pageParams, p);
+    copyFilterParams(pageParams, p);
     const minS = pageParams.get('min_score');
     const maxS = pageParams.get('max_score');
     if (minS) p.set('min_score', minS);
@@ -1674,9 +1819,8 @@ function savePreset() {
         const ts = fracToTs(frac);
         const sp = new URLSearchParams();
         sp.set('timestamp', ts);
-        if (favParam)              sp.set('favorited', favParam);
         if (dedupeParam !== '1')   sp.set('dedupe', dedupeParam);
-        copyPlaceParams(pageParams, sp);
+        copyFilterParams(pageParams, sp);
 
         fetch('/api/timeline/seek?' + sp.toString())
           .then(function (r) { return r.json(); })

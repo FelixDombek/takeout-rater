@@ -282,6 +282,61 @@ class PlaceFilter:
 
 
 @dataclass(frozen=True)
+class FileFilter:
+    """Restrict asset queries by filename and by the user's excluded folders.
+
+    ``name_regex`` is a Python regular expression searched (case-insensitively)
+    in ``assets.filename``; ``invert`` keeps the files that do *not* match.
+    With ``exclude_folders``, assets are hidden when any of their paths, the
+    main one or a duplicate's, lies in or below an ``excluded_folders`` entry.
+    """
+
+    name_regex: str | None = None
+    invert: bool = False
+    exclude_folders: bool = False
+
+    def is_empty(self) -> bool:
+        return not (self.name_regex or self.exclude_folders)
+
+    def sql_condition(self, conn: sqlite3.Connection, table: str) -> tuple[str, list[Any]]:
+        """Return ``(condition, params)`` for a WHERE clause.
+
+        *table* is the trusted name or alias of ``assets`` in the query.
+        Registers the SQL function that evaluates the regex on *conn*.
+
+        Raises:
+            re.error: If ``name_regex`` is not a valid regular expression.
+        """
+        conds: list[str] = []
+        params: list[Any] = []
+        if self.name_regex:
+            re.compile(self.name_regex, re.IGNORECASE)  # fail here, not inside SQLite
+            conn.create_function("filename_matches", 2, _filename_matches, deterministic=True)
+            negate = "NOT " if self.invert else ""
+            conds.append(f"{negate}filename_matches(?, {table}.filename)")
+            params.append(self.name_regex)
+        if self.exclude_folders:
+            # Collect the hidden ids once per query from the relpath indexes, one
+            # range per folder ("0" is the character after "/", so the range is
+            # "<folder>/…").  Testing every asset against every folder instead
+            # takes seconds on a large library.
+            below = "{0}.relpath >= xf.relpath || '/' AND {0}.relpath < xf.relpath || '0'"
+            conds.append(
+                f"{table}.id NOT IN ("  # noqa: S608
+                "SELECT xa.id FROM excluded_folders xf CROSS JOIN assets xa"
+                f" WHERE {below.format('xa')}"
+                " UNION ALL SELECT xp.asset_id FROM excluded_folders xf CROSS JOIN asset_paths xp"
+                f" WHERE {below.format('xp')})"
+            )
+        return " AND ".join(conds) or "1 = 1", params
+
+
+def _filename_matches(pattern: str, filename: str) -> bool:
+    """SQL function behind :class:`FileFilter` (``re`` caches the compiled pattern)."""
+    return re.search(pattern, filename, re.IGNORECASE) is not None
+
+
+@dataclass(frozen=True)
 class PageCursor:
     """Keyset position for infinite scroll: a page starts right after (or ends
     right before) the row identified by its sort ``key`` and ``asset_id``.
@@ -343,6 +398,7 @@ def list_assets(
     order_by: str = "taken_at DESC, id DESC",
     favorited: bool | None = None,
     place: PlaceFilter | None = None,
+    files: FileFilter | None = None,
     archived: bool | None = None,
     trashed: bool | None = None,
     ext: str | None = None,
@@ -358,6 +414,7 @@ def list_assets(
             (not user-supplied without validation).
         favorited: If not ``None``, filter to assets where ``favorited`` matches.
         place: Optional place-name filter (see :class:`PlaceFilter`).
+        files: Optional filename / folder filter (see :class:`FileFilter`).
         archived: If not ``None``, filter to assets where ``archived`` matches.
         trashed: If not ``None``, filter to assets where ``trashed`` matches.
         ext: If not ``None``, filter to assets with this file extension (e.g. ``".jpg"``).
@@ -377,6 +434,10 @@ def list_assets(
         place_sql, place_params = place.sql_condition("id")
         conditions.append(place_sql)
         params.extend(place_params)
+    if files is not None:
+        files_sql, files_params = files.sql_condition(conn, "a")
+        conditions.append(files_sql)
+        params.extend(files_params)
     if archived is not None:
         conditions.append("archived = ?")
         params.append(1 if archived else 0)
@@ -400,7 +461,7 @@ def list_assets(
 
     where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
     # order_by is a trusted, code-controlled value — not user input
-    sql = f"SELECT * FROM assets {where} ORDER BY {order_by} LIMIT ? OFFSET ?"  # noqa: S608
+    sql = f"SELECT a.* FROM assets a {where} ORDER BY {order_by} LIMIT ? OFFSET ?"  # noqa: S608
     params.extend([limit, offset])
 
     rows = conn.execute(sql, params).fetchall()
@@ -412,6 +473,7 @@ def count_assets(
     *,
     favorited: bool | None = None,
     place: PlaceFilter | None = None,
+    files: FileFilter | None = None,
     archived: bool | None = None,
     trashed: bool | None = None,
     ext: str | None = None,
@@ -422,6 +484,7 @@ def count_assets(
         conn: Open database connection.
         favorited: Optional favorited filter.
         place: Optional place-name filter (see :class:`PlaceFilter`).
+        files: Optional filename / folder filter (see :class:`FileFilter`).
         archived: Optional archived filter.
         trashed: Optional trashed filter.
         ext: Optional file-extension filter.
@@ -439,6 +502,10 @@ def count_assets(
         place_sql, place_params = place.sql_condition("id")
         conditions.append(place_sql)
         params.extend(place_params)
+    if files is not None:
+        files_sql, files_params = files.sql_condition(conn, "assets")
+        conditions.append(files_sql)
+        params.extend(files_params)
     if archived is not None:
         conditions.append("archived = ?")
         params.append(1 if archived else 0)
@@ -513,6 +580,7 @@ def list_assets_deduped(
     order_by: str = "taken_at DESC, id DESC",
     favorited: bool | None = None,
     place: PlaceFilter | None = None,
+    files: FileFilter | None = None,
     archived: bool | None = None,
     trashed: bool | None = None,
     ext: str | None = None,
@@ -533,6 +601,7 @@ def list_assets_deduped(
             table alias).
         favorited: Optional favorited filter.
         place: Optional place-name filter (see :class:`PlaceFilter`).
+        files: Optional filename / folder filter (see :class:`FileFilter`).
         archived: Optional archived filter.
         trashed: Optional trashed filter.
         ext: Optional file-extension filter (e.g. ``".jpg"``).
@@ -553,6 +622,10 @@ def list_assets_deduped(
             place_sql, place_params = place.sql_condition(f"{alias}.id")
             conds.append(place_sql)
             vals.extend(place_params)
+        if files is not None:
+            files_sql, files_params = files.sql_condition(conn, alias)
+            conds.append(files_sql)
+            vals.extend(files_params)
         if archived is not None:
             conds.append(f"{alias}.archived = ?")
             vals.append(1 if archived else 0)
@@ -598,6 +671,7 @@ def count_assets_deduped(
     *,
     favorited: bool | None = None,
     place: PlaceFilter | None = None,
+    files: FileFilter | None = None,
     archived: bool | None = None,
     trashed: bool | None = None,
     ext: str | None = None,
@@ -611,6 +685,7 @@ def count_assets_deduped(
         conn: Open database connection.
         favorited: Optional favorited filter.
         place: Optional place-name filter (see :class:`PlaceFilter`).
+        files: Optional filename / folder filter (see :class:`FileFilter`).
         archived: Optional archived filter.
         trashed: Optional trashed filter.
         ext: Optional file-extension filter.
@@ -628,6 +703,10 @@ def count_assets_deduped(
         place_sql, place_params = place.sql_condition("id")
         conditions.append(place_sql)
         params.extend(place_params)
+    if files is not None:
+        files_sql, files_params = files.sql_condition(conn, "assets")
+        conditions.append(files_sql)
+        params.extend(files_params)
     if archived is not None:
         conditions.append("archived = ?")
         params.append(1 if archived else 0)
@@ -757,6 +836,7 @@ def count_assets_newer_than(
     *,
     favorited: bool | None = None,
     place: PlaceFilter | None = None,
+    files: FileFilter | None = None,
     deduped: bool = False,
 ) -> int:
     """Count assets with ``taken_at`` strictly greater than *timestamp*.
@@ -771,6 +851,7 @@ def count_assets_newer_than(
             are counted.
         favorited: Optional favorited filter.
         place: Optional place-name filter (see :class:`PlaceFilter`).
+        files: Optional filename / folder filter (see :class:`FileFilter`).
         deduped: If ``True``, count only the representative (lowest ``id``) of
             each SHA-256 group, matching the behaviour of
             :func:`list_assets_deduped`.
@@ -788,6 +869,10 @@ def count_assets_newer_than(
         place_sql, place_params = place.sql_condition("id")
         conditions.append(place_sql)
         params.extend(place_params)
+    if files is not None:
+        files_sql, files_params = files.sql_condition(conn, "assets")
+        conditions.append(files_sql)
+        params.extend(files_params)
 
     where = f"WHERE {' AND '.join(conditions)}"
 
@@ -1018,6 +1103,7 @@ def list_assets_by_score(
     descending: bool = True,
     favorited: bool | None = None,
     place: PlaceFilter | None = None,
+    files: FileFilter | None = None,
     trashed: bool | None = None,
     min_score: float | None = None,
     max_score: float | None = None,
@@ -1038,6 +1124,7 @@ def list_assets_by_score(
         descending: ``True`` (default) → highest score first.
         favorited: Optional favorited filter.
         place: Optional place-name filter (see :class:`PlaceFilter`).
+        files: Optional filename / folder filter (see :class:`FileFilter`).
         trashed: Optional trashed filter.
         min_score: Optional inclusive lower bound on the score value.
         max_score: Optional inclusive upper bound on the score value.
@@ -1065,6 +1152,10 @@ def list_assets_by_score(
         place_sql, place_params = place.sql_condition("a.id")
         conditions.append(place_sql)
         params.extend(place_params)
+    if files is not None:
+        files_sql, files_params = files.sql_condition(conn, "a")
+        conditions.append(files_sql)
+        params.extend(files_params)
     if trashed is not None:
         conditions.append("a.trashed = ?")
         params.append(1 if trashed else 0)
@@ -1117,6 +1208,7 @@ def count_assets_with_score(
     *,
     favorited: bool | None = None,
     place: PlaceFilter | None = None,
+    files: FileFilter | None = None,
     trashed: bool | None = None,
     min_score: float | None = None,
     max_score: float | None = None,
@@ -1130,6 +1222,7 @@ def count_assets_with_score(
         variant_id: Variant identifier.
         favorited: Optional favorited filter.
         place: Optional place-name filter (see :class:`PlaceFilter`).
+        files: Optional filename / folder filter (see :class:`FileFilter`).
         trashed: Optional trashed filter.
         min_score: Optional inclusive lower bound on the score value.
         max_score: Optional inclusive upper bound on the score value.
@@ -1151,6 +1244,10 @@ def count_assets_with_score(
         place_sql, place_params = place.sql_condition("a.id")
         conditions.append(place_sql)
         params.extend(place_params)
+    if files is not None:
+        files_sql, files_params = files.sql_condition(conn, "a")
+        conditions.append(files_sql)
+        params.extend(files_params)
     if trashed is not None:
         conditions.append("a.trashed = ?")
         params.append(1 if trashed else 0)
@@ -1191,6 +1288,7 @@ def list_assets_multi_sort(
     offset: int = 0,
     favorited: bool | None = None,
     place: PlaceFilter | None = None,
+    files: FileFilter | None = None,
     trashed: bool | None = None,
 ) -> list[tuple[AssetRow, float]]:
     """Return assets sorted by multiple score criteria.
@@ -1205,6 +1303,7 @@ def list_assets_multi_sort(
         offset: Rows to skip (for pagination).
         favorited: Optional favorited filter (applied at the asset level).
         place: Optional place-name filter (see :class:`PlaceFilter`).
+        files: Optional filename / folder filter (see :class:`FileFilter`).
         trashed: Optional trashed filter.
 
     Returns:
@@ -1250,6 +1349,10 @@ def list_assets_multi_sort(
         place_sql, place_params = place.sql_condition("a.id")
         conditions.append(place_sql)
         where_params.extend(place_params)
+    if files is not None:
+        files_sql, files_params = files.sql_condition(conn, "a")
+        conditions.append(files_sql)
+        where_params.extend(files_params)
     if trashed is not None:
         conditions.append("a.trashed = ?")
         where_params.append(1 if trashed else 0)
@@ -1293,6 +1396,7 @@ def count_assets_multi_sort(
     *,
     favorited: bool | None = None,
     place: PlaceFilter | None = None,
+    files: FileFilter | None = None,
     trashed: bool | None = None,
 ) -> int:
     """Count assets that satisfy a multi-criteria sort/filter specification.
@@ -1304,6 +1408,7 @@ def count_assets_multi_sort(
         criteria: Ordered list of sort levels.
         favorited: Optional favorited filter.
         place: Optional place-name filter (see :class:`PlaceFilter`).
+        files: Optional filename / folder filter (see :class:`FileFilter`).
         trashed: Optional trashed filter.
 
     Returns:
@@ -1343,6 +1448,10 @@ def count_assets_multi_sort(
         place_sql, place_params = place.sql_condition("a.id")
         conditions.append(place_sql)
         where_params.extend(place_params)
+    if files is not None:
+        files_sql, files_params = files.sql_condition(conn, "a")
+        conditions.append(files_sql)
+        where_params.extend(files_params)
     if trashed is not None:
         conditions.append("a.trashed = ?")
         where_params.append(1 if trashed else 0)
@@ -3242,6 +3351,42 @@ def list_place_facets(
             ).fetchall()
         ]
     return result
+
+
+# ---------------------------------------------------------------------------
+# Excluded folders
+# ---------------------------------------------------------------------------
+
+
+def list_excluded_folders(conn: sqlite3.Connection) -> list[str]:
+    """Return the folders hidden from the Assets page, in alphabetical order."""
+    rows = conn.execute("SELECT relpath FROM excluded_folders ORDER BY relpath").fetchall()
+    return [row[0] for row in rows]
+
+
+def add_excluded_folder(conn: sqlite3.Connection, relpath: str) -> None:
+    """Hide *relpath* (relative to the photos root) and everything below it.
+
+    Does nothing if the folder is already excluded.
+
+    Raises:
+        ValueError: If *relpath* is empty, i.e. names the photos root itself.
+    """
+    relpath = relpath.strip("/")
+    if not relpath:
+        raise ValueError("The photos root itself cannot be excluded")
+    conn.execute(
+        "INSERT OR IGNORE INTO excluded_folders (relpath, created_at) VALUES (?, ?)",
+        (relpath, int(time.time())),
+    )
+    conn.commit()
+
+
+def remove_excluded_folder(conn: sqlite3.Connection, relpath: str) -> bool:
+    """Show *relpath* again.  Returns ``False`` if it was not excluded."""
+    cursor = conn.execute("DELETE FROM excluded_folders WHERE relpath = ?", (relpath.strip("/"),))
+    conn.commit()
+    return cursor.rowcount > 0
 
 
 # ---------------------------------------------------------------------------

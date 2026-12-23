@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import datetime
 import json
+import re
 import sqlite3
 from collections.abc import Callable, Generator
 from functools import partial as partial_fn
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 
 from takeout_rater.db.queries import (
     AssetRow,
+    FileFilter,
     PageCursor,
     PlaceFilter,
     SortCriterion,
@@ -37,6 +39,7 @@ from takeout_rater.db.queries import (
     list_assets_multi_sort,
     list_available_score_metrics_with_variants,
     list_clip_user_tags,
+    list_excluded_folders,
     list_place_facets,
     list_view_presets,
 )
@@ -286,6 +289,30 @@ def _parse_place(country: str | None, region: str | None, city: str | None) -> P
     return None if pf.is_empty() else pf
 
 
+def _clean_name_regex(name: str | None) -> tuple[str | None, str | None]:
+    """Validate the ``name`` query param; return ``(regex, error message)``.
+
+    An invalid expression yields no regex, so the page still renders (without
+    the filter) and can show what is wrong.
+    """
+    name = (name or "")[:500]
+    if not name:
+        return None, None
+    try:
+        re.compile(name, re.IGNORECASE)
+    except (re.error, OverflowError, RecursionError) as exc:
+        return None, str(exc)
+    return name, None
+
+
+def _file_filter(
+    name_regex: str | None, name_not: str | None, excluded_folders: list[str]
+) -> FileFilter | None:
+    """Build the :class:`FileFilter` for the browse queries (``None`` when unset)."""
+    ff = FileFilter(name_regex, name_not == "1", exclude_folders=bool(excluded_folders))
+    return None if ff.is_empty() else ff
+
+
 @router.get("/assets", response_class=HTMLResponse)
 def browse_assets(
     request: Request,
@@ -311,6 +338,8 @@ def browse_assets(
     country: str | None = None,
     region: str | None = None,
     city: str | None = None,
+    name: str | None = None,
+    name_not: str | None = None,
     partial: str = "0",
     cursor_dir: str | None = None,
     cursor_key: str | None = None,
@@ -318,6 +347,9 @@ def browse_assets(
     conn: sqlite3.Connection = Depends(_get_conn),  # noqa: B008
 ) -> HTMLResponse:
     """Render the browse page with paginated asset thumbnails.
+
+    Photos in folders on the excluded list (see ``/api/excluded-folders``) are
+    always left out.
 
     Query parameters:
     - ``page``: 1-based page number (default 1).
@@ -338,6 +370,9 @@ def browse_assets(
     - ``country`` / ``region`` / ``city``: Optional place filters (ISO country
       code, first-level region name, city name) matched against
       ``asset_places``.  Only geotagged photos with a looked-up place match.
+    - ``name``: Python regular expression searched in the filename, ignoring
+      case.  ``name_not=1`` shows the files that do not match instead.  An
+      invalid expression is ignored and reported in the sidebar.
     - ``partial``: ``"1"`` to return only a card fragment (for infinite scroll
       fetch requests); ``"0"`` (default) to return the full page.
     - ``cursor_dir`` / ``cursor_key`` / ``cursor_id``: optional keyset position
@@ -348,6 +383,9 @@ def browse_assets(
       for multi-level sorts, which always use ``page``.
     """
     place = _parse_place(country, region, city)
+    name_regex, name_error = _clean_name_regex(name)
+    excluded_folders = list_excluded_folders(conn)
+    files = _file_filter(name_regex, name_not, excluded_folders)
     page = max(1, page)
     offset = (page - 1) * _PAGE_SIZE
     is_partial = partial == "1"
@@ -416,11 +454,17 @@ def browse_assets(
                 offset=offset,
                 favorited=fav_filter,
                 place=place,
+                files=files,
             )
             assets = [a for a, _ in asset_score_pairs]
             score_map = {a.id: s for a, s in asset_score_pairs}
             count_total = partial_fn(
-                count_assets_multi_sort, conn, criteria, favorited=fav_filter, place=place
+                count_assets_multi_sort,
+                conn,
+                criteria,
+                favorited=fav_filter,
+                place=place,
+                files=files,
             )
         else:
             asset_score_pairs = list_assets_by_score(
@@ -434,6 +478,7 @@ def browse_assets(
                 descending=eff_desc,
                 favorited=fav_filter,
                 place=place,
+                files=files,
                 min_score=eff_min,
                 max_score=eff_max,
             )
@@ -447,6 +492,7 @@ def browse_assets(
                 variant_id=variant_id,
                 favorited=fav_filter,
                 place=place,
+                files=files,
                 min_score=eff_min,
                 max_score=eff_max,
             )
@@ -458,8 +504,11 @@ def browse_assets(
             cursor=cursor,
             favorited=fav_filter,
             place=place,
+            files=files,
         )
-        count_total = partial_fn(count_assets_deduped, conn, favorited=fav_filter, place=place)
+        count_total = partial_fn(
+            count_assets_deduped, conn, favorited=fav_filter, place=place, files=files
+        )
     else:
         assets = list_assets(
             conn,
@@ -468,8 +517,9 @@ def browse_assets(
             cursor=cursor,
             favorited=fav_filter,
             place=place,
+            files=files,
         )
-        count_total = partial_fn(count_assets, conn, favorited=fav_filter, place=place)
+        count_total = partial_fn(count_assets, conn, favorited=fav_filter, place=place, files=files)
 
     if cursor is not None and cursor.direction == "before" and not use_multi_sort:
         # "before" pages end where the requested page's successor starts, so a
@@ -497,6 +547,9 @@ def browse_assets(
 
     total = count_total()
     total_pages = max(1, (total + _PAGE_SIZE - 1) // _PAGE_SIZE)
+    if total and page > total_pages:
+        # E.g. a reload after excluding a folder made the list shorter.
+        return RedirectResponse(str(request.url.include_query_params(page=total_pages)))
 
     # Build sort options from registered scorer specs, but only include
     # metrics that actually have scored results from a completed run.
@@ -573,6 +626,11 @@ def browse_assets(
             "presets": presets,
             # dedupe is only actively applied when not sorting by score metric
             "dedupe": dedup_enabled and sort_parsed is None,
+            "name_regex": name or "",
+            "name_not": name_not == "1",
+            "name_error": name_error,
+            "excluded_folders": excluded_folders,
+            "filters_active": bool(files or place or fav_filter),
             "place": place,
             "place_facets": place_facets,
             "places_total": places_total,
@@ -629,6 +687,7 @@ def asset_detail(
         "exif_data": exif_data,
         "phash_hex": phash_hex,
         "ocr": ocr_row,
+        "excluded_folders": list_excluded_folders(conn),
     }
     if partial == "1":
         return templates.TemplateResponse("detail_partial.html", ctx)
@@ -1275,6 +1334,8 @@ def timeline_seek(
     country: str | None = None,
     region: str | None = None,
     city: str | None = None,
+    name: str | None = None,
+    name_not: str | None = None,
     conn: sqlite3.Connection = Depends(_get_conn),  # noqa: B008
 ) -> JSONResponse:
     """Return the 1-based page number for the given Unix timestamp.
@@ -1287,6 +1348,7 @@ def timeline_seek(
     - ``favorited``: ``"1"`` to restrict to favorited assets.
     - ``dedupe``: ``"0"`` to include duplicate files; defaults to ``"1"``.
     - ``country`` / ``region`` / ``city``: place filters, as on ``/assets``.
+    - ``name`` / ``name_not``: filename filter, as on ``/assets``.
 
     Returns ``{"page": N}`` where *N* is the 1-based page that contains photos
     taken around the requested time.
@@ -1299,6 +1361,7 @@ def timeline_seek(
         timestamp,
         favorited=fav_filter,
         place=_parse_place(country, region, city),
+        files=_file_filter(_clean_name_regex(name)[0], name_not, list_excluded_folders(conn)),
         deduped=dedup_enabled,
     )
     page = max(1, count // _PAGE_SIZE + 1)

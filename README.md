@@ -47,7 +47,7 @@ Enter the new path and click **Save & continue**.
 
 - **Indexes** your photo library in place (read-only)
 - **Scores** photos using pluggable scorers (aesthetic quality, media type, …)
-- **Browses** your library via a local web UI with filters and sorting
+- **Browses** your library via a local web UI with sorting and filters (favorites, filename regex, place, excluded folders)
 - **Maps** geotagged photos with a timeline to explore where you were when
 - **Names places** from GPS (country / region / city, fully offline via GeoNames) so you can filter by place
 - **Finds trips and events** from photo times and GPS (trips away from home, photo bursts), with place names and a cover photo; a Story view splits each trip into chapters where the scene changes (CLIP)

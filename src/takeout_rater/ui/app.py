@@ -19,6 +19,7 @@ from takeout_rater.api.clip_routes import router as clip_router
 from takeout_rater.api.clusters import router as clusters_router
 from takeout_rater.api.config_routes import router as config_router
 from takeout_rater.api.faces import router as faces_router
+from takeout_rater.api.folders import router as folders_router
 from takeout_rater.api.jobs import router as jobs_router
 from takeout_rater.api.map_routes import router as map_router
 from takeout_rater.api.moods import router as moods_router
@@ -133,6 +134,7 @@ def create_app(
     app.include_router(albums_router)
     app.include_router(clusters_router)
     app.include_router(presets_router)
+    app.include_router(folders_router)
     app.include_router(jobs_router)
     app.include_router(search_router)
     app.include_router(clip_router)

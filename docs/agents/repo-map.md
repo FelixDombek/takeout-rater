@@ -65,6 +65,7 @@ takeout-rater/
 | **API routers** | |
 | `api/assets.py` | Routes: `GET /assets`, `GET /assets/{id}`, `GET /thumbs/{id}`, `GET /api/timeline`, `GET /api/timeline/seek` |
 | `api/clusters.py` | Routes: `GET /clusters`, `GET /clusters/{id}` |
+| `api/folders.py` | Routes: `GET/POST/DELETE /api/excluded-folders` (folders hidden from the Assets page) |
 | `api/presets.py` | Routes: `GET/POST /api/presets`, `DELETE /api/presets/{id}` |
 | `api/config_routes.py` | Routes: `GET /health`, `GET /api/config`, `GET /api/library/status`, `POST /api/config/takeout-path`, `POST /api/config/open-picker` |
 | `api/jobs.py` | Routes: `GET /api/jobs/status`, `GET /api/jobs/scorers`, `POST /api/jobs/{type}/start` (index, score, cluster, export, rehash, rescan) |

@@ -55,6 +55,14 @@
   recompute stale rows.
 - Listing queries take `place: PlaceFilter | None`.
 
+### Filename and folder filters
+
+- `excluded_folders` (schema v21) lists folders hidden from the Assets page,
+  relative to the photos root; an entry covers its subfolders.  An asset is
+  hidden when any of its paths (`assets.relpath` or `asset_paths`) is in one.
+- Listing queries take `files: FileFilter | None` (filename regex, optional
+  inversion, excluded folders).  Other pages do not apply it.
+
 ### Indexer versioning
 
 - `assets.indexer_version` (INTEGER, nullable) tracks which version of the
