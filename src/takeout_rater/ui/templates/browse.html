@@ -382,7 +382,7 @@
       <button type="submit" class="btn">Go</button>
     </div>
     {% if name_error %}
-    <div class="filter-error" id="filter-name-error">Not a valid regex, filter ignored: {{ name_error }}</div>
+    <div class="filter-error" id="filter-name-error">{{ name_error }}</div>
     {% endif %}
     <label class="filter-check">
       <input type="checkbox" id="filter-name-not" onchange="nameNotChanged()"{% if name_not %} checked{% endif %}>

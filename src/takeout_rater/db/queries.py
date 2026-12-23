@@ -28,6 +28,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import regex
+
 # ---------------------------------------------------------------------------
 # Indexer versioning
 # ---------------------------------------------------------------------------
@@ -285,7 +287,7 @@ class PlaceFilter:
 class FileFilter:
     """Restrict asset queries by filename and by the user's excluded folders.
 
-    ``name_regex`` is a Python regular expression searched (case-insensitively)
+    ``name_regex`` is a regular expression (:mod:`regex` syntax) searched (case-insensitively)
     in ``assets.filename``; ``invert`` keeps the files that do *not* match.
     With ``exclude_folders``, assets are hidden when any of their paths, the
     main one or a duplicate's, lies in or below an ``excluded_folders`` entry.
@@ -305,16 +307,14 @@ class FileFilter:
         Registers the SQL function that evaluates the regex on *conn*.
 
         Raises:
-            re.error: If ``name_regex`` is not a valid regular expression.
+            regex.error: If ``name_regex`` is not a valid regular expression.
         """
         conds: list[str] = []
         params: list[Any] = []
         if self.name_regex:
-            re.compile(self.name_regex, re.IGNORECASE)  # fail here, not inside SQLite
-            conn.create_function("filename_matches", 2, _filename_matches, deterministic=True)
+            conn.create_function("filename_matches", 1, _filename_matcher(self.name_regex))
             negate = "NOT " if self.invert else ""
-            conds.append(f"{negate}filename_matches(?, {table}.filename)")
-            params.append(self.name_regex)
+            conds.append(f"{negate}filename_matches({table}.filename)")
         if self.exclude_folders:
             # Collect the hidden ids once per query from the relpath indexes, one
             # range per folder ("0" is the character after "/", so the range is
@@ -331,9 +331,41 @@ class FileFilter:
         return " AND ".join(conds) or "1 = 1", params
 
 
-def _filename_matches(pattern: str, filename: str) -> bool:
-    """SQL function behind :class:`FileFilter` (``re`` caches the compiled pattern)."""
-    return re.search(pattern, filename, re.IGNORECASE) is not None
+#: Wall-clock seconds one query may spend with a filename regex.  Ordinary
+#: expressions need well under one second for 200k photos.
+NAME_REGEX_TIMEOUT = 5.0
+
+#: Expressions that ran into the timeout; not tried again until a restart.
+_slow_name_regexes: set[str] = set()
+
+
+def is_slow_name_regex(pattern: str) -> bool:
+    """Whether *pattern* exceeded :data:`NAME_REGEX_TIMEOUT` in an earlier query."""
+    return pattern in _slow_name_regexes
+
+
+def _filename_matcher(pattern: str) -> Callable[[str], bool]:
+    """Return the SQL function behind :class:`FileFilter` for one query.
+
+    Some valid expressions backtrack exponentially, and :mod:`re` cannot be
+    interrupted.  :mod:`regex` can, and it lets other threads run meanwhile
+    (``concurrent``).  On timeout the pattern is remembered and the query fails
+    with :class:`sqlite3.OperationalError`.
+    """
+    compiled = regex.compile(pattern, regex.IGNORECASE)
+    deadline = time.monotonic() + NAME_REGEX_TIMEOUT
+
+    def matches(filename: str) -> bool:
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            return compiled.search(filename, timeout=remaining, concurrent=True) is not None
+        except TimeoutError:
+            _slow_name_regexes.add(pattern)
+            raise
+
+    return matches
 
 
 @dataclass(frozen=True)

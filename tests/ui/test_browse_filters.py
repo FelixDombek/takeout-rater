@@ -161,6 +161,25 @@ def test_invalid_regex_is_reported_and_ignored(client: TestClient) -> None:
     assert len(_shown(resp.text)) == len(_PHOTOS)
 
 
+def test_runaway_regex_times_out_and_is_reported(
+    client: TestClient, db: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from takeout_rater.db import queries
+
+    monkeypatch.setattr(queries, "NAME_REGEX_TIMEOUT", 0.2)
+    monkeypatch.setattr(queries, "_slow_name_regexes", set())
+    db.execute("UPDATE assets SET filename = ? WHERE id = 1", ("a" * 60 + ".jpg",))
+    db.commit()
+    params = {"name": "(a|aa)+$"}  # exponential backtracking
+    resp = client.get("/assets", params=params)
+    assert resp.status_code == 200
+    assert "takes too long" in resp.text
+    assert len(_shown(resp.text)) == len(_PHOTOS)
+    # Follow-up requests ignore the expression right away, without a redirect.
+    partial = client.get("/assets", params={**params, "partial": "1"}, follow_redirects=False)
+    assert partial.status_code == 200
+
+
 def test_no_match_message(client: TestClient) -> None:
     html = client.get("/assets", params={"name": "nothing"}).text
     assert "No photos match the filters" in html

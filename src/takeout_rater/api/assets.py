@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import datetime
 import json
-import re
 import sqlite3
 from collections.abc import Callable, Generator
 from functools import partial as partial_fn
 from pathlib import Path
 
+import regex
 from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 
@@ -33,6 +33,7 @@ from takeout_rater.db.queries import (
     get_ocr_text,
     get_phash,
     get_taken_at_range,
+    is_slow_name_regex,
     list_assets,
     list_assets_by_score,
     list_assets_deduped,
@@ -292,16 +293,18 @@ def _parse_place(country: str | None, region: str | None, city: str | None) -> P
 def _clean_name_regex(name: str | None) -> tuple[str | None, str | None]:
     """Validate the ``name`` query param; return ``(regex, error message)``.
 
-    An invalid expression yields no regex, so the page still renders (without
+    An invalid or too slow expression yields no regex, so the page still renders (without
     the filter) and can show what is wrong.
     """
     name = (name or "")[:500]
     if not name:
         return None, None
     try:
-        re.compile(name, re.IGNORECASE)
-    except (re.error, OverflowError, RecursionError) as exc:
-        return None, str(exc)
+        regex.compile(name, regex.IGNORECASE)
+    except (regex.error, OverflowError, RecursionError) as exc:
+        return None, f"Not a valid regex, filter ignored: {exc}"
+    if is_slow_name_regex(name):
+        return None, "This regex takes too long to evaluate, filter ignored."
     return name, None
 
 
@@ -370,7 +373,7 @@ def browse_assets(
     - ``country`` / ``region`` / ``city``: Optional place filters (ISO country
       code, first-level region name, city name) matched against
       ``asset_places``.  Only geotagged photos with a looked-up place match.
-    - ``name``: Python regular expression searched in the filename, ignoring
+    - ``name``: regular expression searched in the filename, ignoring
       case.  ``name_not=1`` shows the files that do not match instead.  An
       invalid expression is ignored and reported in the sidebar.
     - ``partial``: ``"1"`` to return only a card fragment (for infinite scroll

@@ -27,7 +27,7 @@ from takeout_rater.api.presets import router as presets_router
 from takeout_rater.api.search import router as search_router
 from takeout_rater.api.smart_albums import router as smart_albums_router
 from takeout_rater.api.trips import router as trips_router
-from takeout_rater.db.queries import asset_location
+from takeout_rater.db.queries import asset_location, is_slow_name_regex
 
 _TEMPLATES_DIR = Path(__file__).parent / "templates"
 
@@ -143,6 +143,21 @@ def create_app(
     app.include_router(trips_router)
     app.include_router(smart_albums_router)
     app.include_router(moods_router)
+
+    @app.exception_handler(sqlite3.OperationalError)
+    def retry_without_slow_regex(
+        request: Request, exc: sqlite3.OperationalError
+    ) -> RedirectResponse:
+        """Repeat a request whose filename regex timed out.
+
+        The expression is now known to be slow, so the second attempt ignores
+        it and the page says why.  Any other database error is passed on.
+        """
+        name = request.query_params.get("name", "")[:500]  # as cut off by the browse routes
+        timed_out = "user-defined function" in str(exc) and is_slow_name_regex(name)
+        if request.method == "GET" and timed_out:
+            return RedirectResponse(str(request.url))
+        raise exc
 
     @app.get("/")
     def redirect_to_browse(request: Request) -> RedirectResponse:
