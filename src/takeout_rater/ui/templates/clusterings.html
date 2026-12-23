@@ -3,7 +3,7 @@
 {% block title %}Clusterings – takeout-rater{% endblock %}
 
 {% block head %}
-<link rel="stylesheet" href="/static/clustering-shared.css">
+<link rel="stylesheet" href="{{ static_url('clustering-shared.css') }}">
 {% endblock %}
 
 {% block content %}
@@ -244,7 +244,7 @@
   </div>
 {% endif %}
 
-<script src="/static/clustering-shared.js"></script>
+<script src="{{ static_url('clustering-shared.js') }}"></script>
 <script>
 (function () {
   // Load available scorers for the Export dropdown

@@ -3,7 +3,7 @@
 {% block title %}Faces – takeout-rater{% endblock %}
 
 {% block head %}
-<link rel="stylesheet" href="/static/clustering-shared.css">
+<link rel="stylesheet" href="{{ static_url('clustering-shared.css') }}">
 <style>
   .faces-page { max-width: 1200px; margin: 0 auto; }
   .faces-page h1 { font-size: 1.4rem; margin-bottom: 0.25rem; }
@@ -228,7 +228,7 @@
   no images or embeddings leave your machine.
 </p>
 
-<script src="/static/clustering-shared.js"></script>
+<script src="{{ static_url('clustering-shared.js') }}"></script>
 <script>
 (function () {
   var _pollers = {};
