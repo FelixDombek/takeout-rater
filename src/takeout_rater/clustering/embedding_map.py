@@ -60,6 +60,7 @@ _COORD_DECIMALS = 4
 _MIN_UMAP_N = 15  # UMAP needs at least this many samples to be meaningful
 _MIN_CLUSTERS = 2  # always create at least 2 clusters when n ≥ 2
 _DEFAULT_MAX_CLUSTERS = 24  # cap to keep the legend readable
+_HDBSCAN_MIN_SAMPLES = 15  # neighbours that define local density, as in the UMAP step
 _CLUSTERING_METHODS = {"kmeans", "hdbscan"}
 
 
@@ -161,7 +162,10 @@ def _cluster_coords(
     from sklearn.cluster import HDBSCAN
 
     min_cluster_size = max(2, math.ceil(n / max_clusters))
-    clusterer = HDBSCAN(min_cluster_size=min_cluster_size, copy=True)
+    # min_samples defaults to min_cluster_size, and HDBSCAN keeps that many
+    # neighbours of every point in memory: over 10 GB for 120,000 photos.
+    min_samples = min(_HDBSCAN_MIN_SAMPLES, min_cluster_size)
+    clusterer = HDBSCAN(min_cluster_size=min_cluster_size, min_samples=min_samples, copy=True)
     labels = clusterer.fit_predict(coords)
     labels = _cap_hdbscan_clusters(coords, labels, max_clusters=max_clusters)
     labels = _normalise_cluster_labels(labels)
