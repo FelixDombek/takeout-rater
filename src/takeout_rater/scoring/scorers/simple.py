@@ -44,9 +44,9 @@ class SimpleScorer(BaseScorer):
                 "(variance of an edge filter), how bright it is and how wide its tonal "
                 "range is (mean and standard deviation of greyscale intensity), and how "
                 "grainy it is (difference between the image and a slightly blurred copy, "
-                "as RMS). All scores run from 0 to 100. Pick a variant to measure the "
-                "property you care about."
+                "as RMS). Pick a variant to measure the property you care about."
             ),
+            scale="0–100",
             version="1",
             variants=(
                 VariantSpec(

@@ -86,6 +86,7 @@ class PersonalTasteScorer(LibraryScorer):
                 "Needs at least 10 favourites; uses the search embeddings, so it needs no "
                 "download and runs in seconds. Re-run after indexing new photos."
             ),
+            scale="0–1 (percentile), plus a raw score from about −5 to 5",
             version="1",
             variants=(
                 VariantSpec(

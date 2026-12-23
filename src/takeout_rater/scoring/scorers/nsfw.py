@@ -75,9 +75,10 @@ class NSFWScorer(BaseScorer):
                 "Estimates whether a photo is safe for work or contains mature content, "
                 "using a neural network fine-tuned for this task "
                 "(Falconsai/nsfw_image_detection, a Vision Transformer classifier). The "
-                "score is a probability: close to 0 is safe, close to 1 is likely not "
-                "safe for work (NSFW). Requires ~330 MB model download."
+                "score is the probability that the photo is not safe for work (NSFW). "
+                "Requires ~330 MB model download."
             ),
+            scale="0–1 (0 = safe, 1 = not safe for work)",
             version="1",
             variants=(
                 VariantSpec(

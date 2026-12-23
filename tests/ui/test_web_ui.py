@@ -410,8 +410,8 @@ def test_scores_tab_label_and_description_tooltip(tmp_path: Path, partial: str) 
 
     html = client.get(f"/assets/{asset_id}?partial={partial}").text
 
-    descriptions = {s.scorer_id: s.description for s in list_specs()}
-    title = escape(descriptions["aesthetic"])
+    specs = {s.scorer_id: s for s in list_specs()}
+    title = escape(f"{specs['aesthetic'].description}\nScale: 0–10")
     assert f'title="{title}">aesthetic: <span class="lb-muted">laion_v2</span> – aesthetic' in html
     assert ">brisque – brisque_quality<" in html
     # A scorer that is no longer registered still shows its scores, without a tooltip.

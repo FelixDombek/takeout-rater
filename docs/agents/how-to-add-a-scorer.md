@@ -38,6 +38,7 @@ class MyScorer(BaseScorer):
             # Plain language first, technical terms in parentheses. Shown on the
             # Scoring page and as a tooltip in the lightbox Scores tab.
             description="What this scorer measures (algorithm or model name).",
+            scale="0–100",  # own line in the UI; add license="..." if users should know it
             variants=(
                 VariantSpec(
                     variant_id="default",

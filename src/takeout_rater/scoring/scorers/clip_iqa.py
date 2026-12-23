@@ -90,10 +90,10 @@ class CLIPIQAScorer(BaseScorer):
                 "Estimates photo quality without any quality-specific training by asking "
                 "a language-vision model whether the image looks more like a 'Good "
                 "photo.' or a 'Bad photo.' (CLIP-IQA: zero-shot CLIP ViT-L/14 text–image "
-                "similarity, softmax over the two prompts). Scores run from 0 to 1, "
-                "higher is better. Shares the ~900 MB CLIP model with the aesthetic "
-                "scorer."
+                "similarity, softmax over the two prompts). Shares the ~900 MB CLIP model "
+                "with the aesthetic scorer."
             ),
+            scale="0–1",
             version="3",
             variants=(
                 VariantSpec(

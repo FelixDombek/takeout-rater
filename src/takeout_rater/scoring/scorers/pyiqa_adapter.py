@@ -118,9 +118,10 @@ class PyIQAScorer(BaseScorer):
                 "compare against (no-reference image quality assessment, from the "
                 "IQA-PyTorch library). Three variants: two neural networks trained on "
                 "human quality ratings (MUSIQ and TOPIQ-NR), and one purely statistical "
-                "method that never saw a human rating (NIQE). All scores are normalised "
-                "to 0–1, higher is better. Requires a model download on first use."
+                "method that never saw a human rating (NIQE). Requires a model download "
+                "on first use."
             ),
+            scale="0–1",
             version="1",
             variants=(
                 VariantSpec(

@@ -120,13 +120,14 @@ class NIMAScorer(BaseScorer):
             scorer_id="nima",
             display_name="NIMA",
             description=(
-                "Predicts the average rating human viewers would give a photo on a 1–10 "
-                "scale (NIMA: Neural Image Assessment, Google 2018). Four variants: two "
-                "judge aesthetics such as composition, lighting, and colour (trained on "
-                "AVA), and two judge technical quality such as sharpness, noise, and "
-                "exposure (trained on KonIQ-10k and SPAQ). Requires a model download on "
-                "first use (managed by the pyiqa library)."
+                "Predicts the average rating human viewers would give a photo (NIMA: "
+                "Neural Image Assessment, Google 2018). Four variants: two judge "
+                "aesthetics such as composition, lighting, and colour (trained on AVA), "
+                "and two judge technical quality such as sharpness, noise, and exposure "
+                "(trained on KonIQ-10k and SPAQ). Requires a model download on first use "
+                "(managed by the pyiqa library)."
             ),
+            scale="1–10",
             version="4",
             variants=(
                 VariantSpec(

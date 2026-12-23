@@ -93,9 +93,10 @@ class CafeStyleScorer(BaseScorer):
                 "Sorts each image into one of five styles: real-life photo, anime, "
                 "manga-like (illustrations, frames, speech bubbles), 3D render, and other "
                 "(cafeai/cafe_style, a BEiT Vision Transformer classifier). Each style "
-                "gets a probability from 0 to 1, and the five add up to about 1. Requires "
-                "~370 MB model download."
+                "gets a probability, and the five add up to about 1. Requires ~370 MB "
+                "model download."
             ),
+            scale="0–1 per style",
             version="2",
             variants=(
                 VariantSpec(

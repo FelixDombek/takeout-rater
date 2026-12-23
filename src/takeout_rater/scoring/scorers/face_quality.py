@@ -193,6 +193,7 @@ class FaceQualityScorer(BaseScorer):
                 "Faces are found with InsightFace (buffalo_l); tiny background faces and "
                 "uncertain detections are ignored."
             ),
+            scale="0–1, plus the number of faces",
             version="1",
             variants=(
                 VariantSpec(

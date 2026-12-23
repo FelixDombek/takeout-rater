@@ -47,9 +47,10 @@ class BRISQUEScorer(BaseScorer):
                 "natural, undistorted images (BRISQUE: Blind/Referenceless Image Spatial "
                 "Quality Evaluator, 2012). Detects compression artefacts, noise, and blur "
                 "from local brightness patterns (locally normalised luminance, rated by a "
-                "pre-trained support vector regression). Scores run from 0 to 100, higher "
-                "is better. Classical algorithm, no neural network."
+                "pre-trained support vector regression). Classical algorithm, no neural "
+                "network."
             ),
+            scale="0–100",
             version="1",
             variants=(
                 VariantSpec(

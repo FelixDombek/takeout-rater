@@ -14,7 +14,7 @@
   asset_id     : int          – asset database ID
   clip_job_url : str          – URL for the "run CLIP embed" link (default /clip)
   ocr          : dict | None  – stored OCR row (text, n_lines, mean_score, …) or None
-  scorer_descriptions : dict – scorer_id → description, shown as tooltips on the scores
+  scorer_descriptions : dict – scorer_id → description, scale and license, shown as tooltips on the scores
 #}
 {% macro info_tabs(scores, sidecar_json, exif_data, phash_hex, asset_id, clip_job_url='/clip', ocr=None, scorer_descriptions={}) %}
 <div class="lb-info-tabs">

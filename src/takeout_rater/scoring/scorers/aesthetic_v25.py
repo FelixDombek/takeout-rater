@@ -186,13 +186,14 @@ class AestheticV25Scorer(BaseScorer):
             scorer_id="aesthetic_v25",
             display_name="Aesthetic Predictor V2.5",
             description=(
-                "Rates how beautiful or visually appealing a photo is on a 1–10 scale, "
-                "like the LAION aesthetic score but with a newer, stronger model that "
-                "handles everyday photos better (Aesthetic Predictor V2.5: a small MLP "
-                "head on SigLIP so400m image embeddings, 384 px input). Around 5.5 and up "
-                "is generally good. Slower than LAION; requires a ~1.7 GB model download. "
-                "Model license: AGPL-3.0."
+                "Rates how beautiful or visually appealing a photo is, like the LAION "
+                "aesthetic score but with a newer, stronger model that handles everyday "
+                "photos better (Aesthetic Predictor V2.5: a small MLP head on SigLIP "
+                "so400m image embeddings, 384 px input). Around 5.5 and up is generally "
+                "good. Slower than LAION; requires a ~1.7 GB model download."
             ),
+            scale="1–10",
+            license="AGPL-3.0",
             version="1",
             variants=(
                 VariantSpec(

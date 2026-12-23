@@ -81,6 +81,7 @@ class SemanticOutlierScorer(LibraryScorer):
                 "percentile rank). Uses the search embeddings, so it needs no download "
                 "and runs in seconds to minutes. Re-run after indexing new photos."
             ),
+            scale="0–1 (percentile), plus the average similarity from −1 to 1",
             version="1",
             variants=(
                 VariantSpec(

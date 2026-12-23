@@ -93,7 +93,10 @@
     line-height: 1.55;
   }
 
+  .scorer-fact { color: #555; font-size: 0.8rem; line-height: 1.55; }
+
   .scorer-variants {
+    margin-top: 0.75rem;
     margin-bottom: 0.75rem;
   }
   .scorer-variants-label {
@@ -417,6 +420,15 @@
     desc.className = 'scorer-desc';
     desc.textContent = s.description || '';
     card.appendChild(desc);
+
+    // Scale and license lines
+    [['Scale', s.scale], ['License', s.license]].forEach(function (fact) {
+      if (!fact[1]) return;
+      var line = document.createElement('div');
+      line.className = 'scorer-fact';
+      line.textContent = fact[0] + ': ' + fact[1];
+      card.appendChild(line);
+    });
 
     // Variants subpanel (only when variants are defined)
     if (s.variants && s.variants.length > 0) {
