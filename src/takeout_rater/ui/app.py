@@ -30,6 +30,7 @@ from takeout_rater.api.trips import router as trips_router
 from takeout_rater.db.queries import asset_location, is_slow_name_regex
 
 _TEMPLATES_DIR = Path(__file__).parent / "templates"
+_STATIC_DIR = Path(__file__).parent / "static"
 
 
 def _make_templates(templates_dir: Path) -> Environment:
@@ -56,6 +57,19 @@ def _make_templates(templates_dir: Path) -> Environment:
             size //= 1024
         return f"{size:.0f} TB"
 
+    def static_url(path: str) -> str:
+        """Return the URL of a static file, versioned by its modification time.
+
+        Browsers may reuse a cached stylesheet or script without asking, so
+        after an update they would combine new pages with old files.
+        """
+        try:
+            version = format((_STATIC_DIR / path).stat().st_mtime_ns, "x")
+        except OSError:
+            return f"/static/{path}"
+        return f"/static/{path}?v={version}"
+
+    env.globals["static_url"] = static_url
     env.filters["timestamp_fmt"] = timestamp_fmt
     env.filters["filesizeformat"] = filesizeformat
     env.globals["asset_location"] = asset_location
@@ -119,7 +133,6 @@ def create_app(
         app.state.thumbs_dir = None
     app.state.templates = _make_templates(_TEMPLATES_DIR)
     # Mount static assets (CSS, JS shared across pages)
-    _STATIC_DIR = Path(__file__).parent / "static"
     app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
     # Background indexing state (set/updated by the config route)
     app.state.index_progress = None

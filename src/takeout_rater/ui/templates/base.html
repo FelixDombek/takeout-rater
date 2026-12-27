@@ -114,11 +114,11 @@
     }
   </script>
   {% block head %}{% endblock %}
-  <link rel="stylesheet" href="/static/sidebar.css">
-  <link rel="stylesheet" href="/static/jobs-shared.css">
-  <script src="/static/jobs-shared.js?v=3"></script>
-  <script src="/static/exclude-folder.js"></script>
-  <script src="/static/face-overlay.js?v=2"></script>
+  <link rel="stylesheet" href="{{ static_url('sidebar.css') }}">
+  <link rel="stylesheet" href="{{ static_url('jobs-shared.css') }}">
+  <script src="{{ static_url('jobs-shared.js') }}"></script>
+  <script src="{{ static_url('exclude-folder.js') }}"></script>
+  <script src="{{ static_url('face-overlay.js') }}"></script>
 </head>
 <body>
   <div id="error-toast" role="alert" onclick="this.classList.remove('visible')"></div>

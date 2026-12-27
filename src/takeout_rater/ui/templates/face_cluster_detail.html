@@ -3,7 +3,7 @@
 {% block title %}{{ label or ('Person #' ~ cluster_id) }} – takeout-rater{% endblock %}
 
 {% block head %}
-<link rel="stylesheet" href="/static/clustering-shared.css">
+<link rel="stylesheet" href="{{ static_url('clustering-shared.css') }}">
 <style>
   .rename-form {
     display: flex;
