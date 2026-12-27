@@ -291,7 +291,7 @@ def test_wait_for_server_returns_false_when_process_already_dead() -> None:
 
 
 def test_main_prints_debug_lines_for_every_launch_step(tmp_path: Path, capsys: object) -> None:
-    """main() emits timestamped debug output for every step before blocking work."""
+    """main() emits concise single-line debug output for every step before blocking work."""
     mock_proc = MagicMock()
     mock_proc.pid = 12345
     mock_proc.poll.return_value = None
@@ -312,7 +312,7 @@ def test_main_prints_debug_lines_for_every_launch_step(tmp_path: Path, capsys: o
     with (
         patch.object(launcher, "ROOT", tmp_path),
         patch.object(launcher, "_python_ok", return_value=True),
-        patch.object(launcher, "_needs_install", return_value=False),
+        patch.object(launcher, "_check_install_status", return_value=(False, "up to date.")),
         patch.object(launcher, "_venv_python", return_value=tmp_path / "python"),
         patch.object(launcher, "_wait_for_server", return_value=True),
         patch("subprocess.run", side_effect=_fake_subprocess_run),
@@ -326,20 +326,25 @@ def test_main_prints_debug_lines_for_every_launch_step(tmp_path: Path, capsys: o
     out_after = capsys.readouterr().out  # type: ignore[attr-defined]
     full_out = out_before_gpu + out_after
 
-    # Output must appear BEFORE the potentially slow GPU diagnostics subprocess runs.
-    assert "Launcher started" in out_before_gpu
-    assert "Step 1/6:" in out_before_gpu
-    assert "Step 2/6:" in out_before_gpu
-    assert "Step 3/6:" in out_before_gpu
+    # Output must appear BEFORE the potentially slow GPU diagnostics subprocess runs,
+    # with no "+Xs" timestamps and no "Step x/y:" prefixes.
+    assert "[launcher +" not in full_out
+    assert "Step " not in full_out
+    assert "[launcher] Launcher started" in out_before_gpu
+    assert "Checking Python version" in out_before_gpu
+    assert "... OK (" in out_before_gpu
+    assert "Checking virtual environment and dependencies" in out_before_gpu
+    assert "... up to date." in out_before_gpu
     assert "Checking PyTorch GPU/CUDA availability" in out_before_gpu
 
-    # Remaining steps must also be logged.
+    # Remaining steps must also be logged cleanly inline.
     assert "GPU: none -- running on CPU" in full_out
     assert "Checking TensorRT library folder" in full_out
-    assert "Step 4/6:" in full_out
-    assert "Step 5/6:" in full_out
+    assert "... not found." in full_out
+    assert "Starting server on" in full_out
     assert "Opening browser" in full_out
-    assert "Step 6/6:" in full_out
+    assert "... done." in full_out
+    assert "Server running; waiting for process exit" in full_out
 
     # Server subprocess should be launched with -u for unbuffered output.
     spawned_cmd = mock_popen.call_args[0][0]

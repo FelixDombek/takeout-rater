@@ -172,7 +172,7 @@ def test_serve_schema_mismatch_does_not_start_server(tmp_path: Path) -> None:
 def test_serve_prints_debug_lines_for_every_startup_step(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """_cmd_serve emits timestamped debug output for every server launch step."""
+    """_cmd_serve emits concise single-line debug output for every server launch step."""
     mock_uvicorn = MagicMock()
 
     with (
@@ -186,11 +186,14 @@ def test_serve_prints_debug_lines_for_every_startup_step(
 
     assert result == 0
     out = capsys.readouterr().out
-    assert "[serve +" in out
-    assert "Server CLI started" in out
-    assert "Importing server framework (uvicorn)" in out
-    assert "Loading web application modules" in out
-    assert "Reading library configuration" in out
-    assert "Building FastAPI application" in out
-    assert "Checking port availability" in out
-    assert "Handing off to uvicorn.run()" in out
+    assert "[serve +" not in out
+    assert "[serve] Server CLI started" in out
+    assert "[serve] Importing server framework (uvicorn) ... done." in out
+    assert "[serve] Loading configuration module ... done." in out
+    assert "[serve] Loading web application modules (FastAPI and routers) ... done." in out
+    assert "[serve] Reading library configuration ... photos_root=None, db_root=None." in out
+    assert (
+        "[serve] Building FastAPI application (templates, static files, routers) ... done." in out
+    )
+    assert "[serve] Checking port availability on 127.0.0.1:8765 ... using 127.0.0.1:8765." in out
+    assert "[serve] Handing off to uvicorn.run() ..." in out
