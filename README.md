@@ -47,11 +47,13 @@ Enter the new path and click **Save & continue**.
 
 - **Indexes** your photo library in place (read-only)
 - **Scores** photos using pluggable scorers (aesthetic quality, media type, …)
-- **Browses** your library via a local web UI with filters and sorting
+- **Browses** your library via a local web UI with sorting and filters (favorites, filename regex, place, excluded folders)
 - **Maps** geotagged photos with a timeline to explore where you were when
 - **Names places** from GPS (country / region / city, fully offline via GeoNames) so you can filter by place
 - **Finds trips and events** from photo times and GPS (trips away from home, photo bursts), with place names and a cover photo; a Story view splits each trip into chapters where the scene changes (CLIP)
 - **Charts your moods over time** (happy, peaceful, cozy … or your own words) from the image embeddings, and shows the most typical photos per mood and period
+- **Groups faces into people**, detected locally or imported with their names from an Immich server
+- **Works with Immich**: an [add-on for the Immich server](immich-addon/README.md) shows the scores there, with a Ratings page to filter and sort by them
 - **Exports** your best photos (top-N, or best-of-cluster) to a folder, optionally sorted
   into sub-folders by CLIP category (e.g. `Nature/Beach`), trip, or place
 

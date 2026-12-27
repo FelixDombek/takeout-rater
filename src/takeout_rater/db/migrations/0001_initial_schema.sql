@@ -306,4 +306,43 @@ CREATE TABLE IF NOT EXISTS asset_places (
 CREATE INDEX IF NOT EXISTS idx_asset_places_place ON asset_places (country_code, admin1, city);
 CREATE INDEX IF NOT EXISTS idx_asset_places_city  ON asset_places (city);
 
-PRAGMA user_version = 20;
+-- Folders hidden from the Assets page (added in schema v21, see 0015_excluded_folders.sql)
+CREATE TABLE IF NOT EXISTS excluded_folders (
+    id          INTEGER PRIMARY KEY,
+    relpath     TEXT NOT NULL UNIQUE,       -- relative to the photos root, no trailing slash
+    created_at  INTEGER NOT NULL
+);
+
+-- SHA-1 of file contents, to find photos in Immich (added in schema v22, see 0016_asset_sha1.sql)
+CREATE TABLE IF NOT EXISTS asset_sha1 (
+    asset_id  INTEGER PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+    sha256    TEXT NOT NULL,                -- the asset's sha256 when sha1 was computed
+    sha1      TEXT NOT NULL
+);
+
+-- Per-face quality scores and age/gender estimates (added in schema v23, see 0017_face_attributes.sql)
+CREATE TABLE IF NOT EXISTS face_attributes (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    asset_id        INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    face_id         INTEGER REFERENCES face_embeddings(id) ON DELETE SET NULL,
+    face_index      INTEGER NOT NULL DEFAULT 0,
+    bbox_x1         REAL NOT NULL,
+    bbox_y1         REAL NOT NULL,
+    bbox_x2         REAL NOT NULL,
+    bbox_y2         REAL NOT NULL,
+    det_score       REAL,
+    age             REAL,
+    gender          INTEGER,
+    eyes_open       REAL,
+    smile           REAL,
+    facing_camera   REAL,
+    sharpness       REAL,
+    visible         REAL,
+    quality         REAL,
+    computed_at     INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_face_attributes_asset ON face_attributes (asset_id);
+CREATE INDEX IF NOT EXISTS idx_face_attributes_face  ON face_attributes (face_id);
+
+PRAGMA user_version = 23;

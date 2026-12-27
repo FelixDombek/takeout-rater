@@ -1599,3 +1599,127 @@ def test_browse_partial_cursor_returns_same_page_as_offset(tmp_path: Path) -> No
     # Garbage cursor values fall back to the page number.
     bad = client.get("/assets?partial=1&page=2&cursor_dir=after&cursor_key=nan&cursor_id=1").text
     assert ids(bad) == ids(page2)
+
+
+def test_detail_and_partial_show_phash_in_metadata_and_faces_tab(tmp_path: Path) -> None:
+    """pHash moves into the metadata table (4×16 hex), CLIP canvas into CLIP tab, Faces tab between Scores & Text."""
+    import html as html_mod
+    import json
+    import re
+
+    from takeout_rater.db.queries import replace_assets_face_attributes
+
+    conn = _make_db()
+    aid = _add_asset(conn, "Album/family.jpg")
+    conn.execute("UPDATE assets SET width = 1024, height = 768 WHERE id = ?", (aid,))
+    conn.commit()
+    phash_hex = "0123456789abcdef" * 4
+    upsert_phash(conn, aid, phash_hex)
+    replace_assets_face_attributes(
+        conn,
+        {
+            aid: [
+                {
+                    "face_index": 0,
+                    "bbox_x1": 51.2,
+                    "bbox_y1": 38.4,
+                    "bbox_x2": 153.6,
+                    "bbox_y2": 153.6,
+                    "det_score": 0.96,
+                    "age": 27.4,
+                    "gender": 0,
+                    "eyes_open": 0.95,
+                    "smile": 0.88,
+                    "facing_camera": 0.91,
+                    "sharpness": 0.84,
+                    "visible": 1.0,
+                    "quality": 0.90,
+                }
+            ]
+        },
+    )
+
+    app = create_app(tmp_path, conn, db_root=tmp_path)
+    client = TestClient(app, follow_redirects=True)
+
+    for url in (f"/assets/{aid}", f"/assets/{aid}?partial=1"):
+        resp = client.get(url)
+        assert resp.status_code == 200
+        body = resp.text
+
+        # pHash tab removed; pHash formatted as 4 equal 16-char lines in metadata table.
+        assert 'data-tab="phash"' not in body
+        assert "0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef" in body
+
+        # Tab order: Scores -> Faces -> Text -> JSON -> EXIF -> CLIP
+        tabs = re.findall(r'role="tab"[^>]*data-tab="([^"]+)"', body)
+        assert tabs == ["scores", "faces", "ocr", "json", "exif", "clip"]
+
+        # CLIP embedding canvas lives inside the CLIP tab above the loading/empty elements.
+        clip_panel_pos = body.index('data-panel="clip"')
+        embed_pos = body.index("lb-embed-wrap", clip_panel_pos)
+        clip_loading_pos = body.index("lb-clip-loading", clip_panel_pos)
+        assert clip_panel_pos < embed_pos < clip_loading_pos
+
+        # Faces tab renders the face row, age/gender, quality stats, and normalized overlay JSON.
+        assert "Female · ~27 y" in body
+        assert "Quality 0.90" in body
+        assert "Smile 0.88" in body
+        m = re.search(r'data-panel="faces"\s+data-faces="([^"]+)"', body)
+        assert m is not None
+        overlay_faces = json.loads(html_mod.unescape(m.group(1)))
+        assert len(overlay_faces) == 1
+        assert overlay_faces[0]["index"] == 1
+        assert overlay_faces[0]["bbox"] == [0.1, 0.1, 0.3, 0.4]
+
+
+def test_extract_exif_decodes_utf16_xp_tags_user_comment_and_padding() -> None:
+    """UTF-16 XPKeywords, UNICODE UserComment (UTF-16-BE/LE), and 0xea1c Padding decode cleanly."""
+    import io
+    import json
+
+    from PIL import Image
+    from PIL.TiffImagePlugin import IFDRational
+
+    from takeout_rater.api.assets import _extract_exif_from_image
+
+    xp_keywords_text = (
+        "aesthetic_score_6.7;sampler_DPM++ 3M SDE;cfg_scale_6;"
+        "sd_model_hash_22ebc61141;seed_1956609643;hash_8e89e791d79b3d417731055fec888cfc"
+    )
+    user_comment_text = (
+        "A highly detailed full-body portrait of a female futuristic subnautical mining engineer.\n"
+        "Negative prompt: blurry, lowres\n"
+        "Steps: 30, Sampler: DPM++ 3M SDE, CFG scale: 6, Seed: 1956609643\n"
+    )
+    padding_bytes = b"\x1c\xea\x00\x00\x00\x01" + b"\x00" * 250
+
+    exif = Image.Exif()
+    exif[0xEA1C] = padding_bytes  # Microsoft Padding tag
+    exif[0x9C9E] = (xp_keywords_text + "\x00").encode("utf-16-le")  # XPKeywords
+
+    exif_ifd = exif.get_ifd(0x8769)
+    exif_ifd[0xEA1C] = padding_bytes
+    exif_ifd[0x9286] = b"UNICODE\x00" + user_comment_text.encode("utf-16-be")  # UserComment
+    exif_ifd[0x829A] = IFDRational(1, 250)  # ExposureTime
+
+    buf = io.BytesIO()
+    Image.new("RGB", (16, 16)).save(buf, format="JPEG", exif=exif.tobytes())
+    buf.seek(0)
+    with Image.open(buf) as reopened:
+        raw_json = _extract_exif_from_image(reopened)
+
+    assert raw_json is not None
+    parsed = json.loads(raw_json)
+
+    # Integer ExifOffset stays int (not float), IFDRational becomes float.
+    assert isinstance(parsed["ExifOffset"], int)
+    assert parsed["Padding"] == f"<{len(padding_bytes)} bytes padding>"
+    assert parsed["XPKeywords"] == xp_keywords_text
+    assert "\x00" not in parsed["XPKeywords"]
+
+    sub = parsed["ExifIFD"]
+    assert sub["Padding"] == f"<{len(padding_bytes)} bytes padding>"
+    assert sub["UserComment"] == user_comment_text
+    assert "\x00" not in sub["UserComment"]
+    assert sub["ExposureTime"] == pytest.approx(1 / 250)

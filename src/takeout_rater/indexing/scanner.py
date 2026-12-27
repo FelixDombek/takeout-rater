@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import mimetypes
 import os
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,6 +16,18 @@ IMAGE_EXTENSIONS: frozenset[str] = frozenset(
 
 # Sidecar suffix used by Google Photos Takeout
 SIDECAR_SUFFIX = ".supplemental-metadata.json"
+_SIDECAR_LABEL = SIDECAR_SUFFIX.removesuffix(".json")
+
+# Longest sidecar name (without counter and ``.json``) in exports that cut names
+_TRUNCATED_LEN = 46
+
+_COUNTER_RE = re.compile(r"(.+)(\(\d+\))")
+
+# Suffix of photos edited in Google Photos, in the language of the account
+_EDITED_RE = re.compile(
+    r"(.+)-(?:edited|bearbeitet|modifié|editado|editada|modificato|bewerkt|edytowane)",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -36,24 +49,61 @@ class AssetFile:
     size_bytes: int
 
 
-def _find_sidecar(image_path: Path) -> Path | None:
+def _numbered_split(stem: str) -> tuple[str, str]:
+    """Split a trailing duplicate counter off *stem*: ``"a(1)"`` → ``("a", "(1)")``."""
+    match = _COUNTER_RE.fullmatch(stem)
+    return (match[1], match[2]) if match else (stem, "")
+
+
+def _sidecar_names(stem: str, ext: str) -> Iterator[str]:
+    """Yield the sidecar names Takeout may use for the image ``stem + ext``."""
+    base, counter = _numbered_split(stem)
+    variants = [(stem, "")]
+    if counter:
+        # a(1).jpg → a.jpg.supplemental-metadata(1).json
+        variants.append((base, counter))
+    for name, number in variants:
+        for prefix in (name + ext, name):
+            full = prefix + _SIDECAR_LABEL
+            yield full + number + ".json"
+            if len(full) > _TRUNCATED_LEN >= len(prefix):
+                yield full[:_TRUNCATED_LEN] + number + ".json"
+
+
+def find_sidecar(image_path: Path) -> Path | None:
     """Return the sidecar path for *image_path*, or ``None`` if not found.
 
-    Google Photos Takeout typically names sidecars in one of two ways:
+    Google Photos Takeout names sidecars in several ways:
 
-    1. ``<filename>.supplemental-metadata.json``
-       (full filename including extension — the most common form)
-    2. ``<stem>.supplemental-metadata.json``
-       (stem only, seen occasionally)
+    - ``a.jpg`` → ``a.jpg.supplemental-metadata.json`` (the most common form)
+      or, occasionally, ``a.supplemental-metadata.json``.
+    - ``a(1).jpg`` → ``a.jpg.supplemental-metadata(1).json``: the counter that
+      tells apart files of the same name moves to the end of the sidecar name.
+    - ``a-edited.jpg`` (localised, e.g. ``a-bearbeitet.jpg``) has no sidecar of
+      its own and shares the one of the original, ``a.jpg``.  The original may
+      have another extension, e.g. ``a.heic``.
+    - Some exports cut the name before ``.json`` to 46 characters.
+
+    A numbered image never falls back to the sidecar of the unnumbered one,
+    because that belongs to a different photo.
     """
-    # Primary: IMG_20230615.jpg → IMG_20230615.jpg.supplemental-metadata.json
-    primary = image_path.parent / (image_path.name + SIDECAR_SUFFIX)
-    if primary.exists():
-        return primary
-    # Fallback: IMG_20230615.jpg → IMG_20230615.supplemental-metadata.json
-    fallback = image_path.parent / (image_path.stem + SIDECAR_SUFFIX)
-    if fallback.exists():
-        return fallback
+    stem, ext = image_path.stem, image_path.suffix
+    for name in _sidecar_names(stem, ext):
+        candidate = image_path.parent / name
+        if candidate.exists():
+            return candidate
+
+    base, counter = _numbered_split(stem)  # a-edited(1).jpg is the edit of a(1).jpg
+    edited = _EDITED_RE.fullmatch(base)
+    if edited is None:
+        return None
+    original = edited[1] + counter
+    other_exts = [e for low in sorted(IMAGE_EXTENSIONS) for e in (low, low.upper()) if e != ext]
+    for original_ext in (ext, *other_exts):
+        for name in _sidecar_names(original, original_ext):
+            candidate = image_path.parent / name
+            if candidate.exists():
+                return candidate
     return None
 
 
@@ -122,7 +172,7 @@ def scan_photos_tree(
             relpath = abspath.relative_to(photos_root).as_posix()
             mime, _ = mimetypes.guess_type(str(abspath))
             mime = mime or "application/octet-stream"
-            sidecar_path = _find_sidecar(abspath)
+            sidecar_path = find_sidecar(abspath)
             size_bytes = abspath.stat().st_size
             assets.append(
                 AssetFile(

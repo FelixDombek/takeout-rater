@@ -28,6 +28,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import regex
+
 # ---------------------------------------------------------------------------
 # Indexer versioning
 # ---------------------------------------------------------------------------
@@ -36,7 +38,8 @@ from typing import Any
 #: that requires existing assets to be re-processed.  Version 1 is the
 #: baseline introduced with the "Rescan library" feature.  Version 2 adds
 #: thumbnail regeneration to the rescan pipeline (HEIC/orientation fixes).
-CURRENT_INDEXER_VERSION: int = 2
+#: Version 3 finds the sidecars of edited and numbered photos.
+CURRENT_INDEXER_VERSION: int = 3
 
 
 @dataclass
@@ -282,6 +285,91 @@ class PlaceFilter:
 
 
 @dataclass(frozen=True)
+class FileFilter:
+    """Restrict asset queries by filename and by the user's excluded folders.
+
+    ``name_regex`` is a regular expression (:mod:`regex` syntax) searched (case-insensitively)
+    in ``assets.filename``; ``invert`` keeps the files that do *not* match.
+    With ``exclude_folders``, assets are hidden when any of their paths, the
+    main one or a duplicate's, lies in or below an ``excluded_folders`` entry.
+    """
+
+    name_regex: str | None = None
+    invert: bool = False
+    exclude_folders: bool = False
+
+    def is_empty(self) -> bool:
+        return not (self.name_regex or self.exclude_folders)
+
+    def sql_condition(self, conn: sqlite3.Connection, table: str) -> tuple[str, list[Any]]:
+        """Return ``(condition, params)`` for a WHERE clause.
+
+        *table* is the trusted name or alias of ``assets`` in the query.
+        Registers the SQL function that evaluates the regex on *conn*.
+
+        Raises:
+            regex.error: If ``name_regex`` is not a valid regular expression.
+        """
+        conds: list[str] = []
+        params: list[Any] = []
+        if self.name_regex:
+            conn.create_function("filename_matches", 1, _filename_matcher(self.name_regex))
+            negate = "NOT " if self.invert else ""
+            conds.append(f"{negate}filename_matches({table}.filename)")
+        if self.exclude_folders:
+            # Collect the hidden ids once per query from the relpath indexes, one
+            # range per folder ("0" is the character after "/", so the range is
+            # "<folder>/…").  Testing every asset against every folder instead
+            # takes seconds on a large library.
+            below = "{0}.relpath >= xf.relpath || '/' AND {0}.relpath < xf.relpath || '0'"
+            conds.append(
+                f"{table}.id NOT IN ("  # noqa: S608
+                "SELECT xa.id FROM excluded_folders xf CROSS JOIN assets xa"
+                f" WHERE {below.format('xa')}"
+                " UNION ALL SELECT xp.asset_id FROM excluded_folders xf CROSS JOIN asset_paths xp"
+                f" WHERE {below.format('xp')})"
+            )
+        return " AND ".join(conds) or "1 = 1", params
+
+
+#: Wall-clock seconds one query may spend with a filename regex.  Ordinary
+#: expressions need well under one second for 200k photos.
+NAME_REGEX_TIMEOUT = 5.0
+
+#: Expressions that ran into the timeout; not tried again until a restart.
+_slow_name_regexes: set[str] = set()
+
+
+def is_slow_name_regex(pattern: str) -> bool:
+    """Whether *pattern* exceeded :data:`NAME_REGEX_TIMEOUT` in an earlier query."""
+    return pattern in _slow_name_regexes
+
+
+def _filename_matcher(pattern: str) -> Callable[[str], bool]:
+    """Return the SQL function behind :class:`FileFilter` for one query.
+
+    Some valid expressions backtrack exponentially, and :mod:`re` cannot be
+    interrupted.  :mod:`regex` can, and it lets other threads run meanwhile
+    (``concurrent``).  On timeout the pattern is remembered and the query fails
+    with :class:`sqlite3.OperationalError`.
+    """
+    compiled = regex.compile(pattern, regex.IGNORECASE)
+    deadline = time.monotonic() + NAME_REGEX_TIMEOUT
+
+    def matches(filename: str) -> bool:
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            return compiled.search(filename, timeout=remaining, concurrent=True) is not None
+        except TimeoutError:
+            _slow_name_regexes.add(pattern)
+            raise
+
+    return matches
+
+
+@dataclass(frozen=True)
 class PageCursor:
     """Keyset position for infinite scroll: a page starts right after (or ends
     right before) the row identified by its sort ``key`` and ``asset_id``.
@@ -343,6 +431,7 @@ def list_assets(
     order_by: str = "taken_at DESC, id DESC",
     favorited: bool | None = None,
     place: PlaceFilter | None = None,
+    files: FileFilter | None = None,
     archived: bool | None = None,
     trashed: bool | None = None,
     ext: str | None = None,
@@ -358,6 +447,7 @@ def list_assets(
             (not user-supplied without validation).
         favorited: If not ``None``, filter to assets where ``favorited`` matches.
         place: Optional place-name filter (see :class:`PlaceFilter`).
+        files: Optional filename / folder filter (see :class:`FileFilter`).
         archived: If not ``None``, filter to assets where ``archived`` matches.
         trashed: If not ``None``, filter to assets where ``trashed`` matches.
         ext: If not ``None``, filter to assets with this file extension (e.g. ``".jpg"``).
@@ -377,6 +467,10 @@ def list_assets(
         place_sql, place_params = place.sql_condition("id")
         conditions.append(place_sql)
         params.extend(place_params)
+    if files is not None:
+        files_sql, files_params = files.sql_condition(conn, "a")
+        conditions.append(files_sql)
+        params.extend(files_params)
     if archived is not None:
         conditions.append("archived = ?")
         params.append(1 if archived else 0)
@@ -400,7 +494,7 @@ def list_assets(
 
     where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
     # order_by is a trusted, code-controlled value — not user input
-    sql = f"SELECT * FROM assets {where} ORDER BY {order_by} LIMIT ? OFFSET ?"  # noqa: S608
+    sql = f"SELECT a.* FROM assets a {where} ORDER BY {order_by} LIMIT ? OFFSET ?"  # noqa: S608
     params.extend([limit, offset])
 
     rows = conn.execute(sql, params).fetchall()
@@ -412,6 +506,7 @@ def count_assets(
     *,
     favorited: bool | None = None,
     place: PlaceFilter | None = None,
+    files: FileFilter | None = None,
     archived: bool | None = None,
     trashed: bool | None = None,
     ext: str | None = None,
@@ -422,6 +517,7 @@ def count_assets(
         conn: Open database connection.
         favorited: Optional favorited filter.
         place: Optional place-name filter (see :class:`PlaceFilter`).
+        files: Optional filename / folder filter (see :class:`FileFilter`).
         archived: Optional archived filter.
         trashed: Optional trashed filter.
         ext: Optional file-extension filter.
@@ -439,6 +535,10 @@ def count_assets(
         place_sql, place_params = place.sql_condition("id")
         conditions.append(place_sql)
         params.extend(place_params)
+    if files is not None:
+        files_sql, files_params = files.sql_condition(conn, "assets")
+        conditions.append(files_sql)
+        params.extend(files_params)
     if archived is not None:
         conditions.append("archived = ?")
         params.append(1 if archived else 0)
@@ -513,6 +613,7 @@ def list_assets_deduped(
     order_by: str = "taken_at DESC, id DESC",
     favorited: bool | None = None,
     place: PlaceFilter | None = None,
+    files: FileFilter | None = None,
     archived: bool | None = None,
     trashed: bool | None = None,
     ext: str | None = None,
@@ -533,6 +634,7 @@ def list_assets_deduped(
             table alias).
         favorited: Optional favorited filter.
         place: Optional place-name filter (see :class:`PlaceFilter`).
+        files: Optional filename / folder filter (see :class:`FileFilter`).
         archived: Optional archived filter.
         trashed: Optional trashed filter.
         ext: Optional file-extension filter (e.g. ``".jpg"``).
@@ -553,6 +655,10 @@ def list_assets_deduped(
             place_sql, place_params = place.sql_condition(f"{alias}.id")
             conds.append(place_sql)
             vals.extend(place_params)
+        if files is not None:
+            files_sql, files_params = files.sql_condition(conn, alias)
+            conds.append(files_sql)
+            vals.extend(files_params)
         if archived is not None:
             conds.append(f"{alias}.archived = ?")
             vals.append(1 if archived else 0)
@@ -598,6 +704,7 @@ def count_assets_deduped(
     *,
     favorited: bool | None = None,
     place: PlaceFilter | None = None,
+    files: FileFilter | None = None,
     archived: bool | None = None,
     trashed: bool | None = None,
     ext: str | None = None,
@@ -611,6 +718,7 @@ def count_assets_deduped(
         conn: Open database connection.
         favorited: Optional favorited filter.
         place: Optional place-name filter (see :class:`PlaceFilter`).
+        files: Optional filename / folder filter (see :class:`FileFilter`).
         archived: Optional archived filter.
         trashed: Optional trashed filter.
         ext: Optional file-extension filter.
@@ -628,6 +736,10 @@ def count_assets_deduped(
         place_sql, place_params = place.sql_condition("id")
         conditions.append(place_sql)
         params.extend(place_params)
+    if files is not None:
+        files_sql, files_params = files.sql_condition(conn, "assets")
+        conditions.append(files_sql)
+        params.extend(files_params)
     if archived is not None:
         conditions.append("archived = ?")
         params.append(1 if archived else 0)
@@ -757,6 +869,7 @@ def count_assets_newer_than(
     *,
     favorited: bool | None = None,
     place: PlaceFilter | None = None,
+    files: FileFilter | None = None,
     deduped: bool = False,
 ) -> int:
     """Count assets with ``taken_at`` strictly greater than *timestamp*.
@@ -771,6 +884,7 @@ def count_assets_newer_than(
             are counted.
         favorited: Optional favorited filter.
         place: Optional place-name filter (see :class:`PlaceFilter`).
+        files: Optional filename / folder filter (see :class:`FileFilter`).
         deduped: If ``True``, count only the representative (lowest ``id``) of
             each SHA-256 group, matching the behaviour of
             :func:`list_assets_deduped`.
@@ -788,6 +902,10 @@ def count_assets_newer_than(
         place_sql, place_params = place.sql_condition("id")
         conditions.append(place_sql)
         params.extend(place_params)
+    if files is not None:
+        files_sql, files_params = files.sql_condition(conn, "assets")
+        conditions.append(files_sql)
+        params.extend(files_params)
 
     where = f"WHERE {' AND '.join(conditions)}"
 
@@ -1018,6 +1136,7 @@ def list_assets_by_score(
     descending: bool = True,
     favorited: bool | None = None,
     place: PlaceFilter | None = None,
+    files: FileFilter | None = None,
     trashed: bool | None = None,
     min_score: float | None = None,
     max_score: float | None = None,
@@ -1038,6 +1157,7 @@ def list_assets_by_score(
         descending: ``True`` (default) → highest score first.
         favorited: Optional favorited filter.
         place: Optional place-name filter (see :class:`PlaceFilter`).
+        files: Optional filename / folder filter (see :class:`FileFilter`).
         trashed: Optional trashed filter.
         min_score: Optional inclusive lower bound on the score value.
         max_score: Optional inclusive upper bound on the score value.
@@ -1065,6 +1185,10 @@ def list_assets_by_score(
         place_sql, place_params = place.sql_condition("a.id")
         conditions.append(place_sql)
         params.extend(place_params)
+    if files is not None:
+        files_sql, files_params = files.sql_condition(conn, "a")
+        conditions.append(files_sql)
+        params.extend(files_params)
     if trashed is not None:
         conditions.append("a.trashed = ?")
         params.append(1 if trashed else 0)
@@ -1117,6 +1241,7 @@ def count_assets_with_score(
     *,
     favorited: bool | None = None,
     place: PlaceFilter | None = None,
+    files: FileFilter | None = None,
     trashed: bool | None = None,
     min_score: float | None = None,
     max_score: float | None = None,
@@ -1130,6 +1255,7 @@ def count_assets_with_score(
         variant_id: Variant identifier.
         favorited: Optional favorited filter.
         place: Optional place-name filter (see :class:`PlaceFilter`).
+        files: Optional filename / folder filter (see :class:`FileFilter`).
         trashed: Optional trashed filter.
         min_score: Optional inclusive lower bound on the score value.
         max_score: Optional inclusive upper bound on the score value.
@@ -1151,6 +1277,10 @@ def count_assets_with_score(
         place_sql, place_params = place.sql_condition("a.id")
         conditions.append(place_sql)
         params.extend(place_params)
+    if files is not None:
+        files_sql, files_params = files.sql_condition(conn, "a")
+        conditions.append(files_sql)
+        params.extend(files_params)
     if trashed is not None:
         conditions.append("a.trashed = ?")
         params.append(1 if trashed else 0)
@@ -1191,6 +1321,7 @@ def list_assets_multi_sort(
     offset: int = 0,
     favorited: bool | None = None,
     place: PlaceFilter | None = None,
+    files: FileFilter | None = None,
     trashed: bool | None = None,
 ) -> list[tuple[AssetRow, float]]:
     """Return assets sorted by multiple score criteria.
@@ -1205,6 +1336,7 @@ def list_assets_multi_sort(
         offset: Rows to skip (for pagination).
         favorited: Optional favorited filter (applied at the asset level).
         place: Optional place-name filter (see :class:`PlaceFilter`).
+        files: Optional filename / folder filter (see :class:`FileFilter`).
         trashed: Optional trashed filter.
 
     Returns:
@@ -1250,6 +1382,10 @@ def list_assets_multi_sort(
         place_sql, place_params = place.sql_condition("a.id")
         conditions.append(place_sql)
         where_params.extend(place_params)
+    if files is not None:
+        files_sql, files_params = files.sql_condition(conn, "a")
+        conditions.append(files_sql)
+        where_params.extend(files_params)
     if trashed is not None:
         conditions.append("a.trashed = ?")
         where_params.append(1 if trashed else 0)
@@ -1293,6 +1429,7 @@ def count_assets_multi_sort(
     *,
     favorited: bool | None = None,
     place: PlaceFilter | None = None,
+    files: FileFilter | None = None,
     trashed: bool | None = None,
 ) -> int:
     """Count assets that satisfy a multi-criteria sort/filter specification.
@@ -1304,6 +1441,7 @@ def count_assets_multi_sort(
         criteria: Ordered list of sort levels.
         favorited: Optional favorited filter.
         place: Optional place-name filter (see :class:`PlaceFilter`).
+        files: Optional filename / folder filter (see :class:`FileFilter`).
         trashed: Optional trashed filter.
 
     Returns:
@@ -1343,6 +1481,10 @@ def count_assets_multi_sort(
         place_sql, place_params = place.sql_condition("a.id")
         conditions.append(place_sql)
         where_params.extend(place_params)
+    if files is not None:
+        files_sql, files_params = files.sql_condition(conn, "a")
+        conditions.append(files_sql)
+        where_params.extend(files_params)
     if trashed is not None:
         conditions.append("a.trashed = ?")
         where_params.append(1 if trashed else 0)
@@ -2262,6 +2404,16 @@ def get_clip_embeddings_for_assets(
     return out
 
 
+def list_clip_embedding_asset_ids(conn: sqlite3.Connection) -> list[int]:
+    """Return the ids :func:`load_clip_embeddings_with_relpaths` would load, in order."""
+    rows = conn.execute(
+        "SELECT ce.asset_id FROM clip_embeddings ce"
+        " JOIN assets a ON a.id = ce.asset_id"
+        " ORDER BY ce.asset_id"
+    )
+    return [row[0] for row in rows]
+
+
 def load_clip_embeddings_with_relpaths(
     conn: sqlite3.Connection,
 ) -> list[tuple[int, bytes, str]]:
@@ -2535,18 +2687,36 @@ def finish_face_detection_run(conn: sqlite3.Connection, run_id: int) -> None:
     conn.commit()
 
 
+#: ``source`` in the ``params_json`` of runs imported from Immich.
+IMMICH_SOURCE = "immich"
+
+
 def clear_face_detection_data(conn: sqlite3.Connection) -> None:
-    """Delete all face detection and face clustering data.
+    """Delete all locally computed face detection and face clustering data.
 
     A fresh face detection run should replace previous embeddings rather than
-    accumulating rows from old or aborted runs.  Face clustering rows reference
-    face embeddings and detection runs, so delete them first.
+    accumulating rows from old or aborted runs.  Faces and people imported from
+    Immich, and clusterings of those faces, are kept: detecting again cannot
+    bring them back.
+
+    Face clustering rows reference face embeddings and detection runs, so they
+    are deleted first.
     """
-    conn.execute("DELETE FROM face_cluster_members")
-    conn.execute("DELETE FROM face_clusters")
-    conn.execute("DELETE FROM face_cluster_runs")
-    conn.execute("DELETE FROM face_embeddings")
-    conn.execute("DELETE FROM face_detection_runs")
+    imported = "SELECT id FROM face_detection_runs WHERE json_extract(params_json, '$.source') = ?"
+    stale_cluster_runs = (
+        "SELECT id FROM face_cluster_runs WHERE detection_run_id IS NULL"
+        f" OR detection_run_id NOT IN ({imported})"
+    )
+    params = (IMMICH_SOURCE,)
+    conn.execute(
+        "DELETE FROM face_cluster_members WHERE cluster_id IN"
+        f" (SELECT id FROM face_clusters WHERE run_id IN ({stale_cluster_runs}))",
+        params,
+    )
+    conn.execute(f"DELETE FROM face_clusters WHERE run_id IN ({stale_cluster_runs})", params)
+    conn.execute(f"DELETE FROM face_cluster_runs WHERE id IN ({stale_cluster_runs})", params)
+    conn.execute(f"DELETE FROM face_embeddings WHERE run_id NOT IN ({imported})", params)
+    conn.execute(f"DELETE FROM face_detection_runs WHERE id NOT IN ({imported})", params)
     conn.commit()
 
 
@@ -2621,12 +2791,314 @@ def count_face_embeddings(conn: sqlite3.Connection, run_id: int | None = None) -
 
 
 def count_faces_for_asset(conn: sqlite3.Connection, asset_id: int) -> int:
-    """Return the number of detected faces for a specific asset."""
+    """Return the number of detected faces for a specific asset.
+
+    An Immich import and a local detection run can both cover an asset; the
+    run that found more faces counts, so that no face is counted twice.
+    """
     row = conn.execute(
-        "SELECT COUNT(*) FROM face_embeddings WHERE asset_id = ?",
+        "SELECT COALESCE(MAX(n), 0) FROM"
+        " (SELECT COUNT(*) AS n FROM face_embeddings WHERE asset_id = ? GROUP BY run_id)",
         (asset_id,),
     ).fetchone()
     return row[0] if row else 0
+
+
+def _bbox_iou(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+) -> float:
+    """Return intersection-over-union for two ``(x1, y1, x2, y2)`` boxes."""
+    ix1 = max(a[0], b[0])
+    iy1 = max(a[1], b[1])
+    ix2 = min(a[2], b[2])
+    iy2 = min(a[3], b[3])
+    iw = max(0.0, ix2 - ix1)
+    ih = max(0.0, iy2 - iy1)
+    inter = iw * ih
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+    area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+    denom = area_a + area_b - inter
+    return inter / denom if denom > 0.0 else 0.0
+
+
+def replace_assets_face_attributes(
+    conn: sqlite3.Connection,
+    asset_faces: dict[int, list[dict[str, Any]]],
+    *,
+    computed_at: int | None = None,
+) -> int:
+    """Replace stored per-face attributes for every asset in *asset_faces*.
+
+    Each value in *asset_faces* is the list of face attribute dicts for that
+    asset (an empty list clears stale rows for a photo with no faces).  When
+    ``face_embeddings`` already exist for an asset, each attribute row is
+    linked to the best-overlapping embedding row (IoU >= 0.3).
+
+    Returns the number of ``face_attributes`` rows inserted.
+    """
+    if not asset_faces:
+        return 0
+
+    now = int(time.time()) if computed_at is None else int(computed_at)
+    asset_ids = list(asset_faces.keys())
+    placeholders = ",".join("?" for _ in asset_ids)
+
+    # Prefetch existing face_embeddings for these assets (preferring the latest
+    # detection run per asset) so we can link face_id via bbox IoU.
+    emb_rows = conn.execute(
+        f"SELECT id, asset_id, run_id, bbox_x1, bbox_y1, bbox_x2, bbox_y2"  # noqa: S608
+        f" FROM face_embeddings WHERE asset_id IN ({placeholders})"
+        " ORDER BY run_id DESC, id ASC",
+        asset_ids,
+    ).fetchall()
+    embs_by_asset: dict[int, list[tuple[int, tuple[float, float, float, float]]]] = {}
+    run_by_asset: dict[int, int] = {}
+    for er in emb_rows:
+        aid = int(er["asset_id"])
+        rid = int(er["run_id"])
+        if aid not in run_by_asset:
+            run_by_asset[aid] = rid
+        if rid != run_by_asset[aid]:
+            continue
+        embs_by_asset.setdefault(aid, []).append(
+            (
+                int(er["id"]),
+                (
+                    float(er["bbox_x1"]),
+                    float(er["bbox_y1"]),
+                    float(er["bbox_x2"]),
+                    float(er["bbox_y2"]),
+                ),
+            )
+        )
+
+    conn.execute(
+        f"DELETE FROM face_attributes WHERE asset_id IN ({placeholders})",  # noqa: S608
+        asset_ids,
+    )
+
+    to_insert: list[tuple[Any, ...]] = []
+    for aid, faces in asset_faces.items():
+        candidates = embs_by_asset.get(aid, [])
+        used_face_ids: set[int] = set()
+        for idx, face in enumerate(faces):
+            bbox = (
+                float(face["bbox_x1"]),
+                float(face["bbox_y1"]),
+                float(face["bbox_x2"]),
+                float(face["bbox_y2"]),
+            )
+            matched_face_id: int | None = None
+            best_iou = 0.3
+            for fid, ebbox in candidates:
+                if fid in used_face_ids:
+                    continue
+                iou = _bbox_iou(bbox, ebbox)
+                if iou >= best_iou:
+                    best_iou = iou
+                    matched_face_id = fid
+            if matched_face_id is not None:
+                used_face_ids.add(matched_face_id)
+
+            to_insert.append(
+                (
+                    aid,
+                    matched_face_id,
+                    int(face.get("face_index", idx)),
+                    bbox[0],
+                    bbox[1],
+                    bbox[2],
+                    bbox[3],
+                    face.get("det_score"),
+                    face.get("age"),
+                    face.get("gender"),
+                    face.get("eyes_open"),
+                    face.get("smile"),
+                    face.get("facing_camera"),
+                    face.get("sharpness"),
+                    face.get("visible"),
+                    face.get("quality"),
+                    now,
+                )
+            )
+
+    if to_insert:
+        conn.executemany(
+            "INSERT INTO face_attributes ("
+            "  asset_id, face_id, face_index, bbox_x1, bbox_y1, bbox_x2, bbox_y2,"
+            "  det_score, age, gender, eyes_open, smile, facing_camera,"
+            "  sharpness, visible, quality, computed_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            to_insert,
+        )
+    conn.commit()
+    return len(to_insert)
+
+
+def get_asset_faces(conn: sqlite3.Connection, asset_id: int) -> list[dict[str, Any]]:
+    """Return merged per-face records for *asset_id*, ordered left-to-right.
+
+    Combines ``face_embeddings`` (from the latest detection run covering this
+    asset), person cluster labels from the latest ``face_cluster_runs`` run,
+    and per-face ``face_attributes`` (age, gender, eyes, smile, pose,
+    sharpness, visibility, quality).  Works regardless of whether only Face
+    Detection, only Face Quality, or both have been run.
+    """
+    latest_cluster_run_row = conn.execute(
+        "SELECT id FROM face_cluster_runs ORDER BY created_at DESC, id DESC LIMIT 1"
+    ).fetchone()
+    latest_cluster_run_id = int(latest_cluster_run_row[0]) if latest_cluster_run_row else None
+
+    # Pick the latest detection run that has faces for this asset.
+    det_run_row = conn.execute(
+        "SELECT run_id FROM face_embeddings WHERE asset_id = ? ORDER BY run_id DESC LIMIT 1",
+        (asset_id,),
+    ).fetchone()
+
+    emb_rows: list[sqlite3.Row] = []
+    if det_run_row is not None:
+        det_run_id = int(det_run_row[0])
+        if latest_cluster_run_id is not None:
+            emb_rows = conn.execute(
+                "SELECT fe.id, fe.face_index, fe.bbox_x1, fe.bbox_y1, fe.bbox_x2, fe.bbox_y2,"
+                "   fe.det_score, latest_fc.cluster_id, latest_fc.cluster_label"
+                " FROM face_embeddings fe"
+                " LEFT JOIN ("
+                "   SELECT fcm.face_id, fc.id AS cluster_id, fc.label AS cluster_label"
+                "   FROM face_cluster_members fcm"
+                "   JOIN face_clusters fc ON fc.id = fcm.cluster_id"
+                "   WHERE fc.run_id = ?"
+                " ) latest_fc ON latest_fc.face_id = fe.id"
+                " WHERE fe.asset_id = ? AND fe.run_id = ?"
+                " ORDER BY fe.id ASC",
+                (latest_cluster_run_id, asset_id, det_run_id),
+            ).fetchall()
+        else:
+            emb_rows = conn.execute(
+                "SELECT id, face_index, bbox_x1, bbox_y1, bbox_x2, bbox_y2,"
+                "   det_score, NULL AS cluster_id, NULL AS cluster_label"
+                " FROM face_embeddings"
+                " WHERE asset_id = ? AND run_id = ?"
+                " ORDER BY id ASC",
+                (asset_id, det_run_id),
+            ).fetchall()
+
+    attr_rows = conn.execute(
+        "SELECT id, face_id, face_index, bbox_x1, bbox_y1, bbox_x2, bbox_y2,"
+        "   det_score, age, gender, eyes_open, smile, facing_camera,"
+        "   sharpness, visible, quality"
+        " FROM face_attributes"
+        " WHERE asset_id = ?"
+        " ORDER BY id ASC",
+        (asset_id,),
+    ).fetchall()
+
+    # Deduplicate emb_rows in case a face somehow appeared in multiple clusters
+    # of the same run (shouldn't happen, but keep one row per face_id).
+    seen_emb_ids: set[int] = set()
+    unique_embs: list[sqlite3.Row] = []
+    for er in emb_rows:
+        fid = int(er["id"])
+        if fid in seen_emb_ids:
+            continue
+        seen_emb_ids.add(fid)
+        unique_embs.append(er)
+
+    attrs_by_face_id: dict[int, sqlite3.Row] = {}
+    unlinked_attrs: list[sqlite3.Row] = []
+    for ar in attr_rows:
+        if ar["face_id"] is not None and int(ar["face_id"]) in seen_emb_ids:
+            attrs_by_face_id[int(ar["face_id"])] = ar
+        else:
+            unlinked_attrs.append(ar)
+
+    used_attr_ids: set[int] = {int(ar["id"]) for ar in attrs_by_face_id.values()}
+    merged: list[dict[str, Any]] = []
+
+    for er in unique_embs:
+        fid = int(er["id"])
+        bbox = (
+            float(er["bbox_x1"]),
+            float(er["bbox_y1"]),
+            float(er["bbox_x2"]),
+            float(er["bbox_y2"]),
+        )
+        matched_attr = attrs_by_face_id.get(fid)
+        if matched_attr is None:
+            best_iou = 0.3
+            for ar in unlinked_attrs:
+                aid_row = int(ar["id"])
+                if aid_row in used_attr_ids:
+                    continue
+                abbox = (
+                    float(ar["bbox_x1"]),
+                    float(ar["bbox_y1"]),
+                    float(ar["bbox_x2"]),
+                    float(ar["bbox_y2"]),
+                )
+                iou = _bbox_iou(bbox, abbox)
+                if iou >= best_iou:
+                    best_iou = iou
+                    matched_attr = ar
+            if matched_attr is not None:
+                used_attr_ids.add(int(matched_attr["id"]))
+
+        merged.append(
+            {
+                "face_id": fid,
+                "bbox": bbox,
+                "det_score": er["det_score"]
+                if er["det_score"] is not None
+                else (matched_attr["det_score"] if matched_attr is not None else None),
+                "cluster_id": int(er["cluster_id"]) if er["cluster_id"] is not None else None,
+                "cluster_label": er["cluster_label"],
+                "age": matched_attr["age"] if matched_attr is not None else None,
+                "gender": matched_attr["gender"] if matched_attr is not None else None,
+                "eyes_open": matched_attr["eyes_open"] if matched_attr is not None else None,
+                "smile": matched_attr["smile"] if matched_attr is not None else None,
+                "facing_camera": (
+                    matched_attr["facing_camera"] if matched_attr is not None else None
+                ),
+                "sharpness": matched_attr["sharpness"] if matched_attr is not None else None,
+                "visible": matched_attr["visible"] if matched_attr is not None else None,
+                "quality": matched_attr["quality"] if matched_attr is not None else None,
+            }
+        )
+
+    # Include any remaining face_attributes rows (e.g. when Face Quality ran
+    # without Face Detection, or detected an additional face).
+    for ar in unlinked_attrs:
+        if int(ar["id"]) in used_attr_ids:
+            continue
+        merged.append(
+            {
+                "face_id": None,
+                "bbox": (
+                    float(ar["bbox_x1"]),
+                    float(ar["bbox_y1"]),
+                    float(ar["bbox_x2"]),
+                    float(ar["bbox_y2"]),
+                ),
+                "det_score": ar["det_score"],
+                "cluster_id": None,
+                "cluster_label": None,
+                "age": ar["age"],
+                "gender": ar["gender"],
+                "eyes_open": ar["eyes_open"],
+                "smile": ar["smile"],
+                "facing_camera": ar["facing_camera"],
+                "sharpness": ar["sharpness"],
+                "visible": ar["visible"],
+                "quality": ar["quality"],
+            }
+        )
+
+    # Order left-to-right (breaking ties top-to-bottom) for intuitive 1..N numbering.
+    merged.sort(key=lambda f: (f["bbox"][0], f["bbox"][1]))
+    return merged
 
 
 def list_face_detection_runs(conn: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -2664,12 +3136,16 @@ def get_latest_face_detection_run_id(conn: sqlite3.Connection) -> int | None:
     return row[0] if row else None
 
 
-def delete_face_detection_run(conn: sqlite3.Connection, run_id: int) -> bool:
+def delete_face_detection_run(
+    conn: sqlite3.Connection, run_id: int, *, commit: bool = True
+) -> bool:
     """Delete a face detection run, its embeddings, and dependent cluster runs.
 
     Face cluster runs may reference the detection run directly or indirectly
     through face embeddings.  Delete those cluster runs first so the UI cannot
     show person groups whose source detections no longer exist.
+
+    Pass ``commit=False`` to make the deletion part of the caller's transaction.
     """
     exists = conn.execute("SELECT 1 FROM face_detection_runs WHERE id = ?", (run_id,)).fetchone()
     if not exists:
@@ -2716,7 +3192,8 @@ def delete_face_detection_run(conn: sqlite3.Connection, run_id: int) -> bool:
         )
     conn.execute("DELETE FROM face_embeddings WHERE run_id = ?", (run_id,))
     result = conn.execute("DELETE FROM face_detection_runs WHERE id = ?", (run_id,))
-    conn.commit()
+    if commit:
+        conn.commit()
     return result.rowcount > 0
 
 
@@ -2727,14 +3204,15 @@ def list_face_cluster_runs(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         "   COUNT(DISTINCT fc.id) AS n_clusters,"
         "   COUNT(fcm.face_id) AS n_faces,"
         "   COUNT(DISTINCT fe.asset_id) AS n_assets,"
-        "   MIN(fe_rep.asset_id) AS rep_asset_id"
+        "   (SELECT MIN(rep_fe.asset_id) FROM face_clusters rep_fc"
+        "    JOIN face_cluster_members rep"
+        "      ON rep.cluster_id = rep_fc.id AND rep.is_representative = 1"
+        "    JOIN face_embeddings rep_fe ON rep_fe.id = rep.face_id"
+        "    WHERE rep_fc.run_id = r.id) AS rep_asset_id"
         " FROM face_cluster_runs r"
         " LEFT JOIN face_clusters fc ON fc.run_id = r.id"
         " LEFT JOIN face_cluster_members fcm ON fcm.cluster_id = fc.id"
         " LEFT JOIN face_embeddings fe ON fe.id = fcm.face_id"
-        " LEFT JOIN face_cluster_members fcm_rep"
-        "   ON fcm_rep.cluster_id = fc.id AND fcm_rep.is_representative = 1"
-        " LEFT JOIN face_embeddings fe_rep ON fe_rep.id = fcm_rep.face_id"
         " GROUP BY r.id"
         " ORDER BY r.created_at DESC",
     ).fetchall()
@@ -2797,13 +3275,14 @@ def list_face_clusters_for_run(
         "SELECT fc.id AS cluster_id, fc.label,"
         "   COUNT(fcm.face_id) AS n_faces,"
         "   COUNT(DISTINCT fe.asset_id) AS n_assets,"
-        "   fe_rep.asset_id AS rep_asset_id"
+        # A join here would compare every face of a person with all their others.
+        "   (SELECT rep_fe.asset_id FROM face_cluster_members rep"
+        "    JOIN face_embeddings rep_fe ON rep_fe.id = rep.face_id"
+        "    WHERE rep.cluster_id = fc.id AND rep.is_representative = 1"
+        "    LIMIT 1) AS rep_asset_id"
         " FROM face_clusters fc"
         " JOIN face_cluster_members fcm ON fcm.cluster_id = fc.id"
         " JOIN face_embeddings fe ON fe.id = fcm.face_id"
-        " LEFT JOIN face_cluster_members fcm_rep"
-        "   ON fcm_rep.cluster_id = fc.id AND fcm_rep.is_representative = 1"
-        " LEFT JOIN face_embeddings fe_rep ON fe_rep.id = fcm_rep.face_id"
         " WHERE fc.run_id = ?"
         " GROUP BY fc.id"
         " ORDER BY n_faces DESC, fc.id",
@@ -3242,6 +3721,42 @@ def list_place_facets(
             ).fetchall()
         ]
     return result
+
+
+# ---------------------------------------------------------------------------
+# Excluded folders
+# ---------------------------------------------------------------------------
+
+
+def list_excluded_folders(conn: sqlite3.Connection) -> list[str]:
+    """Return the folders hidden from the Assets page, in alphabetical order."""
+    rows = conn.execute("SELECT relpath FROM excluded_folders ORDER BY relpath").fetchall()
+    return [row[0] for row in rows]
+
+
+def add_excluded_folder(conn: sqlite3.Connection, relpath: str) -> None:
+    """Hide *relpath* (relative to the photos root) and everything below it.
+
+    Does nothing if the folder is already excluded.
+
+    Raises:
+        ValueError: If *relpath* is empty, i.e. names the photos root itself.
+    """
+    relpath = relpath.strip("/")
+    if not relpath:
+        raise ValueError("The photos root itself cannot be excluded")
+    conn.execute(
+        "INSERT OR IGNORE INTO excluded_folders (relpath, created_at) VALUES (?, ?)",
+        (relpath, int(time.time())),
+    )
+    conn.commit()
+
+
+def remove_excluded_folder(conn: sqlite3.Connection, relpath: str) -> bool:
+    """Show *relpath* again.  Returns ``False`` if it was not excluded."""
+    cursor = conn.execute("DELETE FROM excluded_folders WHERE relpath = ?", (relpath.strip("/"),))
+    conn.commit()
+    return cursor.rowcount > 0
 
 
 # ---------------------------------------------------------------------------

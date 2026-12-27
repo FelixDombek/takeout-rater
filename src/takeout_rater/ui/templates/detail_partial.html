@@ -1,4 +1,5 @@
 {% from "_info_tabs.html" import info_tabs %}
+{% from "_path_entry.html" import path_entry %}
 <div class="lb-detail-inner">
   <h2 class="lb-detail-title">{{ asset.title or asset.filename }}</h2>
   {% if asset.description %}
@@ -35,21 +36,34 @@
     <tr><td>Origin</td><td>{{ asset.origin_type }}{% if asset.origin_device_type %} ({{ asset.origin_device_type }}){% endif %}</td></tr>
     {% endif %}
     {% if asset.google_photos_url %}
-    <tr><td>Google Photos</td><td><a href="{{ asset.google_photos_url }}" target="_blank" rel="noopener">Open ↗</a></td></tr>
+    <tr><td>Link</td><td><a href="{{ asset.google_photos_url }}" target="_blank" rel="noopener">Google Photos ↗</a></td></tr>
     {% endif %}
     <tr><td>Asset ID</td><td>{{ asset.id }}</td></tr>
     <tr>
       <td>Path{{ 's' if alias_paths else '' }}</td>
       <td>
-        <small>{{ asset.relpath }}</small>
+        {{ path_entry(asset.relpath, excluded_folders) }}
         {% for alias in alias_paths %}
-        <br><small>{{ alias }}</small>
+        <br>{{ path_entry(alias, excluded_folders) }}
         {% endfor %}
       </td>
     </tr>
+    {% if phash_hex %}
+    <tr>
+      <td>pHash</td>
+      <td>
+        <div class="lb-phash-inline">
+          <canvas class="lb-phash-canvas" width="48" height="48"
+                  data-phash="{{ phash_hex }}"
+                  title="Difference hash (dhash16) – 16×16 grid. Bright = left neighbour brighter; dark = right neighbour brighter."></canvas>
+          <div class="lb-phash-hex">{{ phash_lines | join('\n') }}</div>
+        </div>
+      </td>
+    </tr>
+    {% endif %}
   </table>
 
-  {# ── Info tabs: SCORES / JSON / EXIF / pHash / CLIP (shared macro) ─── #}
-  {{ info_tabs(scores, sidecar_json, exif_data, phash_hex, asset.id, ocr=ocr, scorer_descriptions=scorer_descriptions) }}
+  {# ── Info tabs: SCORES / FACES / TEXT / JSON / EXIF / CLIP (shared macro) ─── #}
+  {{ info_tabs(scores, sidecar_json, exif_data, asset.id, ocr=ocr, faces=faces, faces_json=faces_json, scorer_descriptions=scorer_descriptions) }}
 </div>
 

@@ -150,6 +150,10 @@
   flex: 1 1 0;
   min-height: 0;
 }
+.lb-exif-pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .lb-details-col .json-key    { color: #7ec8e3; }
 .lb-details-col .json-string { color: #98c379; }
 .lb-details-col .json-number { color: #d19a66; }
@@ -186,7 +190,7 @@
   border: none;
   border-bottom: 2px solid transparent;
   margin-bottom: -1px;
-  padding: 0.25rem 0.6rem;
+  padding: 0.25rem 0.3rem;
   font-size: 0.72rem;
   font-weight: 700;
   color: #777;
@@ -217,24 +221,72 @@
   white-space: nowrap;
 }
 
-/* pHash canvas in lightbox */
-.lb-phash-wrap {
+/* pHash inline in metadata table */
+.lb-phash-inline {
   display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 0.35rem;
+  align-items: center;
+  gap: 0.45rem;
 }
 .lb-phash-canvas {
   image-rendering: pixelated;
   image-rendering: crisp-edges;
   border: 1px solid rgba(255,255,255,0.2);
   border-radius: 3px;
+  flex-shrink: 0;
 }
 .lb-phash-hex {
-  font-family: monospace;
-  font-size: 0.65rem;
-  color: #666;
-  word-break: break-all;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.64rem;
+  line-height: 1.15;
+  color: #888;
+  white-space: pre;
+}
+
+/* Faces tab in lightbox */
+.lb-faces-table td.lb-face-idx-cell {
+  width: 1.85rem;
+  min-width: 1.85rem;
+  text-align: center;
+  vertical-align: middle;
+  font-weight: 700;
+  color: #18181b;
+  padding: 0.3rem 0.35rem;
+  border-radius: 2px;
+}
+.lb-faces-table tr.lb-face-row {
+  cursor: pointer;
+}
+.lb-faces-table tr.lb-face-row.face-row--active td.lb-face-metrics-cell,
+.lb-faces-table tr.lb-face-row:hover td.lb-face-metrics-cell {
+  background: rgba(126, 200, 227, 0.16);
+}
+.lb-face-person {
+  font-weight: 600;
+  margin-bottom: 0.15rem;
+}
+.lb-face-person a { color: #7ec8e3; }
+.lb-face-demo {
+  font-size: 0.76rem;
+  color: #e0e0e0;
+  margin-bottom: 0.2rem;
+}
+.lb-face-scores {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.2rem 0.35rem;
+  font-size: 0.7rem;
+  color: #bbb;
+  font-variant-numeric: tabular-nums;
+}
+.lb-face-stat {
+  background: rgba(255,255,255,0.08);
+  padding: 0.05rem 0.3rem;
+  border-radius: 3px;
+}
+.lb-face-hint {
+  font-size: 0.68rem;
+  color: #777;
+  margin-top: 0.2rem;
 }
 
 /* CLIP embedding grid in lightbox */
@@ -243,7 +295,7 @@
   flex-direction: column;
   align-items: flex-start;
   gap: 0.25rem;
-  margin-top: 0.6rem;
+  margin-bottom: 0.6rem;
 }
 .lb-embed-label {
   font-size: 0.65rem;

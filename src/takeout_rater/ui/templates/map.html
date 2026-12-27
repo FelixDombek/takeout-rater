@@ -4,9 +4,9 @@
 {% block page_main_class %}sidebar-main map-main{% endblock %}
 
 {% block head %}
-<link rel="stylesheet" href="/static/vendor/leaflet/leaflet.css">
-<link rel="stylesheet" href="/static/lightbox.css">
-<link rel="stylesheet" href="/static/map-view.css">
+<link rel="stylesheet" href="{{ static_url('vendor/leaflet/leaflet.css') }}">
+<link rel="stylesheet" href="{{ static_url('lightbox.css') }}">
+<link rel="stylesheet" href="{{ static_url('map-view.css') }}">
 {% endblock %}
 
 {% block page_sidebar %}
@@ -104,7 +104,7 @@
   </div>
 </div>
 
-<script src="/static/vendor/leaflet/leaflet.js"></script>
-<script src="/static/lightbox.js"></script>
-<script src="/static/map-view.js"></script>
+<script src="{{ static_url('vendor/leaflet/leaflet.js') }}"></script>
+<script src="{{ static_url('lightbox.js') }}"></script>
+<script src="{{ static_url('map-view.js') }}"></script>
 {% endblock %}

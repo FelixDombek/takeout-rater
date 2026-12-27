@@ -29,6 +29,17 @@ def get_app_dir() -> Path:
     return _CONFIG_FILE.parent
 
 
+def get_model_cache_dir(subdir: str) -> Path:
+    """Return a shared user-local cache directory for compiled/exported models.
+
+    Engine caches (e.g. TensorRT ``.engine`` files and exported ONNX graphs)
+    depend on the model and local hardware rather than a specific photo
+    library, so storing them under ``<app_dir>/cache/<subdir>`` lets all
+    libraries reuse them and preserves them across database resets.
+    """
+    return get_app_dir() / "cache" / subdir
+
+
 def _library_id_for_photos_root(photos_root: Path) -> str:
     """Return a stable, filesystem-safe ID for a photos root path."""
     raw = str(photos_root.expanduser().resolve())

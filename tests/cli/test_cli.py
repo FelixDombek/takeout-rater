@@ -167,3 +167,33 @@ def test_serve_schema_mismatch_does_not_start_server(tmp_path: Path) -> None:
         main(["serve"])
 
     mock_uvicorn.run.assert_not_called()
+
+
+def test_serve_prints_debug_lines_for_every_startup_step(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """_cmd_serve emits concise single-line debug output for every server launch step."""
+    mock_uvicorn = MagicMock()
+
+    with (
+        patch("takeout_rater.config.get_photos_root", return_value=None),
+        patch("takeout_rater.config.get_db_root", return_value=None),
+        patch("takeout_rater.ui.app.create_app", return_value=MagicMock()),
+        patch("takeout_rater.cli._find_free_port", return_value=8765),
+        patch.dict("sys.modules", {"uvicorn": mock_uvicorn}),
+    ):
+        result = main(["serve"])
+
+    assert result == 0
+    out = capsys.readouterr().out
+    assert "[serve +" not in out
+    assert "[serve] Server CLI started" in out
+    assert "[serve] Importing server framework (uvicorn) ... done." in out
+    assert "[serve] Loading configuration module ... done." in out
+    assert "[serve] Loading web application modules (FastAPI and routers) ... done." in out
+    assert "[serve] Reading library configuration ... photos_root=None, db_root=None." in out
+    assert (
+        "[serve] Building FastAPI application (templates, static files, routers) ... done." in out
+    )
+    assert "[serve] Checking port availability on 127.0.0.1:8765 ... using 127.0.0.1:8765." in out
+    assert "[serve] Handing off to uvicorn.run() ..." in out

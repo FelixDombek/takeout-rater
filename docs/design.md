@@ -114,9 +114,15 @@ Unique on `(asset_id, scorer_id, variant_id, metric_key)`.
 **view_presets** — saved filter + sort combinations  
 `id, name (unique), sort_by, favorited, min_score, max_score, created_at, updated_at`
 
+**excluded_folders** — folders hidden from the Assets page  
+`id, relpath (unique), created_at`
+
 ### Sidecar fields stored
 
 `*.supplemental-metadata.json` is the **primary metadata source**.
+`find_sidecar` in `indexing/scanner.py` knows the naming variants: edited photos
+(`a-edited.jpg`, localised) share the sidecar of `a.jpg`, and the one of `a(1).jpg`
+is `a.jpg.supplemental-metadata(1).json`.
 Fields are mapped to `assets` columns as follows:
 
 | Sidecar path | Column | Notes |

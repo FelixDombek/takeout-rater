@@ -324,3 +324,158 @@ def test_index_then_score_pipeline(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert scored == len(thumbs), (
         f"Expected {len(thumbs)} score rows (one per thumbnail), got {scored}"
     )
+
+
+# ── mid-batch cooperative cancellation ────────────────────────────────────────
+
+
+def test_run_pipelined_batches_cancels_mid_batch(tmp_path: Path) -> None:
+    """_run_pipelined_batches stops after the active chunk when cancelled."""
+    from takeout_rater.scoring.scorers.base import (
+        ScoringCancelled,
+        _run_pipelined_batches,
+        scoring_cancel_scope,
+    )
+
+    chunks = [[tmp_path / f"{i}.jpg"] for i in range(6)]
+    cancelled = False
+    inferred: list[Path] = []
+
+    def _preprocess(chunk: list[Path]) -> tuple[list[Path], set[int]]:
+        return chunk, set()
+
+    def _infer(data: list[Path], _failed: set[int], chunk: list[Path]) -> list[dict[str, float]]:
+        nonlocal cancelled
+        inferred.extend(chunk)
+        if len(inferred) >= 2:
+            cancelled = True
+        return [{"score": 1.0} for _ in data]
+
+    with (
+        scoring_cancel_scope(lambda: cancelled),
+        pytest.raises(ScoringCancelled),
+    ):
+        _run_pipelined_batches(chunks, _preprocess, _infer, prefetch=2)
+
+    assert len(inferred) == 2
+
+
+def test_run_scorer_cancels_mid_batch_cleanly(tmp_path: Path) -> None:
+    """run_scorer catches mid-batch ScoringCancelled instead of wrapping in RuntimeError."""
+    from takeout_rater.scoring.scorers.base import check_scoring_cancelled
+
+    conn = _open_in_memory()
+    thumbs_dir = tmp_path / "thumbs"
+    ids = [_add_asset(conn, f"p/{i}.jpg") for i in range(4)]
+    for aid in ids:
+        _make_thumbnail(thumbs_dir, aid)
+
+    scorer = SimpleScorer.create(variant_id="blur")
+    cancelled = False
+    visited = 0
+
+    def _cancellable_batch(paths: list[Path]) -> list[dict[str, float]]:
+        nonlocal cancelled, visited
+        out: list[dict[str, float]] = []
+        for _ in paths:
+            check_scoring_cancelled()
+            visited += 1
+            if visited == 2:
+                cancelled = True
+            out.append({"sharpness": 50.0})
+        return out
+
+    with patch.object(scorer, "score_batch", side_effect=_cancellable_batch):
+        scored = run_scorer(
+            conn,
+            scorer,
+            thumbs_dir,
+            batch_size=10,
+            cancel_check=lambda: cancelled,
+        )
+
+    assert scored == 0
+    assert visited == 2
+    assert conn.execute("SELECT COUNT(*) FROM asset_scores").fetchone()[0] == 0
+
+
+def test_run_scorer_group_cancels_between_scorers(tmp_path: Path) -> None:
+    """run_scorer_group stops between scorers within a shared batch when cancelled."""
+    from takeout_rater.scoring.pipeline import run_scorer_group
+
+    conn = _open_in_memory()
+    thumbs_dir = tmp_path / "thumbs"
+    ids = [_add_asset(conn, f"p/{i}.jpg") for i in range(3)]
+    for aid in ids:
+        _make_thumbnail(thumbs_dir, aid)
+
+    s1 = SimpleScorer.create(variant_id="blur")
+    s2 = SimpleScorer.create(variant_id="noise")
+    cancelled = False
+    s2_calls = 0
+    orig_s1 = s1.score_batch
+
+    def _s1_then_cancel(paths: list[Path]) -> list[dict[str, float]]:
+        nonlocal cancelled
+        res = orig_s1(paths)
+        cancelled = True
+        return res
+
+    def _s2_should_not_run(paths: list[Path]) -> list[dict[str, float]]:
+        nonlocal s2_calls
+        s2_calls += 1
+        return [{"noise": 1.0} for _ in paths]
+
+    with (
+        patch.object(s1, "score_batch", side_effect=_s1_then_cancel),
+        patch.object(s2, "score_batch", side_effect=_s2_should_not_run),
+    ):
+        counts = run_scorer_group(
+            conn,
+            [s1, s2],
+            thumbs_dir,
+            batch_size=10,
+            cancel_check=lambda: cancelled,
+        )
+
+    assert counts[("simple", "blur")] == 3
+    assert counts[("simple", "noise")] == 0
+    assert s2_calls == 0
+
+
+def test_run_scorer_group_cancels_mid_scorer(tmp_path: Path) -> None:
+    """run_scorer_group exits cleanly when a scorer raises ScoringCancelled mid-batch."""
+    from takeout_rater.scoring.pipeline import run_scorer_group
+    from takeout_rater.scoring.scorers.base import check_scoring_cancelled
+
+    conn = _open_in_memory()
+    thumbs_dir = tmp_path / "thumbs"
+    ids = [_add_asset(conn, f"p/{i}.jpg") for i in range(4)]
+    for aid in ids:
+        _make_thumbnail(thumbs_dir, aid)
+
+    scorer = SimpleScorer.create(variant_id="blur")
+    cancelled = False
+    visited = 0
+
+    def _mid_batch_cancel(paths: list[Path]) -> list[dict[str, float]]:
+        nonlocal cancelled, visited
+        for _ in paths:
+            check_scoring_cancelled()
+            visited += 1
+            if visited == 1:
+                cancelled = True
+        return [{"sharpness": 10.0} for _ in paths]
+
+    with patch.object(scorer, "score_batch", side_effect=_mid_batch_cancel):
+        counts = run_scorer_group(
+            conn,
+            [scorer],
+            thumbs_dir,
+            batch_size=10,
+            cancel_check=lambda: cancelled,
+        )
+
+    assert visited == 1
+    assert counts[("simple", "blur")] == 0
+    assert conn.execute("SELECT COUNT(*) FROM asset_scores").fetchone()[0] == 0

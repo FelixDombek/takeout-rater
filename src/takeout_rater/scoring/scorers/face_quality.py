@@ -50,15 +50,17 @@ from takeout_rater.scoring.scorers.base import (
     BaseScorer,
     MetricSpec,
     ScorerSpec,
+    ScoringCancelled,
     VariantSpec,
+    check_scoring_cancelled,
 )
 
 logger = logging.getLogger(__name__)
 
-#: InsightFace model pack (detection + landmark models).
+#: InsightFace model pack (detection + landmarks + gender/age).
 _MODEL_PACK = "buffalo_l"
-#: InsightFace modules needed; recognition and gender/age are skipped.
-_ALLOWED_MODULES = ["detection", "landmark_2d_106", "landmark_3d_68"]
+#: InsightFace modules needed; recognition is handled by FaceDetector.
+_ALLOWED_MODULES = ["detection", "landmark_2d_106", "landmark_3d_68", "genderage"]
 #: Detector input size; thumbnails are at most 512 px so 640 covers them.
 _DET_SIZE = (640, 640)
 _DET_THRESH = 0.5
@@ -177,6 +179,7 @@ class FaceQualityScorer(BaseScorer):
         self._app: Any = None
         self._fer: Any = None
         self._fer_input: str = ""
+        self._last_batch_faces: list[list[FaceQuality] | None] = []
 
     @classmethod
     def spec(cls) -> ScorerSpec:
@@ -188,20 +191,21 @@ class FaceQualityScorer(BaseScorer):
                 "facial landmarks), are they smiling (FER+ happiness probability), facing "
                 "the camera (head yaw and pitch), in focus (Laplacian variance of the "
                 "face crop), and fully in the frame (share of landmarks inside the "
-                "image). Group shots are judged by their worst face too, so one blink "
+                "image), plus per-face age and gender estimates (genderage) for the "
+                "Faces tab. Group shots are judged by their worst face too, so one blink "
                 "sinks the frame, which is handy for picking the best shot of a burst. "
                 "Faces are found with InsightFace (buffalo_l); tiny background faces and "
                 "uncertain detections are ignored."
             ),
             scale="0–1, plus the number of faces",
-            version="1",
+            version="2",
             variants=(
                 VariantSpec(
                     variant_id="buffalo_l",
                     display_name="InsightFace buffalo_l + FER+",
                     description=(
-                        "Finds faces and facial landmarks with one model (InsightFace "
-                        "buffalo_l) and reads smiles with another (FER+)."
+                        "Finds faces, facial landmarks, and age/gender estimates with one model "
+                        "(InsightFace buffalo_l) and reads smiles with another (FER+)."
                     ),
                     primary_metric_key="face_count",
                     metrics=_METRICS,
@@ -259,6 +263,9 @@ class FaceQualityScorer(BaseScorer):
         from takeout_rater.faces.detector import FaceDetector
 
         FaceDetector._preload_onnxruntime_cuda_dlls()  # noqa: SLF001
+        from takeout_rater.faces.align import patch_insightface_face_align
+
+        patch_insightface_face_align()
         import onnxruntime as ort
         from insightface.app import FaceAnalysis
 
@@ -313,6 +320,7 @@ class FaceQualityScorer(BaseScorer):
         height, width = image_bgr.shape[:2]
         results: list[FaceQuality] = []
         for face in self._app.get(image_bgr):
+            check_scoring_cancelled()
             landmarks = getattr(face, "landmark_2d_106", None)
             kps = getattr(face, "kps", None)
             if landmarks is None or kps is None:
@@ -322,6 +330,8 @@ class FaceQualityScorer(BaseScorer):
             except Exception:  # noqa: BLE001
                 logger.debug("Sharpness measurement failed", exc_info=True)
                 sharp = 0.0
+            raw_age = getattr(face, "age", None)
+            raw_gender = getattr(face, "gender", None)
             results.append(
                 build_face_quality(
                     bbox=face.bbox.tolist(),
@@ -332,6 +342,8 @@ class FaceQualityScorer(BaseScorer):
                     sharpness_raw_value=sharp,
                     width=width,
                     height=height,
+                    age=float(raw_age) if raw_age is not None else None,
+                    gender=int(raw_gender) if raw_gender is not None else None,
                 )
             )
         return results
@@ -343,22 +355,78 @@ class FaceQualityScorer(BaseScorer):
         variant_id: str | None = None,
     ) -> list[dict[str, float]]:
         """Score each image; undecodable images return ``{}`` and are retried later."""
+        self._last_batch_faces = []
         if not image_paths:
             return []
+        check_scoring_cancelled()
         self._ensure_loaded()
+        check_scoring_cancelled()
 
         results: list[dict[str, float]] = []
-        with ThreadPoolExecutor(max_workers=_DECODE_WORKERS) as pool:
-            for path, image in zip(image_paths, pool.map(_decode, image_paths), strict=True):
+        batch_faces: list[list[FaceQuality] | None] = []
+        pool = ThreadPoolExecutor(max_workers=_DECODE_WORKERS)
+        cancelled = False
+        futures = [pool.submit(_decode, path) for path in image_paths]
+        try:
+            for path, fut in zip(image_paths, futures, strict=True):
+                check_scoring_cancelled()
+                image = fut.result()
+                check_scoring_cancelled()
                 if image is None:
                     logger.debug("Could not decode %s", path)
                     results.append({})
+                    batch_faces.append(None)
                     continue
                 try:
                     faces = self.analyze_image(image)
+                except ScoringCancelled:
+                    raise
                 except Exception:  # noqa: BLE001
                     logger.warning("Face quality analysis failed for %s", path, exc_info=True)
                     results.append({})
+                    batch_faces.append(None)
                     continue
+                batch_faces.append(faces)
                 results.append(aggregate_faces(faces))
+        except ScoringCancelled:
+            cancelled = True
+            for fut in futures:
+                fut.cancel()
+            raise
+        finally:
+            pool.shutdown(wait=not cancelled, cancel_futures=cancelled)
+        self._last_batch_faces = batch_faces
         return results
+
+    def persist_last_batch(self, conn: Any, asset_ids: list[int]) -> int:
+        """Persist per-face attributes from the most recent ``score_batch()`` call."""
+        from takeout_rater.db.queries import replace_assets_face_attributes
+
+        if not self._last_batch_faces or len(self._last_batch_faces) != len(asset_ids):
+            return 0
+
+        asset_faces: dict[int, list[dict[str, Any]]] = {}
+        for aid, faces in zip(asset_ids, self._last_batch_faces, strict=True):
+            if faces is None:
+                continue
+            asset_faces[aid] = [
+                {
+                    "face_index": idx,
+                    "bbox_x1": f.bbox[0],
+                    "bbox_y1": f.bbox[1],
+                    "bbox_x2": f.bbox[2],
+                    "bbox_y2": f.bbox[3],
+                    "det_score": f.det_score,
+                    "age": f.age,
+                    "gender": f.gender,
+                    "eyes_open": f.eyes_open,
+                    "smile": f.smile,
+                    "facing_camera": f.facing_camera,
+                    "sharpness": f.sharpness,
+                    "visible": f.visible,
+                    "quality": f.quality,
+                }
+                for idx, f in enumerate(faces)
+            ]
+        self._last_batch_faces = []
+        return replace_assets_face_attributes(conn, asset_faces)

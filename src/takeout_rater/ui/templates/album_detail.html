@@ -97,7 +97,7 @@
   .empty-state { text-align: center; padding: 4rem 2rem; color: #666; }
   .empty-state h2 { font-size: 1.3rem; margin-bottom: 0.75rem; color: #333; }
 </style>
-<link rel="stylesheet" href="/static/lightbox.css">
+<link rel="stylesheet" href="{{ static_url('lightbox.css') }}">
 {% endblock %}
 
 {% block content %}
@@ -183,7 +183,7 @@
   </div>
 </div>
 
-<script src="/static/lightbox.js"></script>
+<script src="{{ static_url('lightbox.js') }}"></script>
 <script>
 SharedLightbox.init({
   gridEl: document.getElementById('photo-grid'),

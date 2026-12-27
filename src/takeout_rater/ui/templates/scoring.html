@@ -163,6 +163,11 @@
   .btn-cancel:hover { background: #fee2e2; }
 
   /* global run-all area */
+  .immich-form { display: flex; flex-wrap: wrap; gap: 0.5rem 1rem; font-size: 0.85rem; }
+  .immich-form label { flex: 1 1 14rem; }
+  .immich-form input { display: block; width: 100%; box-sizing: border-box; padding: 0.35rem 0.5rem; }
+  .immich-form small { flex: 1 0 100%; color: #666; }
+
   .run-all-card {
     background: #f0f4ff;
     border: 1px solid #bfcfff;
@@ -317,6 +322,39 @@
       <div class="scorer-desc">Loading scorers...</div>
       <div class="progress-bar"></div>
     </div>
+  </div>
+
+  <!-- ── Send to Immich ─────────────────────────────────────────────────── -->
+  <div class="scorer-card" id="card-send_immich_scores">
+    <div class="scorer-card-header">
+      <div class="scorer-card-title">
+        <h2>Send scores to Immich</h2>
+        <span class="badge-running" id="badge-send_immich_scores" style="display:none;">Running…</span>
+      </div>
+      <button class="btn btn-cancel" id="cancel-send_immich_scores" type="button" style="display:none;">✕ Cancel</button>
+      <button class="btn btn-primary" id="btn-send_immich_scores" type="submit" form="immich-form">▶ Send</button>
+    </div>
+    <p class="scorer-desc">
+      Copy all scores to an Immich server that runs the takeout-rater add-on
+      (<code>immich-addon</code> in the takeout-rater repository), to filter and sort by them there.
+      Photos are matched by file contents, so the first time every scored photo is read once.
+      Sending again updates the scores in Immich.
+    </p>
+    <form id="immich-form" class="immich-form">
+      <label>Immich address
+        <input type="text" id="immich-url" placeholder="http://nas:2283" autocomplete="off" required>
+      </label>
+      <label>API key
+        <input type="password" id="immich-key" autocomplete="off" required>
+      </label>
+      <small>
+        Create the key in Immich under Account Settings → API Keys, with the permissions
+        <code>asset.read</code> and <code>asset.update</code>. It is not saved here.
+      </small>
+    </form>
+    <div class="progress-bar-wrap" id="prog-wrap-send_immich_scores"><div class="progress-bar" id="prog-bar-send_immich_scores"></div></div>
+    <div class="job-current-item" id="current-item-send_immich_scores"></div>
+    <div class="job-status" id="status-send_immich_scores"></div>
   </div>
 </div>
 
@@ -666,20 +704,11 @@
     }
 
     if (running) {
-      // Re-anchor the baseline whenever:
-      //  1. No anchor exists yet.
-      //  2. The active scorer/variant has changed (new phase started).
-      //  3. No new items have been processed since the last anchor (handles
-      //     model-loading time and per-scorer phase resets where processed
-      //     drops back to 0).
-      // Without (2), if a poll misses the processed=0 transition between
-      // variants, the elapsed time includes the previous variant's runtime
-      // and the rate/ETA calculations become wildly inaccurate.
-      var scoreStats = _jobStats.score;
       var activeKey = activeSids.join(',') + ':' + activeVid;
-      if (!scoreStats || scoreStats.activeKey !== activeKey || data.processed <= scoreStats.startProcessed) {
-        _jobStats.score = { startTime: Date.now(), startProcessed: data.processed, activeKey: activeKey };
-      }
+      var prevStats = (_jobStats.score && _jobStats.score.activeKey === activeKey) ? _jobStats.score : null;
+      var nextStats = updateJobEtaStats(prevStats, data.processed, data);
+      nextStats.activeKey = activeKey;
+      _jobStats.score = nextStats;
     } else {
       delete _jobStats.score;
     }
@@ -693,6 +722,8 @@
     }
     if (cancelAll) {
       cancelAll.style.display = running ? '' : 'none';
+      cancelAll.disabled = running && cancelled;
+      cancelAll.textContent = (running && cancelled) ? 'Cancelling\u2026' : '\u2715 Cancel';
     }
 
     // Global progress bar and status (visible during any running phase)
@@ -704,7 +735,10 @@
       if (globalPb) globalPb.style.width = (pct !== null ? Math.min(100, pct) : 0) + '%';
       if (globalStatus) {
         globalStatus.style.display = '';
-        globalStatus.textContent = data.message || 'Running\u2026';
+        globalStatus.textContent = cancelled
+          ? (data.message || 'Cancelling\u2026')
+          : appendJobEtaToMessage(
+              data.message || 'Running\u2026', data.processed, data.total, _jobStats.score);
       }
     } else {
       if (globalPbWrap) globalPbWrap.className = 'progress-bar-wrap';
@@ -730,6 +764,8 @@
       btn.style.display = isThisScorer ? 'none' : '';
       if (cancelBtn) {
         cancelBtn.style.display = isThisScorer ? '' : 'none';
+        cancelBtn.disabled = isThisScorer && cancelled;
+        cancelBtn.textContent = (isThisScorer && cancelled) ? 'Cancelling\u2026' : '\u2715 Cancel';
       }
       if (badge) {
         badge.style.display = isThisScorer ? 'inline-block' : 'none';
@@ -750,18 +786,10 @@
 
       if (isThisScorer) {
         // Show progress for this scorer
-        var statusMsg = data.message || 'Running\u2026';
-        var stats = _jobStats.score;
-        if (data.total > 0 && stats) {
-          var elapsed = (Date.now() - stats.startTime) / 1000;
-          var doneInSession = data.processed - stats.startProcessed;
-          if (elapsed >= 1 && doneInSession > 0) {
-            var rate = doneInSession / elapsed;
-            var eta = Math.round((data.total - data.processed) / rate);
-            statusMsg += '\u2002\u00b7\u2002' + rate.toFixed(1) + '/s';
-            if (eta > 0) statusMsg += '\u2002\u00b7\u2002ETA\u202f' + formatJobEta(eta);
-          }
-        }
+        var statusMsg = cancelled
+          ? (data.message || 'Cancelling\u2026')
+          : appendJobEtaToMessage(
+              data.message || 'Running\u2026', data.processed, data.total, _jobStats.score);
         if (statusEl) { statusEl.textContent = statusMsg; statusEl.className = 'job-status info'; }
         if (pbWrap && pb) {
           pbWrap.className = 'progress-bar-wrap visible';
@@ -860,9 +888,27 @@
   };
 
   window.cancelScoring = function () {
+    var cancelAll = document.getElementById('btn-cancel-all');
+    if (cancelAll && cancelAll.style.display !== 'none') {
+      cancelAll.disabled = true;
+      cancelAll.textContent = 'Cancelling\u2026';
+    }
+    document.querySelectorAll('[id^="cancel-btn-"]').forEach(function (btn) {
+      if (btn.style.display !== 'none') {
+        btn.disabled = true;
+        btn.textContent = 'Cancelling\u2026';
+      }
+    });
+    var globalStatus = document.getElementById('global-running-status');
+    if (globalStatus && globalStatus.style.display !== 'none') {
+      globalStatus.textContent = 'Cancelling\u2026';
+    }
     fetch('/api/jobs/score/cancel', { method: 'POST' })
-      .then(function () { /* poller will pick up the state change */ })
-      .catch(function (err) { showError('Cancel failed: ' + err.message); });
+      .then(function () { pollStatus(); })
+      .catch(function (err) {
+        showError('Cancel failed: ' + err.message);
+        pollStatus();
+      });
   };
 
   function _startScoreJob(body) {
@@ -893,6 +939,72 @@
         showError(err.message);
       });
   }
+})();
+</script>
+<script>
+// "Send scores to Immich" card
+(function () {
+  var JOB = 'send_immich_scores';
+  var URL_KEY = 'takeout-rater-immich-url';
+  var urlInput = document.getElementById('immich-url');
+  var keyInput = document.getElementById('immich-key');
+  var cancelBtn = document.getElementById('cancel-' + JOB);
+  var poller = null;
+  var stats = null;
+
+  urlInput.value = localStorage.getItem(URL_KEY) || '';
+
+  function apply(data) {
+    setJobBadge(JOB, data.running);
+    setJobBtn(JOB, data.running);
+    cancelBtn.style.display = data.running ? '' : 'none';
+    setJobCurrentItem(JOB, data.current_item);
+    if (data.running) {
+      stats = updateJobEtaStats(stats, data.processed, data);
+      setJobStatus(JOB, appendJobEtaToMessage(data.message, data.processed, data.total, stats), 'info');
+      setJobProgress(JOB, data.total > 0 ? data.processed / data.total * 100 : 0);
+      if (!poller) poller = setInterval(poll, 1000);
+      return;
+    }
+    clearInterval(poller);
+    poller = stats = null;
+    setJobProgress(JOB, null);
+    if (data.error) setJobStatus(JOB, '\u2717 ' + data.error, 'error');
+    else if (data.done) setJobStatus(JOB, (data.cancelled ? '' : '\u2713 ') + data.message, data.cancelled ? '' : 'ok');
+  }
+
+  function poll() {
+    fetch('/api/jobs/status?job_type=' + JOB)
+      .then(function (r) { return r.json(); })
+      .then(apply)
+      .catch(function () { /* ignore transient errors */ });
+  }
+
+  document.getElementById('immich-form').addEventListener('submit', function (event) {
+    event.preventDefault();
+    localStorage.setItem(URL_KEY, urlInput.value.trim());
+    setJobBtn(JOB, true);
+    setJobStatus(JOB, 'Starting\u2026', 'info');
+    fetch('/api/jobs/' + JOB + '/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ server_url: urlInput.value, api_key: keyInput.value })
+    })
+      .then(function (r) {
+        if (r.ok) return poll();
+        return r.json().then(function (d) { throw new Error(d.detail || r.statusText); });
+      })
+      .catch(function (err) {
+        setJobBtn(JOB, false);
+        setJobStatus(JOB, '\u2717 ' + err.message, 'error');
+      });
+  });
+
+  cancelBtn.addEventListener('click', function () {
+    fetch('/api/jobs/' + JOB + '/cancel', { method: 'POST' }).catch(function () { /* ignore */ });
+  });
+
+  poll();
 })();
 </script>
 {% endblock %}

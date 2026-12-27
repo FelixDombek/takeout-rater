@@ -18,7 +18,13 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-from takeout_rater.scoring.scorers.base import BaseScorer, MetricSpec, ScorerSpec, VariantSpec
+from takeout_rater.scoring.scorers.base import (
+    BaseScorer,
+    MetricSpec,
+    ScorerSpec,
+    VariantSpec,
+    check_scoring_cancelled,
+)
 from takeout_rater.scoring.shared_decode import open_rgb
 
 _logger = logging.getLogger(__name__)
@@ -128,6 +134,7 @@ class BRISQUEScorer(BaseScorer):
 
         results: list[dict[str, float]] = []
         for path in image_paths:
+            check_scoring_cancelled()
             try:
                 img = open_rgb(path)
                 # piq.brisque expects a float32 tensor in [0, 1] with shape (1, C, H, W)

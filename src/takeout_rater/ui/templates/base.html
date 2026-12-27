@@ -17,16 +17,48 @@
     header {
       background: #1a1a2e;
       color: #e0e0e0;
-      padding: 0.75rem 1.5rem;
+      padding: 0 1.5rem;
+      min-height: 3rem;
       display: flex;
-      align-items: center;
+      align-items: stretch;
       gap: 1rem;
       position: sticky;
       top: 0;
       z-index: 100;
     }
-    header a { color: #aac4ff; text-decoration: none; font-weight: 600; font-size: 1.1rem; }
+    header a {
+      color: #aac4ff;
+      text-decoration: none;
+      font-weight: 600;
+      font-size: 1.1rem;
+      display: inline-flex;
+      align-items: center;
+      padding: 0.75rem 0.25rem;
+      position: relative;
+    }
     header a:hover { color: #fff; }
+    header #lib-status {
+      display: inline-flex;
+      align-items: center;
+    }
+    header a.nav-job-running::before,
+    header a.nav-job-running::after {
+      content: "";
+      position: absolute;
+      left: 0;
+      bottom: 0;
+      height: 7px;
+      pointer-events: none;
+    }
+    header a.nav-job-running::before {
+      right: 0;
+      background: #93c5fd;
+    }
+    header a.nav-job-running::after {
+      width: var(--job-progress, 0%);
+      background: #2563eb;
+      transition: width 0.35s ease;
+    }
     main { padding: 1.5rem; max-width: 1600px; margin: 0 auto; }
     .muted { color: #666; font-size: 0.875rem; }
     a { color: #1a5cdb; text-decoration: none; }
@@ -82,9 +114,11 @@
     }
   </script>
   {% block head %}{% endblock %}
-  <link rel="stylesheet" href="/static/sidebar.css">
-  <link rel="stylesheet" href="/static/jobs-shared.css">
-  <script src="/static/jobs-shared.js"></script>
+  <link rel="stylesheet" href="{{ static_url('sidebar.css') }}">
+  <link rel="stylesheet" href="{{ static_url('jobs-shared.css') }}">
+  <script src="{{ static_url('jobs-shared.js') }}"></script>
+  <script src="{{ static_url('exclude-folder.js') }}"></script>
+  <script src="{{ static_url('face-overlay.js') }}"></script>
 </head>
 <body>
   <div id="error-toast" role="alert" onclick="this.classList.remove('visible')"></div>

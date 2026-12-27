@@ -185,30 +185,81 @@
     white-space: pre;
     color: #333;
   }
+  .info-tabs .lb-exif-pre {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
   .json-key    { color: #0b5394; }
   .json-string { color: #38761d; }
   .json-number { color: #741b47; }
   .json-bool   { color: #b45f06; }
   .json-null   { color: #999; }
 
-  /* pHash canvas */
-  .info-tabs .lb-phash-wrap {
+  /* pHash inline in metadata table */
+  .lb-phash-inline {
     display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 0.4rem;
+    align-items: center;
+    gap: 0.55rem;
   }
-  .info-tabs .lb-phash-canvas {
+  .lb-phash-canvas {
     image-rendering: pixelated;
     image-rendering: crisp-edges;
     border: 1px solid #ddd;
     border-radius: 3px;
+    flex-shrink: 0;
   }
-  .info-tabs .lb-phash-hex {
-    font-family: monospace;
+  .lb-phash-hex {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.72rem;
+    line-height: 1.15;
+    color: #666;
+    white-space: pre;
+  }
+
+  /* Faces tab */
+  .info-tabs .lb-faces-table td.lb-face-idx-cell {
+    width: 2.2rem;
+    text-align: center;
+    vertical-align: middle;
+    font-weight: 700;
+    color: #18181b;
+    padding: 0.35rem 0.4rem;
+    border-radius: 2px;
+  }
+  .info-tabs .lb-faces-table tr.lb-face-row {
+    cursor: pointer;
+    transition: background 0.1s;
+  }
+  .info-tabs .lb-faces-table tr.lb-face-row.face-row--active td.lb-face-metrics-cell,
+  .info-tabs .lb-faces-table tr.lb-face-row:hover td.lb-face-metrics-cell {
+    background: #e8f0fe;
+  }
+  .info-tabs .lb-face-person {
+    font-weight: 600;
+    margin-bottom: 0.15rem;
+  }
+  .info-tabs .lb-face-demo {
+    font-size: 0.82rem;
+    color: #333;
+    margin-bottom: 0.2rem;
+  }
+  .info-tabs .lb-face-scores {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem 0.45rem;
+    font-size: 0.78rem;
+    color: #444;
+    font-variant-numeric: tabular-nums;
+  }
+  .info-tabs .lb-face-stat {
+    background: #f0f2f5;
+    padding: 0.05rem 0.35rem;
+    border-radius: 3px;
+  }
+  .info-tabs .lb-face-hint {
     font-size: 0.75rem;
     color: #888;
-    word-break: break-all;
+    margin-top: 0.2rem;
   }
 
   /* CLIP embedding canvas */
@@ -217,7 +268,7 @@
     flex-direction: column;
     align-items: flex-start;
     gap: 0.3rem;
-    margin-top: 0.75rem;
+    margin-bottom: 0.75rem;
   }
   .info-tabs .lb-embed-label { font-size: 0.75rem; color: #666; font-style: italic; }
   .info-tabs .lb-embed-canvas {
@@ -254,10 +305,11 @@
 
   /* ── More like this panel ──────────────────────────────── (see similarity-panel.css) */
 </style>
-<link rel="stylesheet" href="/static/similarity-panel.css">
+<link rel="stylesheet" href="{{ static_url('similarity-panel.css') }}">
 {% endblock %}
 
 {% from "_info_tabs.html" import info_tabs %}
+{% from "_path_entry.html" import path_entry %}
 
 {% block content %}
 <div class="detail-nav-row">
@@ -279,7 +331,7 @@
 </div>
 
 <div class="detail-layout">
-  <div>
+  <div class="detail-img-wrap" style="position:relative; display:inline-block; align-self:start;">
     <img
       id="detail-img"
       class="detail-img"
@@ -337,12 +389,25 @@
       <tr>
         <td>Path{{ 's' if alias_paths else '' }}</td>
         <td>
-          <small>{{ asset.relpath }}</small>
+          {{ path_entry(asset.relpath, excluded_folders) }}
           {% for alias in alias_paths %}
-          <br><small>{{ alias }}</small>
+          <br>{{ path_entry(alias, excluded_folders) }}
           {% endfor %}
         </td>
       </tr>
+      {% if phash_hex %}
+      <tr>
+        <td>pHash</td>
+        <td>
+          <div class="lb-phash-inline">
+            <canvas class="lb-phash-canvas" width="48" height="48"
+                    data-phash="{{ phash_hex }}"
+                    title="Difference hash (dhash16) – 16×16 grid. Bright = left neighbour brighter; dark = right neighbour brighter."></canvas>
+            <div class="lb-phash-hex">{{ phash_lines | join('\n') }}</div>
+          </div>
+        </td>
+      </tr>
+      {% endif %}
     </table>
     </div>{# /detail-meta-library #}
 
@@ -350,6 +415,17 @@
       <tr><td>Filename</td><td id="ext-filename"></td></tr>
       <tr><td>Type</td><td id="ext-type"></td></tr>
       <tr><td>Size</td><td id="ext-size"></td></tr>
+      <tr id="ext-phash-row" style="display:none">
+        <td>pHash</td>
+        <td>
+          <div class="lb-phash-inline">
+            <canvas id="ext-phash-canvas" class="lb-phash-canvas" width="48" height="48"
+                    data-phash=""
+                    title="Difference hash (dhash16) – 16×16 grid."></canvas>
+            <div id="ext-phash-hex" class="lb-phash-hex"></div>
+          </div>
+        </td>
+      </tr>
     </table>
 
   </div>
@@ -364,7 +440,7 @@
 
 {# ── Info tabs (shared macro) ────────────────────────────────────────── #}
 <div class="info-tabs">
-  {{ info_tabs(scores, sidecar_json, exif_data, phash_hex, asset.id, ocr=ocr, scorer_descriptions=scorer_descriptions) }}
+  {{ info_tabs(scores, sidecar_json, exif_data, asset.id, ocr=ocr, faces=faces, faces_json=faces_json, scorer_descriptions=scorer_descriptions) }}
 </div>
 
 {# ── More like this panel ──────────────────────────────────────────────────── #}
@@ -448,6 +524,7 @@ document.querySelectorAll('.json-highlight').forEach(highlightJson);
 
 // ── CLIP word-cloud builder (global — used both by lazy-load and external images) ──
 function buildClipCloud(panel, words) {
+  panel.querySelectorAll('.lb-clip-cloud').forEach(function (el) { el.remove(); });
   var maxScore = words[0].score || 1;
   var cloud = document.createElement('div');
   cloud.className = 'lb-clip-cloud';
@@ -465,9 +542,16 @@ function buildClipCloud(panel, words) {
 }
 
 // ── Info tabs (shared lb-* component, light-theme context) ─────────────────
+var _detailFaceOverlay = window.FaceOverlay
+  ? window.FaceOverlay.attach(document.getElementById('detail-img'), { forwardClickToImg: true })
+  : null;
+
 (function () {
   var tabsEl = document.querySelector('.info-tabs');
   if (!tabsEl) return;
+  if (_detailFaceOverlay) {
+    _detailFaceOverlay.bindPanel(tabsEl.querySelector('.lb-tab-panel[data-panel="faces"]'));
+  }
   tabsEl.querySelectorAll('.lb-tab-btn').forEach(function (btn) {
     btn.addEventListener('click', function () {
       var name = btn.dataset.tab;
@@ -479,9 +563,17 @@ function buildClipCloud(panel, words) {
       tabsEl.querySelectorAll('.lb-tab-panel').forEach(function (panel) {
         panel.classList.toggle('active', panel.dataset.panel === name);
       });
+      if (_detailFaceOverlay) {
+        _detailFaceOverlay.setVisible(name === 'faces');
+      }
       if (name === 'clip') {
         var clipPanel = tabsEl.querySelector('.lb-tab-panel[data-panel="clip"]');
-        if (clipPanel && !clipPanel.dataset.loaded && !tabsEl._externalLoading) {
+        if (
+          clipPanel &&
+          !clipPanel.dataset.loaded &&
+          !clipPanel.dataset.loading &&
+          !tabsEl._externalLoading
+        ) {
           loadClipWords(clipPanel);
         }
       }
@@ -490,12 +582,15 @@ function buildClipCloud(panel, words) {
 })();
 
 function loadClipWords(panel) {
+  if (panel.dataset.loaded === '1' || panel.dataset.loading === '1') return;
+  panel.dataset.loading = '1';
   var assetId = panel.dataset.assetId;
   panel.querySelector('.lb-clip-loading').style.display = '';
   panel.querySelector('.lb-clip-empty').style.display = 'none';
   fetch('/api/assets/' + assetId + '/clip-words?top_k=30')
     .then(function (r) { return r.json(); })
     .then(function (data) {
+      delete panel.dataset.loading;
       panel.querySelector('.lb-clip-loading').style.display = 'none';
       if (!data.words || data.words.length === 0) {
         panel.querySelector('.lb-clip-empty').style.display = '';
@@ -505,6 +600,7 @@ function loadClipWords(panel) {
       buildClipCloud(panel, data.words);
     })
     .catch(function () {
+      delete panel.dataset.loading;
       panel.querySelector('.lb-clip-loading').style.display = 'none';
       panel.querySelector('.lb-clip-empty').style.display = '';
     });
@@ -649,55 +745,18 @@ function loadClipWords(panel) {
   }, { passive: false });
 })();
 
-{% if phash_hex %}
-// ── Named canvas functions (also called after external-image clear) ─────────
-function drawPhashCanvas() {
-  var canvas = document.querySelector('.info-tabs .lb-phash-canvas');
-  if (!canvas) return;
-  var hex = canvas.dataset.phash;
-  if (!hex) return;
-  var BITS = 256, SIDE = 16, BLOCK = 4;
-  var ctx = canvas.getContext('2d');
-  var bigInt = BigInt('0x' + hex);
-  for (var idx = 0; idx < BITS; idx++) {
-    var bit = Number((bigInt >> BigInt(idx)) & 1n);
-    var row = Math.floor(idx / SIDE);
-    var col = idx % SIDE;
-    ctx.fillStyle = bit ? '#ffffff' : '#1a1a2e';
-    ctx.fillRect(col * BLOCK, row * BLOCK, BLOCK, BLOCK);
-  }
-}
-drawPhashCanvas();
-
-function loadEmbedCanvas() {
-  var COLS = 32, ROWS = 24, BLOCK = 4;
-  var wrap = document.querySelector('.info-tabs .lb-embed-wrap');
-  if (!wrap) return;
-  var assetId = parseInt(wrap.dataset.assetId, 10);
-  var canvas = wrap.querySelector('.lb-embed-canvas');
-  if (!canvas) return;
-  fetch('/api/assets/' + assetId + '/clip-embedding')
-    .then(function (r) { return r.json(); })
-    .then(function (data) {
-      if (!data.values || data.values.length !== COLS * ROWS) return;
-      wrap.style.display = '';
-      var ctx = canvas.getContext('2d');
-      for (var i = 0; i < data.values.length; i++) {
-        var gray = Math.round(data.values[i] * 255);
-        var col = i % COLS;
-        var row = Math.floor(i / COLS);
-        ctx.fillStyle = 'rgb(' + gray + ',' + gray + ',' + gray + ')';
-        ctx.fillRect(col * BLOCK, row * BLOCK, BLOCK, BLOCK);
-      }
-    })
-    .catch(function () {});
-}
-loadEmbedCanvas();
-{% endif %}
+// ── Draw pHash canvas (in metadata table) and CLIP embedding canvas (in CLIP tab) ──
+(function () {
+  if (!window.FaceOverlay) return;
+  document.querySelectorAll('#detail-meta-library .lb-phash-canvas[data-phash]').forEach(function (canvas) {
+    window.FaceOverlay.drawPhashCanvas(canvas);
+  });
+  window.FaceOverlay.loadEmbedCanvas(document.querySelector('.info-tabs'));
+})();
 
 // ── Similarity panel (More like this / Search by image) ──────────────────
 </script>
-<script src="/static/similarity-panel.js"></script>
+<script src="{{ static_url('similarity-panel.js') }}"></script>
 <script>
 var _mltPanel = SimilarityPanel.init({ assetId: {{ asset.id }} });
 
@@ -714,48 +773,36 @@ var _mltPanel = SimilarityPanel.init({ assetId: {{ asset.id }} });
   var metaExternal = document.getElementById('detail-meta-external');
   var tabsEl       = document.querySelector('.info-tabs');
 
-  // Whether the original library asset had a pHash (controls tab visibility on clear)
-  var _hasLibraryPhash = {{ 'true' if phash_hex else 'false' }};
-
   // ── Helpers ──────────────────────────────────────────────────────────────
 
-  function drawPhashFromHex(hex) {
-    var phashPanel = tabsEl.querySelector('.lb-tab-panel[data-panel="phash"]');
-    if (!phashPanel) return;
-    var canvas = phashPanel.querySelector('.lb-phash-canvas');
-    if (!canvas) return;
-    if (!hex) return;
-    canvas.dataset.phash = hex;
-    phashPanel.querySelector('.lb-phash-hex').textContent = hex;
-    var BITS = 256, SIDE = 16, BLOCK = 4;
-    var ctx = canvas.getContext('2d');
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    var bigInt = BigInt('0x' + hex);
-    for (var idx = 0; idx < BITS; idx++) {
-      var bit = Number((bigInt >> BigInt(idx)) & 1n);
-      var row = Math.floor(idx / SIDE);
-      var col = idx % SIDE;
-      ctx.fillStyle = bit ? '#ffffff' : '#1a1a2e';
-      ctx.fillRect(col * BLOCK, row * BLOCK, BLOCK, BLOCK);
+  function drawExternalPhash(hex) {
+    var row = document.getElementById('ext-phash-row');
+    var canvas = document.getElementById('ext-phash-canvas');
+    var hexEl = document.getElementById('ext-phash-hex');
+    if (!row || !canvas || !hexEl) return;
+    if (!hex) {
+      row.style.display = 'none';
+      return;
     }
+    canvas.dataset.phash = hex;
+    hexEl.textContent = window.FaceOverlay ? window.FaceOverlay.formatPhashLines(hex) : hex;
+    if (window.FaceOverlay) {
+      window.FaceOverlay.drawPhashCanvas(canvas, hex);
+    }
+    row.style.display = '';
   }
 
-  function drawEmbedFromValues(values) {
-    var phashPanel = tabsEl.querySelector('.lb-tab-panel[data-panel="phash"]');
-    if (!phashPanel) return;
-    var wrap = phashPanel.querySelector('.lb-embed-wrap');
+  function drawEmbedFromValues(values, rawValues) {
+    var clipPanel = tabsEl.querySelector('.lb-tab-panel[data-panel="clip"]');
+    if (!clipPanel) return;
+    var wrap = clipPanel.querySelector('.lb-embed-wrap');
     var canvas = wrap && wrap.querySelector('.lb-embed-canvas');
     if (!canvas) return;
-    var COLS = 32, ROWS = 24, BLOCK = 4;
-    if (values.length !== COLS * ROWS) return;
-    var ctx = canvas.getContext('2d');
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    for (var i = 0; i < values.length; i++) {
-      var gray = Math.round(values[i] * 255);
-      ctx.fillStyle = 'rgb(' + gray + ',' + gray + ',' + gray + ')';
-      ctx.fillRect((i % COLS) * BLOCK, Math.floor(i / COLS) * BLOCK, BLOCK, BLOCK);
+    if (window.FaceOverlay && window.FaceOverlay.drawEmbedCanvas(canvas, values, rawValues)) {
+      wrap.style.display = '';
+    } else {
+      wrap.style.display = 'none';
     }
-    wrap.style.display = '';
   }
 
   function setTabActive(name) {
@@ -767,6 +814,9 @@ var _mltPanel = SimilarityPanel.init({ assetId: {{ asset.id }} });
     tabsEl.querySelectorAll('.lb-tab-panel').forEach(function (p) {
       p.classList.toggle('active', p.dataset.panel === name);
     });
+    if (_detailFaceOverlay) {
+      _detailFaceOverlay.setVisible(name === 'faces');
+    }
   }
 
   function setPanelContent(name, html) {
@@ -784,12 +834,20 @@ var _mltPanel = SimilarityPanel.init({ assetId: {{ asset.id }} });
     detailImg.alt = file.name;
     detailImg.style.background = '';
 
+    // Hide Faces tab & clear bounding-box overlay for external uploads
+    if (_detailFaceOverlay) _detailFaceOverlay.clear();
+    var facesBtn = tabsEl.querySelector('.lb-tab-btn[data-tab="faces"]');
+    var facesPanel = tabsEl.querySelector('.lb-tab-panel[data-panel="faces"]');
+    if (facesBtn) facesBtn.style.display = 'none';
+    if (facesPanel) facesPanel.style.display = 'none';
+
     // Meta table
     metaLibrary.style.display = 'none';
     document.getElementById('ext-filename').textContent = file.name;
     document.getElementById('ext-type').textContent = file.type || '—';
     document.getElementById('ext-size').textContent =
       file.size ? (file.size / 1024).toFixed(0) + '\u00a0KB' : '—';
+    drawExternalPhash(data.phash);
     metaExternal.style.display = '';
 
     // Scores — not computed for external images
@@ -801,7 +859,7 @@ var _mltPanel = SimilarityPanel.init({ assetId: {{ asset.id }} });
     // EXIF
     if (data.exif) {
       var pre = document.createElement('pre');
-      pre.className = 'lb-sidecar-pre json-highlight';
+      pre.className = 'lb-sidecar-pre lb-exif-pre json-highlight';
       pre.textContent = data.exif;
       var exifPanel = tabsEl.querySelector('.lb-tab-panel[data-panel="exif"]');
       exifPanel.innerHTML = '';
@@ -811,31 +869,27 @@ var _mltPanel = SimilarityPanel.init({ assetId: {{ asset.id }} });
       setPanelContent('exif', '<p class="lb-empty-note">No EXIF tags found in this file.</p>');
     }
 
-    // pHash + embed
-    var phashBtn   = tabsEl.querySelector('.lb-tab-btn[data-tab="phash"]');
-    var phashPanel = tabsEl.querySelector('.lb-tab-panel[data-panel="phash"]');
-    if (data.phash) {
-      // Unhide the tab button and panel (removing inline display:none)
-      phashBtn.style.display = '';
-      phashPanel.style.display = '';
-      // Clear any leftover "active" class on a previous panel before the
-      // phash panel existed, then reset active to scores
-      drawPhashFromHex(data.phash);
-      if (data.clip_embedding) {
-        drawEmbedFromValues(data.clip_embedding);
-      }
-    }
-
-    // CLIP words
+    // CLIP embedding + words (keep lb-embed-wrap above the tag cloud)
     var clipPanel = tabsEl.querySelector('.lb-tab-panel[data-panel="clip"]');
     clipPanel.dataset.loaded = '1';   // prevent the lazy-load click handler
+    clipPanel.querySelectorAll('.lb-clip-cloud').forEach(function (el) { el.remove(); });
+    drawEmbedFromValues(data.clip_embedding, data.clip_embedding_raw);
+    var clipLoading = clipPanel.querySelector('.lb-clip-loading');
+    var clipEmpty = clipPanel.querySelector('.lb-clip-empty');
+    if (clipLoading) clipLoading.style.display = 'none';
     if (data.clip_words === null) {
-      clipPanel.innerHTML = '<p class="lb-empty-note">CLIP model not available.</p>';
+      if (clipEmpty) {
+        clipEmpty.textContent = 'CLIP model not available.';
+        clipEmpty.style.display = '';
+      }
     } else if (data.clip_words && data.clip_words.length > 0) {
-      clipPanel.innerHTML = '';
+      if (clipEmpty) clipEmpty.style.display = 'none';
       buildClipCloud(clipPanel, data.clip_words);
     } else {
-      clipPanel.innerHTML = '<p class="lb-empty-note">No CLIP tags found.</p>';
+      if (clipEmpty) {
+        clipEmpty.textContent = 'No CLIP tags found.';
+        clipEmpty.style.display = '';
+      }
     }
 
     // Activate Scores tab and clear the loading guard

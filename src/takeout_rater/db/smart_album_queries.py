@@ -44,7 +44,7 @@ _KEYS = (
 
 
 def _row(r: tuple) -> dict[str, Any]:
-    d = dict(zip(_KEYS, r, strict=True))
+    d: dict[str, Any] = dict(zip(_KEYS, r, strict=True))
     try:
         d["terms"] = [{"term": t, "score": s} for t, s in json.loads(d["terms"] or "[]")]
     except (ValueError, TypeError):

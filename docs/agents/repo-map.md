@@ -54,6 +54,8 @@ takeout-rater/
 | `indexing/sidecar.py` | `parse_sidecar()` — parse `*.supplemental-metadata.json` → `SidecarData` |
 | `indexing/thumbnailer.py` | `generate_thumbnail()` — 512 px JPEG thumbnail cache |
 | `indexing/run.py` | `run_index()` — main indexing pipeline with progress tracking |
+| `indexing/hashing.py` | `sha1_files()` — SHA-1 of photo files, by which Immich identifies photos |
+| `export/immich_scores.py` | `send_scores()` — send scores to the Immich add-on in `/immich-addon` (own README) |
 | **Database** | |
 | `db/schema.py` | Migration runner (`migrate()`), `CURRENT_SCHEMA_VERSION = 6` |
 | `db/connection.py` | `open_library_db()` — open / create the library database |
@@ -61,10 +63,13 @@ takeout-rater/
 | `db/migrations/` | Single consolidated schema: `0001_initial_schema.sql` (version 6) |
 | **Clustering** | |
 | `clustering/builder.py` | `build_clusters()` — pHash-based near-duplicate grouping |
+| `clustering/embedding_map.py` | 3-D map of the CLIP embeddings (PCA → UMAP → clusters) shown on the CLIP page |
+| `clustering/embedding_map_progress.py` | Step tracking, remaining-time estimate and cancellation for the map build |
 | `clustering/phash.py` | `compute_dhash()`, `compute_phash_all()` — pHash via dhash algorithm |
 | **API routers** | |
 | `api/assets.py` | Routes: `GET /assets`, `GET /assets/{id}`, `GET /thumbs/{id}`, `GET /api/timeline`, `GET /api/timeline/seek` |
 | `api/clusters.py` | Routes: `GET /clusters`, `GET /clusters/{id}` |
+| `api/folders.py` | Routes: `GET/POST/DELETE /api/excluded-folders` (folders hidden from the Assets page) |
 | `api/presets.py` | Routes: `GET/POST /api/presets`, `DELETE /api/presets/{id}` |
 | `api/config_routes.py` | Routes: `GET /health`, `GET /api/config`, `GET /api/library/status`, `POST /api/config/takeout-path`, `POST /api/config/open-picker` |
 | `api/jobs.py` | Routes: `GET /api/jobs/status`, `GET /api/jobs/scorers`, `POST /api/jobs/{type}/start` (index, score, cluster, export, rehash, rescan) |
