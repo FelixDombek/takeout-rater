@@ -16,10 +16,11 @@ Usage::
 from __future__ import annotations
 
 import logging
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from takeout_rater.config import get_model_cache_dir
 
 if TYPE_CHECKING:
     pass
@@ -28,6 +29,7 @@ logger = logging.getLogger(__name__)
 
 _SUPPORTED_PACKS = ("buffalo_l", "buffalo_sc")
 _SUPPORTED_ACCELERATORS = ("gpu", "tensorrt")
+_ALLOWED_MODULES = ["detection", "recognition"]
 
 # Embedding dimensionality for ArcFace models in the buffalo packs.
 EMBEDDING_DIM = 512
@@ -107,9 +109,7 @@ class FaceDetector:
                 "device_id": 0,
                 "trt_fp16_enable": True,
             }
-            cache_dir = self._trt_cache_dir or (
-                Path(tempfile.gettempdir()) / "takeout-rater" / "onnxruntime-trt"
-            )
+            cache_dir = self._trt_cache_dir or get_model_cache_dir("onnxruntime-trt")
             try:
                 cache_dir.mkdir(parents=True, exist_ok=True)
             except OSError as exc:
@@ -121,6 +121,8 @@ class FaceDetector:
                     {
                         "trt_engine_cache_enable": True,
                         "trt_engine_cache_path": str(cache_dir),
+                        "trt_timing_cache_enable": True,
+                        "trt_timing_cache_path": str(cache_dir),
                     }
                 )
             providers.append(
@@ -154,10 +156,14 @@ class FaceDetector:
             return self._app
 
         self._preload_onnxruntime_cuda_dlls()
+        from takeout_rater.faces.align import patch_insightface_face_align
+
+        patch_insightface_face_align()
         from insightface.app import FaceAnalysis
 
         app = FaceAnalysis(
             name=self._model_pack,
+            allowed_modules=_ALLOWED_MODULES,
             providers=self._providers(),
         )
         app.prepare(ctx_id=0, det_size=self._det_size, det_thresh=self._det_thresh)

@@ -569,11 +569,14 @@ def run_index(
         device = None
         try:
             if _clip_accelerator != "torch":
+                from takeout_rater.config import get_model_cache_dir
+
                 _diag_set("clip_status", "initializing ONNX/TensorRT session")
                 try:
                     onnx_bundle = get_clip_onnx_session(
-                        library_state_dir(db_root) / "onnxruntime-clip",
+                        get_model_cache_dir("onnxruntime-clip"),
                         accelerator=_clip_accelerator,
+                        max_batch_size=_clip_batch_size,
                     )
                 except Exception as exc:  # noqa: BLE001
                     _log.warning(
@@ -653,9 +656,19 @@ def run_index(
                             )
                             first_onnx_batch = int(_diagnostics.get("clip_batches", 0)) == 0
                             if first_onnx_batch:
-                                _diag_set("clip_status", "TensorRT first inference / engine build")
+                                _diag_set(
+                                    "clip_status",
+                                    "TensorRT first inference / engine build"
+                                    if is_tensorrt_session
+                                    else "ONNX CUDA first inference / warmup",
+                                )
                             else:
-                                _diag_set("clip_status", "ONNX/TensorRT inference")
+                                _diag_set(
+                                    "clip_status",
+                                    "TensorRT inference"
+                                    if is_tensorrt_session
+                                    else "ONNX CUDA inference",
+                                )
                             _clip_infer_start = time.perf_counter()
                             _diag_set("clip_inference_started_at", _clip_infer_start)
                             io_binding = onnx_session.io_binding()
@@ -688,9 +701,19 @@ def run_index(
                         )
                         first_onnx_batch = int(_diagnostics.get("clip_batches", 0)) == 0
                         if first_onnx_batch:
-                            _diag_set("clip_status", "TensorRT first inference / engine build")
+                            _diag_set(
+                                "clip_status",
+                                "TensorRT first inference / engine build"
+                                if is_tensorrt_session
+                                else "ONNX CUDA first inference / warmup",
+                            )
                         else:
-                            _diag_set("clip_status", "ONNX/TensorRT inference")
+                            _diag_set(
+                                "clip_status",
+                                "TensorRT inference"
+                                if is_tensorrt_session
+                                else "ONNX CUDA inference",
+                            )
                         _clip_infer_start = time.perf_counter()
                         _diag_set("clip_inference_started_at", _clip_infer_start)
                         _onnx_run_start = time.perf_counter()

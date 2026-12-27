@@ -157,6 +157,17 @@ def _score_pairs(
     return results, len(emb_idx)
 
 
+def _persist_scorer_extras(
+    conn: sqlite3.Connection,
+    scorer: BaseScorer,
+    asset_ids: list[int],
+) -> None:
+    """Persist optional auxiliary tables (e.g. per-face attributes) after scoring."""
+    persist = getattr(scorer, "persist_last_batch", None)
+    if persist is not None:
+        persist(conn, asset_ids)
+
+
 def _run_library_scorer(
     conn: sqlite3.Connection,
     scorer: LibraryScorer,
@@ -416,6 +427,7 @@ def run_scorer(
                     _diag_add("score_db_write_seconds", time.perf_counter() - write_start)
                     _diag_inc("score_rows_written", len(rows))
                     _diag_inc("score_metrics_written", sum(len(score) for score in score_dicts))
+                _persist_scorer_extras(conn, scorer, [aid for aid, _ in valid_pairs])
 
             scored += len(batch_ids)
             _emit_diagnostics()
@@ -475,6 +487,7 @@ def run_scorer(
                     _diag_add("score_db_write_seconds", time.perf_counter() - write_start)
                     _diag_inc("score_rows_written", len(rows))
                     _diag_inc("score_metrics_written", sum(len(score) for score in score_dicts))
+                _persist_scorer_extras(conn, scorer, [aid for aid, _ in valid_pairs])
 
             scored += len(batch_ids)
             _emit_diagnostics()
@@ -889,6 +902,7 @@ def run_scorer_group(
                         _add("score_db_write_seconds", time.perf_counter() - write_start)
                         _add("score_rows_written", len(rows))
                         _add("score_metrics_written", sum(len(d) for d in score_dicts))
+                    _persist_scorer_extras(conn, scorer, [aid for aid, _ in pairs])
                     counts[key] += len(pairs)
             del images
 

@@ -2804,6 +2804,300 @@ def count_faces_for_asset(conn: sqlite3.Connection, asset_id: int) -> int:
     return row[0] if row else 0
 
 
+def _bbox_iou(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+) -> float:
+    """Return intersection-over-union for two ``(x1, y1, x2, y2)`` boxes."""
+    ix1 = max(a[0], b[0])
+    iy1 = max(a[1], b[1])
+    ix2 = min(a[2], b[2])
+    iy2 = min(a[3], b[3])
+    iw = max(0.0, ix2 - ix1)
+    ih = max(0.0, iy2 - iy1)
+    inter = iw * ih
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+    area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+    denom = area_a + area_b - inter
+    return inter / denom if denom > 0.0 else 0.0
+
+
+def replace_assets_face_attributes(
+    conn: sqlite3.Connection,
+    asset_faces: dict[int, list[dict[str, Any]]],
+    *,
+    computed_at: int | None = None,
+) -> int:
+    """Replace stored per-face attributes for every asset in *asset_faces*.
+
+    Each value in *asset_faces* is the list of face attribute dicts for that
+    asset (an empty list clears stale rows for a photo with no faces).  When
+    ``face_embeddings`` already exist for an asset, each attribute row is
+    linked to the best-overlapping embedding row (IoU >= 0.3).
+
+    Returns the number of ``face_attributes`` rows inserted.
+    """
+    if not asset_faces:
+        return 0
+
+    now = int(time.time()) if computed_at is None else int(computed_at)
+    asset_ids = list(asset_faces.keys())
+    placeholders = ",".join("?" for _ in asset_ids)
+
+    # Prefetch existing face_embeddings for these assets (preferring the latest
+    # detection run per asset) so we can link face_id via bbox IoU.
+    emb_rows = conn.execute(
+        f"SELECT id, asset_id, run_id, bbox_x1, bbox_y1, bbox_x2, bbox_y2"  # noqa: S608
+        f" FROM face_embeddings WHERE asset_id IN ({placeholders})"
+        " ORDER BY run_id DESC, id ASC",
+        asset_ids,
+    ).fetchall()
+    embs_by_asset: dict[int, list[tuple[int, tuple[float, float, float, float]]]] = {}
+    run_by_asset: dict[int, int] = {}
+    for er in emb_rows:
+        aid = int(er["asset_id"])
+        rid = int(er["run_id"])
+        if aid not in run_by_asset:
+            run_by_asset[aid] = rid
+        if rid != run_by_asset[aid]:
+            continue
+        embs_by_asset.setdefault(aid, []).append(
+            (
+                int(er["id"]),
+                (
+                    float(er["bbox_x1"]),
+                    float(er["bbox_y1"]),
+                    float(er["bbox_x2"]),
+                    float(er["bbox_y2"]),
+                ),
+            )
+        )
+
+    conn.execute(
+        f"DELETE FROM face_attributes WHERE asset_id IN ({placeholders})",  # noqa: S608
+        asset_ids,
+    )
+
+    to_insert: list[tuple[Any, ...]] = []
+    for aid, faces in asset_faces.items():
+        candidates = embs_by_asset.get(aid, [])
+        used_face_ids: set[int] = set()
+        for idx, face in enumerate(faces):
+            bbox = (
+                float(face["bbox_x1"]),
+                float(face["bbox_y1"]),
+                float(face["bbox_x2"]),
+                float(face["bbox_y2"]),
+            )
+            matched_face_id: int | None = None
+            best_iou = 0.3
+            for fid, ebbox in candidates:
+                if fid in used_face_ids:
+                    continue
+                iou = _bbox_iou(bbox, ebbox)
+                if iou >= best_iou:
+                    best_iou = iou
+                    matched_face_id = fid
+            if matched_face_id is not None:
+                used_face_ids.add(matched_face_id)
+
+            to_insert.append(
+                (
+                    aid,
+                    matched_face_id,
+                    int(face.get("face_index", idx)),
+                    bbox[0],
+                    bbox[1],
+                    bbox[2],
+                    bbox[3],
+                    face.get("det_score"),
+                    face.get("age"),
+                    face.get("gender"),
+                    face.get("eyes_open"),
+                    face.get("smile"),
+                    face.get("facing_camera"),
+                    face.get("sharpness"),
+                    face.get("visible"),
+                    face.get("quality"),
+                    now,
+                )
+            )
+
+    if to_insert:
+        conn.executemany(
+            "INSERT INTO face_attributes ("
+            "  asset_id, face_id, face_index, bbox_x1, bbox_y1, bbox_x2, bbox_y2,"
+            "  det_score, age, gender, eyes_open, smile, facing_camera,"
+            "  sharpness, visible, quality, computed_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            to_insert,
+        )
+    conn.commit()
+    return len(to_insert)
+
+
+def get_asset_faces(conn: sqlite3.Connection, asset_id: int) -> list[dict[str, Any]]:
+    """Return merged per-face records for *asset_id*, ordered left-to-right.
+
+    Combines ``face_embeddings`` (from the latest detection run covering this
+    asset), person cluster labels from the latest ``face_cluster_runs`` run,
+    and per-face ``face_attributes`` (age, gender, eyes, smile, pose,
+    sharpness, visibility, quality).  Works regardless of whether only Face
+    Detection, only Face Quality, or both have been run.
+    """
+    latest_cluster_run_row = conn.execute(
+        "SELECT id FROM face_cluster_runs ORDER BY created_at DESC, id DESC LIMIT 1"
+    ).fetchone()
+    latest_cluster_run_id = int(latest_cluster_run_row[0]) if latest_cluster_run_row else None
+
+    # Pick the latest detection run that has faces for this asset.
+    det_run_row = conn.execute(
+        "SELECT run_id FROM face_embeddings WHERE asset_id = ? ORDER BY run_id DESC LIMIT 1",
+        (asset_id,),
+    ).fetchone()
+
+    emb_rows: list[sqlite3.Row] = []
+    if det_run_row is not None:
+        det_run_id = int(det_run_row[0])
+        if latest_cluster_run_id is not None:
+            emb_rows = conn.execute(
+                "SELECT fe.id, fe.face_index, fe.bbox_x1, fe.bbox_y1, fe.bbox_x2, fe.bbox_y2,"
+                "   fe.det_score, fc.id AS cluster_id, fc.label AS cluster_label"
+                " FROM face_embeddings fe"
+                " LEFT JOIN face_cluster_members fcm ON fcm.face_id = fe.id"
+                " LEFT JOIN face_clusters fc"
+                "   ON fc.id = fcm.cluster_id AND fc.run_id = ?"
+                " WHERE fe.asset_id = ? AND fe.run_id = ?"
+                " ORDER BY fe.id ASC",
+                (latest_cluster_run_id, asset_id, det_run_id),
+            ).fetchall()
+        else:
+            emb_rows = conn.execute(
+                "SELECT id, face_index, bbox_x1, bbox_y1, bbox_x2, bbox_y2,"
+                "   det_score, NULL AS cluster_id, NULL AS cluster_label"
+                " FROM face_embeddings"
+                " WHERE asset_id = ? AND run_id = ?"
+                " ORDER BY id ASC",
+                (asset_id, det_run_id),
+            ).fetchall()
+
+    attr_rows = conn.execute(
+        "SELECT id, face_id, face_index, bbox_x1, bbox_y1, bbox_x2, bbox_y2,"
+        "   det_score, age, gender, eyes_open, smile, facing_camera,"
+        "   sharpness, visible, quality"
+        " FROM face_attributes"
+        " WHERE asset_id = ?"
+        " ORDER BY id ASC",
+        (asset_id,),
+    ).fetchall()
+
+    # Deduplicate emb_rows in case a face somehow appeared in multiple clusters
+    # of the same run (shouldn't happen, but keep one row per face_id).
+    seen_emb_ids: set[int] = set()
+    unique_embs: list[sqlite3.Row] = []
+    for er in emb_rows:
+        fid = int(er["id"])
+        if fid in seen_emb_ids:
+            continue
+        seen_emb_ids.add(fid)
+        unique_embs.append(er)
+
+    attrs_by_face_id: dict[int, sqlite3.Row] = {}
+    unlinked_attrs: list[sqlite3.Row] = []
+    for ar in attr_rows:
+        if ar["face_id"] is not None and int(ar["face_id"]) in seen_emb_ids:
+            attrs_by_face_id[int(ar["face_id"])] = ar
+        else:
+            unlinked_attrs.append(ar)
+
+    used_attr_ids: set[int] = {int(ar["id"]) for ar in attrs_by_face_id.values()}
+    merged: list[dict[str, Any]] = []
+
+    for er in unique_embs:
+        fid = int(er["id"])
+        bbox = (
+            float(er["bbox_x1"]),
+            float(er["bbox_y1"]),
+            float(er["bbox_x2"]),
+            float(er["bbox_y2"]),
+        )
+        matched_attr = attrs_by_face_id.get(fid)
+        if matched_attr is None:
+            best_iou = 0.3
+            for ar in unlinked_attrs:
+                aid_row = int(ar["id"])
+                if aid_row in used_attr_ids:
+                    continue
+                abbox = (
+                    float(ar["bbox_x1"]),
+                    float(ar["bbox_y1"]),
+                    float(ar["bbox_x2"]),
+                    float(ar["bbox_y2"]),
+                )
+                iou = _bbox_iou(bbox, abbox)
+                if iou >= best_iou:
+                    best_iou = iou
+                    matched_attr = ar
+            if matched_attr is not None:
+                used_attr_ids.add(int(matched_attr["id"]))
+
+        merged.append(
+            {
+                "face_id": fid,
+                "bbox": bbox,
+                "det_score": er["det_score"]
+                if er["det_score"] is not None
+                else (matched_attr["det_score"] if matched_attr is not None else None),
+                "cluster_id": int(er["cluster_id"]) if er["cluster_id"] is not None else None,
+                "cluster_label": er["cluster_label"],
+                "age": matched_attr["age"] if matched_attr is not None else None,
+                "gender": matched_attr["gender"] if matched_attr is not None else None,
+                "eyes_open": matched_attr["eyes_open"] if matched_attr is not None else None,
+                "smile": matched_attr["smile"] if matched_attr is not None else None,
+                "facing_camera": (
+                    matched_attr["facing_camera"] if matched_attr is not None else None
+                ),
+                "sharpness": matched_attr["sharpness"] if matched_attr is not None else None,
+                "visible": matched_attr["visible"] if matched_attr is not None else None,
+                "quality": matched_attr["quality"] if matched_attr is not None else None,
+            }
+        )
+
+    # Include any remaining face_attributes rows (e.g. when Face Quality ran
+    # without Face Detection, or detected an additional face).
+    for ar in unlinked_attrs:
+        if int(ar["id"]) in used_attr_ids:
+            continue
+        merged.append(
+            {
+                "face_id": None,
+                "bbox": (
+                    float(ar["bbox_x1"]),
+                    float(ar["bbox_y1"]),
+                    float(ar["bbox_x2"]),
+                    float(ar["bbox_y2"]),
+                ),
+                "det_score": ar["det_score"],
+                "cluster_id": None,
+                "cluster_label": None,
+                "age": ar["age"],
+                "gender": ar["gender"],
+                "eyes_open": ar["eyes_open"],
+                "smile": ar["smile"],
+                "facing_camera": ar["facing_camera"],
+                "sharpness": ar["sharpness"],
+                "visible": ar["visible"],
+                "quality": ar["quality"],
+            }
+        )
+
+    # Order left-to-right (breaking ties top-to-bottom) for intuitive 1..N numbering.
+    merged.sort(key=lambda f: (f["bbox"][0], f["bbox"][1]))
+    return merged
+
+
 def list_face_detection_runs(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     """Return all face detection runs, most recent first."""
     rows = conn.execute(

@@ -283,3 +283,76 @@ def test_wait_for_server_returns_false_when_process_already_dead() -> None:
         result = launcher._wait_for_server(dead_proc, timeout=5)
 
     assert result is False
+
+
+# ---------------------------------------------------------------------------
+# Launch step debug output
+# ---------------------------------------------------------------------------
+
+
+def test_main_prints_debug_lines_for_every_launch_step(tmp_path: Path, capsys: object) -> None:
+    """main() emits timestamped debug output for every step before blocking work."""
+    mock_proc = MagicMock()
+    mock_proc.pid = 12345
+    mock_proc.poll.return_value = None
+    mock_proc.returncode = 0
+    mock_proc.wait.return_value = 0
+
+    diag_result = MagicMock()
+    diag_result.returncode = 0
+    diag_result.stdout = "GPU: none -- running on CPU\n"
+    diag_result.stderr = ""
+
+    captured_before_gpu: list[str] = []
+
+    def _fake_subprocess_run(*args: object, **kwargs: object) -> MagicMock:
+        captured_before_gpu.append(capsys.readouterr().out)  # type: ignore[attr-defined]
+        return diag_result
+
+    with (
+        patch.object(launcher, "ROOT", tmp_path),
+        patch.object(launcher, "_python_ok", return_value=True),
+        patch.object(launcher, "_needs_install", return_value=False),
+        patch.object(launcher, "_venv_python", return_value=tmp_path / "python"),
+        patch.object(launcher, "_wait_for_server", return_value=True),
+        patch("subprocess.run", side_effect=_fake_subprocess_run),
+        patch("subprocess.Popen", return_value=mock_proc) as mock_popen,
+        patch("webbrowser.open"),
+        patch("signal.signal"),
+    ):
+        launcher.main()
+
+    out_before_gpu = "".join(captured_before_gpu)
+    out_after = capsys.readouterr().out  # type: ignore[attr-defined]
+    full_out = out_before_gpu + out_after
+
+    # Output must appear BEFORE the potentially slow GPU diagnostics subprocess runs.
+    assert "Launcher started" in out_before_gpu
+    assert "Step 1/6:" in out_before_gpu
+    assert "Step 2/6:" in out_before_gpu
+    assert "Step 3/6:" in out_before_gpu
+    assert "Checking PyTorch GPU/CUDA availability" in out_before_gpu
+
+    # Remaining steps must also be logged.
+    assert "GPU: none -- running on CPU" in full_out
+    assert "Checking TensorRT library folder" in full_out
+    assert "Step 4/6:" in full_out
+    assert "Step 5/6:" in full_out
+    assert "Opening browser" in full_out
+    assert "Step 6/6:" in full_out
+
+    # Server subprocess should be launched with -u for unbuffered output.
+    spawned_cmd = mock_popen.call_args[0][0]
+    assert "-u" in spawned_cmd
+
+
+def test_print_gpu_diagnostics_logs_timeout(capsys: object) -> None:
+    """Timeout in GPU diagnostics is reported instead of silently swallowed."""
+    import subprocess
+
+    with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("python", 30)):
+        launcher._print_gpu_diagnostics()
+
+    out = capsys.readouterr().out  # type: ignore[attr-defined]
+    assert "Checking PyTorch GPU/CUDA availability" in out
+    assert "timed out" in out

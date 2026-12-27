@@ -276,6 +276,21 @@ def _configured_photos_root(app: object) -> Path | None:
 # ---------------------------------------------------------------------------
 
 
+def _status_with_extras(request: Request, p: JobProgress) -> dict[str, object]:
+    """Return ``_job_status_dict(p)`` enriched with live map-build progress."""
+    d = _job_status_dict(p)
+    if p.job_type == "embedding_map" and p.running and p.total == 0:
+        map_prog = getattr(request.app.state, "clip_map_progress", None)
+        if map_prog is not None:
+            snap = map_prog.snapshot()
+            frac = float(snap.get("fraction", 0.0) or 0.0)
+            d["processed"] = max(0, min(1000, round(frac * 1000)))
+            d["total"] = 1000
+            if snap.get("message"):
+                d["message"] = str(snap["message"])
+    return d
+
+
 @router.get("/api/jobs/status")
 def jobs_status(request: Request, job_type: str | None = None) -> JSONResponse:
     """Return current status for all jobs (or a specific job).
@@ -308,7 +323,7 @@ def jobs_status(request: Request, job_type: str | None = None) -> JSONResponse:
                     "cancelled": False,
                 }
             )
-        return JSONResponse(_job_status_dict(p))
+        return JSONResponse(_status_with_extras(request, p))
 
     # Return all
     statuses = []
@@ -332,7 +347,7 @@ def jobs_status(request: Request, job_type: str | None = None) -> JSONResponse:
                 }
             )
         else:
-            statuses.append(_job_status_dict(p))
+            statuses.append(_status_with_extras(request, p))
     return JSONResponse(statuses)
 
 
@@ -1869,15 +1884,17 @@ def start_detect_faces_job(body: _DetectFacesStartBody, request: Request) -> JSO
                 None,
             )
 
+            from takeout_rater.config import get_model_cache_dir
+
+            trt_cache_dir = get_model_cache_dir("onnxruntime-trt")
             detector = FaceDetector(
                 model_pack=model_pack,
                 det_thresh=det_thresh,
                 accelerator=accelerator,
-                trt_cache_dir=thumbs_dir.parent / "onnxruntime-trt",
+                trt_cache_dir=trt_cache_dir,
             )
             active_accelerator = accelerator
             if accelerator == "tensorrt":
-                trt_cache_dir = thumbs_dir.parent / "onnxruntime-trt"
                 progress.message = "Starting TensorRT engine and building optimized engines…"
                 try:
                     active_providers = detector.verify_tensorrt(probe_thumb)
@@ -1965,10 +1982,10 @@ def start_detect_faces_job(body: _DetectFacesStartBody, request: Request) -> JSO
 
                 progress.current_item = str(thumb.name)
                 try:
-                    if img_array is not None and hasattr(detector, "detect_batched"):
-                        faces = detector.detect_batched(img_array)
-                    elif img_array is not None and hasattr(detector, "detect_from_array"):
+                    if img_array is not None and hasattr(detector, "detect_from_array"):
                         faces = detector.detect_from_array(img_array)
+                    elif img_array is not None and hasattr(detector, "detect_batched"):
+                        faces = detector.detect_batched(img_array)
                     else:
                         faces = detector.detect(thumb)
                 except Exception:  # noqa: BLE001

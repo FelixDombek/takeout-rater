@@ -71,6 +71,14 @@ _DEP_FILES = ["pyproject.toml"]
 # Helpers
 # ---------------------------------------------------------------------------
 
+_LAUNCH_START: float = time.monotonic()
+
+
+def _log(msg: str) -> None:
+    """Print a timestamped launcher debug line immediately (flushed)."""
+    elapsed = time.monotonic() - _LAUNCH_START
+    print(f"[launcher +{elapsed:5.2f}s] {msg}", flush=True)
+
 
 def _python_ok() -> bool:
     return sys.version_info >= MIN_PYTHON
@@ -94,10 +102,19 @@ def _compute_deps_hash() -> str:
 def _needs_install() -> bool:
     venv_py = _venv_python()
     if not venv_py.exists():
+        _log(f"Virtual environment python not found at {venv_py} -- setup required.")
         return True
     if not DEPS_HASH_FILE.exists():
+        _log(f"Dependency hash file not found at {DEPS_HASH_FILE} -- setup required.")
         return True
-    return DEPS_HASH_FILE.read_text().strip() != _compute_deps_hash()
+    _log(f"Checking dependency hash ({', '.join(_DEP_FILES)}) ...")
+    stored = DEPS_HASH_FILE.read_text().strip()
+    current = _compute_deps_hash()
+    if stored != current:
+        _log("Dependency hash changed -- reinstall required.")
+        return True
+    _log("Virtual environment and dependencies are up to date.")
+    return False
 
 
 def _run(cmd: list[str], **kwargs) -> None:  # type: ignore[type-arg]
@@ -106,16 +123,20 @@ def _run(cmd: list[str], **kwargs) -> None:  # type: ignore[type-arg]
 
 
 def _create_venv() -> None:
-    print("  Creating virtual environment …")
+    _log(f"Creating virtual environment at {VENV} ...")
     _run([sys.executable, "-m", "venv", str(VENV)])
+    _log("Virtual environment created.")
 
 
 def _install_deps() -> None:
     venv_py = str(_venv_python())
-    print("  Upgrading pip …")
+    _log("Upgrading pip in virtual environment ...")
     _run([venv_py, "-m", "pip", "install", "--upgrade", "pip"])
-    print("  Installing takeout-rater …")
+    _log("pip upgraded.")
+    _log(f"Installing takeout-rater in editable mode from {ROOT} ...")
     _run([venv_py, "-m", "pip", "install", "-e", str(ROOT)])
+    _log("takeout-rater installed.")
+    _log(f"Saving dependency hash to {DEPS_HASH_FILE} ...")
     DEPS_HASH_FILE.write_text(_compute_deps_hash())
 
 
@@ -129,6 +150,7 @@ def _wait_for_server(proc: subprocess.Popen[bytes], timeout: int = READY_TIMEOUT
     the launcher is still waiting (the server may be loading heavy ML libraries
     on first startup).
     """
+    _log(f"Polling {HEALTH_URL} (timeout={timeout}s) ...")
     start = time.monotonic()
     deadline = start + timeout
     last_report = start
@@ -136,17 +158,21 @@ def _wait_for_server(proc: subprocess.Popen[bytes], timeout: int = READY_TIMEOUT
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             # Server process has exited — no point waiting further.
+            _log(f"Server process exited early with return code {proc.returncode}.")
             return False
         try:
             with urllib.request.urlopen(HEALTH_URL, timeout=1):
+                elapsed = time.monotonic() - start
+                _log(f"Server health check succeeded after {elapsed:.2f}s.")
                 return True
         except (urllib.error.URLError, OSError):
             now = time.monotonic()
             if now - last_report >= _PROGRESS_INTERVAL:
                 elapsed = int(now - start)
-                print(f"  Still waiting for server to start … ({elapsed}s elapsed)")
+                _log(f"Still waiting for server to start ... ({elapsed}s elapsed)")
                 last_report = now
             time.sleep(0.4)
+    _log(f"Timed out waiting for {HEALTH_URL} after {timeout}s.")
     return False
 
 
@@ -213,20 +239,29 @@ def _install_torch() -> None:
     version, the function returns without doing anything and the CPU wheel
     installed by ``pip install -e .`` will be used instead.
     """
+    _log("Checking NVIDIA CUDA version via nvidia-smi ...")
     cuda_ver = _detect_cuda_version()
     if cuda_ver is None:
-        return
-
-    whl_url = _cuda_to_whl_url(cuda_ver)
-    if whl_url is None:
-        print(
-            f"  CUDA {cuda_ver[0]}.{cuda_ver[1]} detected but no compatible "
-            "PyTorch wheel is available — falling back to CPU torch."
+        _log(
+            "No NVIDIA CUDA detected (nvidia-smi unavailable or failed) -- skipping CUDA PyTorch install."
         )
         return
 
+    cuda_str = f"{cuda_ver[0]}.{cuda_ver[1]}"
+    _log(f"Detected NVIDIA CUDA {cuda_str}.")
+
+    whl_url = _cuda_to_whl_url(cuda_ver)
+    if whl_url is None:
+        _log(
+            f"CUDA {cuda_str} detected but no compatible PyTorch wheel is available "
+            "-- falling back to CPU torch."
+        )
+        return
+    _log(f"Selected PyTorch wheel index: {whl_url}")
+
     # Check whether the currently installed torch already matches.
     venv_py = str(_venv_python())
+    _log("Checking currently installed PyTorch CUDA version in .venv ...")
     try:
         result = subprocess.run(
             [venv_py, "-c", "import torch; print(torch.version.cuda)"],
@@ -235,7 +270,8 @@ def _install_torch() -> None:
             timeout=30,
         )
         installed_cuda = result.stdout.strip()
-    except Exception:
+    except Exception as exc:
+        _log(f"Could not inspect existing PyTorch installation: {exc}")
         installed_cuda = ""
 
     # e.g. whl_url ends in "cu121" and torch.version.cuda is "12.1"
@@ -244,10 +280,17 @@ def _install_torch() -> None:
     if installed_cuda and installed_cuda != "None":
         normalised = "cu" + installed_cuda.replace(".", "")
         if normalised == expected_suffix:
+            _log(
+                f"PyTorch CUDA {installed_cuda} already matches {expected_suffix} -- skipping reinstall."
+            )
             return  # already correct CUDA build
+        _log(
+            f"Installed PyTorch CUDA is {installed_cuda} (want {expected_suffix}) -- reinstalling."
+        )
+    else:
+        _log("No matching CUDA PyTorch build installed yet.")
 
-    cuda_str = f"{cuda_ver[0]}.{cuda_ver[1]}"
-    print(f"  Installing PyTorch with CUDA {cuda_str} support ({whl_url}) …")
+    _log(f"Installing PyTorch with CUDA {cuda_str} support ({whl_url}) ...")
     _run(
         [
             venv_py,
@@ -260,11 +303,13 @@ def _install_torch() -> None:
             whl_url,
         ]
     )
+    _log("PyTorch installation complete.")
 
 
 def _print_gpu_diagnostics() -> None:
     """Print a one-line summary of the torch device that will be used."""
     venv_py = str(_venv_python())
+    _log("Checking PyTorch GPU/CUDA availability (importing torch in .venv) ...")
     try:
         result = subprocess.run(
             [
@@ -275,7 +320,7 @@ def _print_gpu_diagnostics() -> None:
                     "cuda = torch.cuda.is_available(); "
                     "name = torch.cuda.get_device_name(0) if cuda else ''; "
                     "cv = torch.version.cuda or ''; "
-                    "print(f'GPU: {name} (CUDA {cv})' if cuda else 'GPU: none — running on CPU')"
+                    "print(f'GPU: {name} (CUDA {cv})' if cuda else 'GPU: none -- running on CPU')"
                 ),
             ],
             capture_output=True,
@@ -283,10 +328,17 @@ def _print_gpu_diagnostics() -> None:
             timeout=30,
         )
         line = result.stdout.strip()
-        if line:
-            print(f"  {line}")
-    except Exception:
-        pass
+        if result.returncode == 0 and line:
+            _log(line)
+        elif result.returncode != 0:
+            err = result.stderr.strip()
+            _log(f"GPU diagnostics failed (exit {result.returncode}): {err or 'no stderr'}")
+        else:
+            _log("GPU diagnostics completed with no output.")
+    except subprocess.TimeoutExpired:
+        _log("GPU diagnostics timed out after 30s.")
+    except Exception as exc:
+        _log(f"GPU diagnostics check failed: {exc}")
 
 
 def _get_db_path() -> Path | None:
@@ -343,9 +395,14 @@ def _prompt_and_delete_db(db_path: Path) -> bool:
 
 
 def main() -> None:
+    global _LAUNCH_START
+    _LAUNCH_START = time.monotonic()
+    _log(f"Launcher started (Python {sys.version.split()[0]}, pid={os.getpid()}, root={ROOT})")
+
     # ------------------------------------------------------------------
     # 1. Python version check
     # ------------------------------------------------------------------
+    _log(f"Step 1/6: Checking Python version (requires >={MIN_PYTHON[0]}.{MIN_PYTHON[1]}) ...")
     if not _python_ok():
         v = ".".join(str(x) for x in MIN_PYTHON)
         print(
@@ -353,32 +410,38 @@ def main() -> None:
             f"{sys.version.split()[0]}.\n"
             "Download the latest Python from https://www.python.org/downloads/",
             file=sys.stderr,
+            flush=True,
         )
         sys.exit(1)
+    _log(f"Python version OK ({sys.version.split()[0]}).")
 
     # ------------------------------------------------------------------
     # 2. Virtual environment + dependency install
     # ------------------------------------------------------------------
+    _log(f"Step 2/6: Checking virtual environment and dependencies ({VENV}) ...")
     if _needs_install():
-        print("Setting up environment (first run or dependencies changed) …")
+        _log("Setting up environment (first run or dependencies changed) ...")
         if not _venv_python().exists():
             _create_venv()
         _install_torch()
         _install_deps()
-        print("Setup complete.\n")
+        _log("Environment setup complete.")
 
     # ------------------------------------------------------------------
     # 3. GPU diagnostics + TensorRT binaries setup
     # ------------------------------------------------------------------
+    _log("Step 3/6: Running GPU diagnostics and TensorRT environment setup ...")
     _print_gpu_diagnostics()
 
     TENSORRT_BIN_DIR = ROOT / "tensorrt_bin"
+    _log(f"Checking TensorRT library folder at {TENSORRT_BIN_DIR} ...")
     if os.path.exists(TENSORRT_BIN_DIR):
-        os.add_dll_directory(TENSORRT_BIN_DIR)
+        if hasattr(os, "add_dll_directory"):
+            os.add_dll_directory(TENSORRT_BIN_DIR)
         os.environ["PATH"] = str(TENSORRT_BIN_DIR) + os.pathsep + os.environ["PATH"]
-        print(f"TensorRT library folder for faster face detection: {TENSORRT_BIN_DIR}")
+        _log(f"TensorRT library folder added for faster face detection: {TENSORRT_BIN_DIR}")
     else:
-        print(f"TensorRT library folder for faster face detection not found: {TENSORRT_BIN_DIR}")
+        _log(f"TensorRT library folder not found (skipping): {TENSORRT_BIN_DIR}")
 
     # ------------------------------------------------------------------
     # 4. Launch server
@@ -386,6 +449,7 @@ def main() -> None:
     venv_py = str(_venv_python())
     cmd = [
         venv_py,
+        "-u",
         "-m",
         "takeout_rater",
         "serve",
@@ -394,18 +458,26 @@ def main() -> None:
         "--port",
         str(PORT),
     ]
-    print(f"Starting server on http://{HOST}:{PORT}/ …")
+    _log(f"Step 4/6: Starting server on http://{HOST}:{PORT}/ ...")
+    _log(f"Spawning server subprocess: {' '.join(cmd)}")
     proc = subprocess.Popen(cmd, cwd=str(ROOT))
+    _log(f"Server subprocess started (pid={proc.pid}).")
 
     # ------------------------------------------------------------------
     # 5. Wait for readiness, then open browser
     # ------------------------------------------------------------------
+    _log(f"Step 5/6: Waiting for server readiness at {HEALTH_URL} ...")
     if _wait_for_server(proc):
+        _log(f"Opening browser at http://{HOST}:{PORT}/ ...")
         webbrowser.open(f"http://{HOST}:{PORT}/")
     elif proc.poll() is not None and proc.returncode == _EXIT_SCHEMA_MISMATCH:
         # ------------------------------------------------------------------
         # 5a. Schema mismatch: offer to delete the old database and restart
         # ------------------------------------------------------------------
+        _log(
+            f"Server exited with schema mismatch code ({_EXIT_SCHEMA_MISMATCH}); "
+            "resolving database path ..."
+        )
         db_path = _get_db_path()
         if db_path is None or not db_path.exists():
             print(
@@ -414,26 +486,30 @@ def main() -> None:
                 f"       manually ({_STATE_SUBDIR}/{_DB_FILENAME} inside your\n"
                 "       library folder) and run the launcher again.",
                 file=sys.stderr,
+                flush=True,
             )
             sys.exit(1)
+        _log(f"Found incompatible database at {db_path}; prompting user ...")
         if not _prompt_and_delete_db(db_path):
-            print("Startup aborted — database not deleted.")
+            _log("Startup aborted -- database not deleted.")
             sys.exit(0)
         # Restart the server with a fresh database.
-        print(f"\nStarting server on http://{HOST}:{PORT}/ …")
+        _log(f"Restarting server on http://{HOST}:{PORT}/ ...")
         proc = subprocess.Popen(cmd, cwd=str(ROOT))
+        _log(f"Server subprocess restarted (pid={proc.pid}).")
         if _wait_for_server(proc):
+            _log(f"Opening browser at http://{HOST}:{PORT}/ ...")
             webbrowser.open(f"http://{HOST}:{PORT}/")
         else:
-            print(
+            _log(
                 f"Warning: server did not respond at {HEALTH_URL} within "
-                f"{READY_TIMEOUT}s.  Opening browser anyway …"
+                f"{READY_TIMEOUT}s. Opening browser anyway ..."
             )
             webbrowser.open(f"http://{HOST}:{PORT}/")
     else:
-        print(
+        _log(
             f"Warning: server did not respond at {HEALTH_URL} within "
-            f"{READY_TIMEOUT}s.  Opening browser anyway …"
+            f"{READY_TIMEOUT}s. Opening browser anyway ..."
         )
         webbrowser.open(f"http://{HOST}:{PORT}/")
 
@@ -441,19 +517,23 @@ def main() -> None:
     # 6. Keep running; forward Ctrl-C to the server
     # ------------------------------------------------------------------
     def _shutdown(_signum: int, _frame: object) -> None:
-        print("\nShutting down …")
+        _log("Shutdown signal received; terminating server ...")
         proc.terminate()
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
+            _log("Server did not exit within 5s; killing process ...")
             proc.kill()
+        _log("Server stopped.")
         sys.exit(0)
 
     signal.signal(signal.SIGINT, _shutdown)
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, _shutdown)
 
+    _log("Step 6/6: Server running; waiting for process exit (press Ctrl-C to stop).")
     proc.wait()
+    _log(f"Server process exited with code {proc.returncode}.")
 
 
 if __name__ == "__main__":

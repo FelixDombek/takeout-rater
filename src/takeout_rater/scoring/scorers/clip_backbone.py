@@ -219,7 +219,9 @@ def preprocess_clip_image_fast(image: object) -> Any:
 
 
 def get_clip_onnx_session(
-    cache_dir: Path, accelerator: str = "auto"
+    cache_dir: Path,
+    accelerator: str = "auto",
+    max_batch_size: int = 128,
 ) -> tuple[Any, Any, list[str]] | None:
     """Return ``(session, preprocess, active_providers)`` for ONNX CLIP image inference.
 
@@ -228,6 +230,11 @@ def get_clip_onnx_session(
     not try TensorRT, because TensorRT engine builds are hardware/install
     sensitive and can emit noisy provider logs.  ``None`` is returned when ONNX
     Runtime is unavailable or when ``accelerator`` explicitly selects Torch.
+
+    ``max_batch_size`` configures the explicit TensorRT dynamic-shape
+    optimization profile (``1..max_batch_size``) so one cached ``.engine`` file
+    handles every batch size (partial first batches, full batches, OOM-halved
+    batches, and trailing batches) without triggering mid-run rebuilds.
     """
 
     log = logging.getLogger(__name__)
@@ -239,6 +246,12 @@ def get_clip_onnx_session(
     except ImportError:
         log.info("ONNX Runtime is not installed; using Torch CLIP")
         return None
+    preload_dlls = getattr(ort, "preload_dlls", None)
+    if preload_dlls is not None:
+        try:
+            preload_dlls()
+        except Exception:  # noqa: BLE001
+            log.debug("Could not preload ONNX Runtime CUDA DLLs", exc_info=True)
     ort_log_severity = _ort_log_severity_from_env()
     if ort_log_severity is not None:
         try:
@@ -256,21 +269,58 @@ def get_clip_onnx_session(
     onnx_path = export_clip_image_onnx(cache_dir)
     providers: list[Any] = []
 
-    trt_cache_dir = cache_dir / "tensorrt"
+    max_batch = max(1, int(max_batch_size))
+    trt_timing_cache_dir = cache_dir / "tensorrt"
+    trt_engine_cache_dir = trt_timing_cache_dir / f"bs{max_batch}"
     if accelerator == "tensorrt" and "TensorrtExecutionProvider" in available:
-        providers.append(
-            (
-                "TensorrtExecutionProvider",
+        trt_options: dict[str, Any] = {
+            "device_id": 0,
+            "trt_fp16_enable": True,
+            "trt_profile_min_shapes": (
+                f"{CLIP_IMAGE_INPUT_NAME}:1x3x{CLIP_IMAGE_SIZE}x{CLIP_IMAGE_SIZE}"
+            ),
+            "trt_profile_opt_shapes": (
+                f"{CLIP_IMAGE_INPUT_NAME}:{max_batch}x3x{CLIP_IMAGE_SIZE}x{CLIP_IMAGE_SIZE}"
+            ),
+            "trt_profile_max_shapes": (
+                f"{CLIP_IMAGE_INPUT_NAME}:{max_batch}x3x{CLIP_IMAGE_SIZE}x{CLIP_IMAGE_SIZE}"
+            ),
+        }
+        try:
+            trt_engine_cache_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            log.warning(
+                "CLIP TensorRT engine cache disabled; cannot create %s: %s",
+                trt_engine_cache_dir,
+                exc,
+            )
+        else:
+            trt_options.update(
                 {
                     "trt_engine_cache_enable": True,
-                    "trt_engine_cache_path": str(trt_cache_dir),
-                    "trt_fp16_enable": True,
-                },
+                    "trt_engine_cache_path": str(trt_engine_cache_dir),
+                    "trt_timing_cache_enable": True,
+                    "trt_timing_cache_path": str(trt_timing_cache_dir),
+                }
             )
-        )
+            cached_engines = list(trt_engine_cache_dir.glob("*.engine"))
+            if cached_engines:
+                log.info(
+                    "CLIP TensorRT engine cache found (%d engine file(s)) in %s",
+                    len(cached_engines),
+                    trt_engine_cache_dir,
+                )
+            else:
+                log.info(
+                    "CLIP TensorRT engine cache empty in %s "
+                    "(first batch will build and save engine for batch sizes 1..%d)",
+                    trt_engine_cache_dir,
+                    max_batch,
+                )
         if os.environ.get("TAKEOUT_RATER_TRT_DETAILED_LOGS", "0") != "0":
-            providers[-1][1]["trt_detailed_build_log"] = True
-            providers[-1][1]["trt_dump_subgraphs"] = True
+            trt_options["trt_detailed_build_log"] = True
+            trt_options["trt_dump_subgraphs"] = True
+        providers.append(("TensorrtExecutionProvider", trt_options))
     elif accelerator == "tensorrt":
         log.warning(
             "TensorRT accelerator was requested, but TensorrtExecutionProvider is unavailable; "

@@ -716,16 +716,35 @@ class TestFaceDetectorAccelerator:
         detector = FaceDetector(accelerator="gpu")
         assert detector._providers() == ["CUDAExecutionProvider", "CPUExecutionProvider"]
 
-    def test_tensorrt_uses_tensorrt_before_cuda_and_cpu(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(Path, "mkdir", lambda *args, **kwargs: None)
-        detector = FaceDetector(accelerator="tensorrt", trt_cache_dir=Path("trt-cache"))
+    def test_tensorrt_uses_tensorrt_before_cuda_and_cpu(self, tmp_path: Path) -> None:
+        cache_dir = tmp_path / "trt-cache"
+        detector = FaceDetector(accelerator="tensorrt", trt_cache_dir=cache_dir)
 
         providers = detector._providers()
 
         assert providers[0][0] == "TensorrtExecutionProvider"
+        trt_opts = providers[0][1]
+        assert cache_dir.is_dir()
+        assert trt_opts["trt_engine_cache_enable"] is True
+        assert trt_opts["trt_engine_cache_path"] == str(cache_dir)
+        assert trt_opts["trt_timing_cache_enable"] is True
+        assert trt_opts["trt_timing_cache_path"] == str(cache_dir)
         assert providers[1:] == ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
+    def test_tensorrt_defaults_to_shared_model_cache_dir(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import takeout_rater.config as cfg
+
+        monkeypatch.setattr(cfg, "_CONFIG_FILE", tmp_path / "config.json")
+        detector = FaceDetector(accelerator="tensorrt")
+
+        providers = detector._providers()
+
+        expected_dir = tmp_path / "cache" / "onnxruntime-trt"
+        assert expected_dir.is_dir()
+        assert providers[0][1]["trt_engine_cache_path"] == str(expected_dir)
+        assert providers[0][1]["trt_timing_cache_path"] == str(expected_dir)
 
     def test_detect_batched_batches_recognition(self, monkeypatch: pytest.MonkeyPatch) -> None:
         import sys
@@ -800,6 +819,54 @@ class TestFaceDetectorAccelerator:
 
         assert detector._recognition_batching is False
 
+    def test_ensure_loaded_restricts_insightface_modules(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import sys
+        from types import SimpleNamespace
+
+        captured: dict[str, object] = {}
+
+        class _FakeFaceAnalysis:
+            def __init__(self, **kwargs: object) -> None:
+                captured.update(kwargs)
+                self.models: dict[str, object] = {}
+
+            def prepare(self, **_kwargs: object) -> None:
+                pass
+
+        monkeypatch.setitem(
+            sys.modules,
+            "insightface.app",
+            SimpleNamespace(FaceAnalysis=_FakeFaceAnalysis),
+        )
+        detector = FaceDetector(model_pack="buffalo_l", accelerator="gpu")
+        detector._ensure_loaded()
+
+        assert captured["allowed_modules"] == ["detection", "recognition"]
+
+    def test_patch_insightface_face_align_avoids_future_warning(self) -> None:
+        import warnings
+
+        import numpy as np
+
+        from takeout_rater.faces.align import patch_insightface_face_align
+
+        patch_insightface_face_align()
+        from insightface.utils import face_align
+
+        lmk = np.array(
+            [[39.0, 52.0], [74.0, 52.0], [56.0, 72.0], [42.0, 92.0], [71.0, 92.0]],
+            dtype=np.float32,
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            mat = face_align.estimate_norm(lmk, image_size=112)
+
+        assert mat.shape == (2, 3)
+        future_warnings = [w for w in caught if issubclass(w.category, FutureWarning)]
+        assert future_warnings == []
+
 
 # ---------------------------------------------------------------------------
 # Schema migration test
@@ -817,6 +884,7 @@ class TestFaceSchema:
         ]
         assert "face_detection_runs" in tables
         assert "face_embeddings" in tables
+        assert "face_attributes" in tables
         assert "face_cluster_runs" in tables
         assert "face_clusters" in tables
         assert "face_cluster_members" in tables
@@ -840,3 +908,168 @@ class TestFaceSchema:
             ).fetchall()
         ]
         assert "face_embeddings" in tables
+        assert "face_attributes" in tables
+
+    def test_v22_to_v23_migration_creates_face_attributes(self) -> None:
+        import sqlite3
+
+        from takeout_rater.db.schema import CURRENT_SCHEMA_VERSION, migrate
+
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        migrate(conn)
+        conn.execute("DROP TABLE face_attributes")
+        conn.execute("PRAGMA user_version = 22")
+        conn.commit()
+
+        migrate(conn)
+
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
+        tables = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        assert "face_attributes" in tables
+
+    def test_face_attributes_merge_with_embeddings_and_clusters(self) -> None:
+        import struct
+
+        from takeout_rater.db.queries import (
+            bulk_insert_face_embeddings,
+            get_asset_faces,
+            insert_face_detection_run,
+            replace_assets_face_attributes,
+        )
+
+        conn = _make_db()
+        conn.execute(
+            "INSERT INTO assets (relpath, filename, ext, size_bytes, indexed_at)"
+            " VALUES ('Album/group.jpg', 'group.jpg', '.jpg', 1000, 1700000000)"
+        )
+        aid = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+        det_run = insert_face_detection_run(conn, "buffalo_l", None)
+        blob = struct.pack(f"{EMBEDDING_DIM}f", *([0.1] * EMBEDDING_DIM))
+        # Insert right-hand face first, left-hand face second to verify left-to-right sort.
+        bulk_insert_face_embeddings(
+            conn,
+            [
+                (aid, det_run, 0, 260.0, 40.0, 360.0, 160.0, 0.91, blob),
+                (aid, det_run, 1, 60.0, 50.0, 160.0, 170.0, 0.95, blob),
+            ],
+        )
+        face_ids = [
+            int(r[0])
+            for r in conn.execute(
+                "SELECT id FROM face_embeddings WHERE asset_id = ? ORDER BY id ASC", (aid,)
+            ).fetchall()
+        ]
+        conn.execute(
+            "INSERT INTO face_cluster_runs (method, params_json, detection_run_id, created_at)"
+            " VALUES ('hdbscan', '{}', ?, 1700000001)",
+            (det_run,),
+        )
+        crun = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+        conn.execute(
+            "INSERT INTO face_clusters (run_id, label, created_at) VALUES (?, 'Alice', 1700000001)",
+            (crun,),
+        )
+        cid = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+        conn.execute(
+            "INSERT INTO face_cluster_members (cluster_id, face_id, distance, is_representative)"
+            " VALUES (?, ?, 0.1, 1)",
+            (cid, face_ids[1]),
+        )
+        conn.commit()
+
+        inserted = replace_assets_face_attributes(
+            conn,
+            {
+                aid: [
+                    {
+                        "face_index": 0,
+                        "bbox_x1": 62.0,
+                        "bbox_y1": 52.0,
+                        "bbox_x2": 158.0,
+                        "bbox_y2": 168.0,
+                        "det_score": 0.94,
+                        "age": 29.0,
+                        "gender": 0,
+                        "eyes_open": 0.98,
+                        "smile": 0.85,
+                        "facing_camera": 0.92,
+                        "sharpness": 0.80,
+                        "visible": 1.0,
+                        "quality": 0.89,
+                    },
+                    {
+                        "face_index": 1,
+                        "bbox_x1": 258.0,
+                        "bbox_y1": 42.0,
+                        "bbox_x2": 362.0,
+                        "bbox_y2": 158.0,
+                        "det_score": 0.90,
+                        "age": 34.0,
+                        "gender": 1,
+                        "eyes_open": 0.75,
+                        "smile": 0.40,
+                        "facing_camera": 0.88,
+                        "sharpness": 0.72,
+                        "visible": 0.95,
+                        "quality": 0.76,
+                    },
+                ]
+            },
+        )
+        assert inserted == 2
+
+        faces = get_asset_faces(conn, aid)
+        assert len(faces) == 2
+        # Left-to-right ordering puts Alice (x1=60) first.
+        assert faces[0]["face_id"] == face_ids[1]
+        assert faces[0]["cluster_id"] == cid
+        assert faces[0]["cluster_label"] == "Alice"
+        assert faces[0]["age"] == pytest.approx(29.0)
+        assert faces[0]["gender"] == 0
+        assert faces[0]["smile"] == pytest.approx(0.85)
+
+        assert faces[1]["face_id"] == face_ids[0]
+        assert faces[1]["cluster_id"] is None
+        assert faces[1]["age"] == pytest.approx(34.0)
+        assert faces[1]["gender"] == 1
+        assert faces[1]["quality"] == pytest.approx(0.76)
+
+    def test_get_asset_faces_works_with_attributes_only(self) -> None:
+        from takeout_rater.db.queries import get_asset_faces, replace_assets_face_attributes
+
+        conn = _make_db()
+        conn.execute(
+            "INSERT INTO assets (relpath, filename, ext, size_bytes, indexed_at)"
+            " VALUES ('Album/solo.jpg', 'solo.jpg', '.jpg', 500, 1700000000)"
+        )
+        aid = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+        conn.commit()
+
+        replace_assets_face_attributes(
+            conn,
+            {
+                aid: [
+                    {
+                        "face_index": 0,
+                        "bbox_x1": 100.0,
+                        "bbox_y1": 80.0,
+                        "bbox_x2": 200.0,
+                        "bbox_y2": 200.0,
+                        "det_score": 0.88,
+                        "age": 41.0,
+                        "gender": 1,
+                        "quality": 0.81,
+                    }
+                ]
+            },
+        )
+        faces = get_asset_faces(conn, aid)
+        assert len(faces) == 1
+        assert faces[0]["face_id"] is None
+        assert faces[0]["age"] == pytest.approx(41.0)
+        assert faces[0]["gender"] == 1
+        assert faces[0]["quality"] == pytest.approx(0.81)

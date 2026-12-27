@@ -4,6 +4,7 @@
 set -e
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
+echo "[launcher] Locating Python ..."
 # Prefer python3; fall back to python
 if command -v python3 >/dev/null 2>&1; then
     PYTHON=python3
@@ -14,4 +15,5 @@ else
     exit 1
 fi
 
-exec "$PYTHON" "$SCRIPT_DIR/scripts/launcher.py" "$@"
+echo "[launcher] Starting Python launcher ($PYTHON) ..."
+exec "$PYTHON" -u "$SCRIPT_DIR/scripts/launcher.py" "$@"

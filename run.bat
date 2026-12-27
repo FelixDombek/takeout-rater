@@ -4,6 +4,7 @@ REM Usage: run.bat  (from the repository root)
 
 setlocal
 
+echo [launcher] Locating Python ...
 REM Locate Python
 where python >nul 2>&1
 if %errorlevel% neq 0 (
@@ -12,5 +13,6 @@ if %errorlevel% neq 0 (
     exit /b 1
 )
 
+echo [launcher] Starting Python launcher ...
 REM Delegate to the cross-platform Python launcher
-python "%~dp0scripts\launcher.py" %*
+python -u "%~dp0scripts\launcher.py" %*
