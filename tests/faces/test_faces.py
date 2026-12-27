@@ -1073,3 +1073,61 @@ class TestFaceSchema:
         assert faces[0]["age"] == pytest.approx(41.0)
         assert faces[0]["gender"] == 1
         assert faces[0]["quality"] == pytest.approx(0.81)
+
+    def test_get_asset_faces_uses_latest_cluster_run_membership(self) -> None:
+        """Re-clustering keeps older memberships; get_asset_faces must return the latest run."""
+        from takeout_rater.db.queries import get_asset_faces
+
+        conn = _make_db()
+        aid = _add_asset(conn, "Album/reclustered.jpg")
+        det_run = insert_face_detection_run(conn, "buffalo_l", None)
+        bulk_insert_face_embeddings(
+            conn,
+            [(aid, det_run, 0, 50.0, 40.0, 150.0, 160.0, 0.96, _make_embedding(3.0))],
+        )
+        face_id = int(conn.execute("SELECT id FROM face_embeddings").fetchone()[0])
+
+        # First (older) cluster run assigns the face to "Old Alice".
+        conn.execute(
+            "INSERT INTO face_cluster_runs (method, params_json, detection_run_id, created_at)"
+            " VALUES ('hdbscan', '{}', ?, 1700000001)",
+            (det_run,),
+        )
+        old_run = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+        conn.execute(
+            "INSERT INTO face_clusters (run_id, label, created_at)"
+            " VALUES (?, 'Old Alice', 1700000001)",
+            (old_run,),
+        )
+        old_cid = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+        conn.execute(
+            "INSERT INTO face_cluster_members (cluster_id, face_id, distance, is_representative)"
+            " VALUES (?, ?, 0.0, 1)",
+            (old_cid, face_id),
+        )
+
+        # Second (latest) cluster run assigns the same face to "New Alice".
+        conn.execute(
+            "INSERT INTO face_cluster_runs (method, params_json, detection_run_id, created_at)"
+            " VALUES ('hdbscan', '{}', ?, 1700000002)",
+            (det_run,),
+        )
+        new_run = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+        conn.execute(
+            "INSERT INTO face_clusters (run_id, label, created_at)"
+            " VALUES (?, 'New Alice', 1700000002)",
+            (new_run,),
+        )
+        new_cid = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+        conn.execute(
+            "INSERT INTO face_cluster_members (cluster_id, face_id, distance, is_representative)"
+            " VALUES (?, ?, 0.0, 1)",
+            (new_cid, face_id),
+        )
+        conn.commit()
+
+        faces = get_asset_faces(conn, aid)
+        assert len(faces) == 1
+        assert faces[0]["face_id"] == face_id
+        assert faces[0]["cluster_id"] == new_cid
+        assert faces[0]["cluster_label"] == "New Alice"

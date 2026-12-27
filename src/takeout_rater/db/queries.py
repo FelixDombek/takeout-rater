@@ -2964,11 +2964,14 @@ def get_asset_faces(conn: sqlite3.Connection, asset_id: int) -> list[dict[str, A
         if latest_cluster_run_id is not None:
             emb_rows = conn.execute(
                 "SELECT fe.id, fe.face_index, fe.bbox_x1, fe.bbox_y1, fe.bbox_x2, fe.bbox_y2,"
-                "   fe.det_score, fc.id AS cluster_id, fc.label AS cluster_label"
+                "   fe.det_score, latest_fc.cluster_id, latest_fc.cluster_label"
                 " FROM face_embeddings fe"
-                " LEFT JOIN face_cluster_members fcm ON fcm.face_id = fe.id"
-                " LEFT JOIN face_clusters fc"
-                "   ON fc.id = fcm.cluster_id AND fc.run_id = ?"
+                " LEFT JOIN ("
+                "   SELECT fcm.face_id, fc.id AS cluster_id, fc.label AS cluster_label"
+                "   FROM face_cluster_members fcm"
+                "   JOIN face_clusters fc ON fc.id = fcm.cluster_id"
+                "   WHERE fc.run_id = ?"
+                " ) latest_fc ON latest_fc.face_id = fe.id"
                 " WHERE fe.asset_id = ? AND fe.run_id = ?"
                 " ORDER BY fe.id ASC",
                 (latest_cluster_run_id, asset_id, det_run_id),

@@ -219,7 +219,7 @@ def _install_epoch_dispatcher() -> None:
             return _epochs()
 
         _dispatching_tqdm.reports_epochs = True  # type: ignore[attr-defined]
-        layouts.tqdm = _dispatching_tqdm
+        layouts.tqdm = _dispatching_tqdm  # pyright: ignore[reportPrivateImportUsage]
 
 
 @contextlib.contextmanager
@@ -270,7 +270,7 @@ def _project(mat: Any, progress: BuildProgress) -> Any:
     if n >= _MIN_UMAP_N:
         import umap
 
-        reducer = umap.UMAP(
+        reducer = umap.UMAP(  # pyright: ignore[reportPrivateImportUsage]
             n_components=_UMAP_COMPONENTS,
             metric=_UMAP_METRIC,
             n_neighbors=min(15, n - 1),
