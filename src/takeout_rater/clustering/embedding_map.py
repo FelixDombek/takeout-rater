@@ -165,7 +165,11 @@ def _cluster_coords(
     # min_samples defaults to min_cluster_size, and HDBSCAN keeps that many
     # neighbours of every point in memory: over 10 GB for 120,000 photos.
     min_samples = min(_HDBSCAN_MIN_SAMPLES, min_cluster_size)
-    clusterer = HDBSCAN(min_cluster_size=min_cluster_size, min_samples=min_samples, copy=True)
+    clusterer = HDBSCAN(
+        min_cluster_size=min_cluster_size,
+        min_samples=min_samples,
+        copy=True,  # type: ignore[arg-type]
+    )
     labels = clusterer.fit_predict(coords)
     labels = _cap_hdbscan_clusters(coords, labels, max_clusters=max_clusters)
     labels = _normalise_cluster_labels(labels)
@@ -215,7 +219,7 @@ def _install_epoch_dispatcher() -> None:
             return _epochs()
 
         _dispatching_tqdm.reports_epochs = True  # type: ignore[attr-defined]
-        layouts.tqdm = _dispatching_tqdm
+        layouts.tqdm = _dispatching_tqdm  # pyright: ignore[reportPrivateImportUsage]
 
 
 @contextlib.contextmanager
@@ -266,7 +270,7 @@ def _project(mat: Any, progress: BuildProgress) -> Any:
     if n >= _MIN_UMAP_N:
         import umap
 
-        reducer = umap.UMAP(
+        reducer = umap.UMAP(  # pyright: ignore[reportPrivateImportUsage]
             n_components=_UMAP_COMPONENTS,
             metric=_UMAP_METRIC,
             n_neighbors=min(15, n - 1),
@@ -280,7 +284,7 @@ def _project(mat: Any, progress: BuildProgress) -> Any:
             progress.epoch(done, total)
 
         with _track_umap_epochs(_on_epoch):
-            return reducer.fit_transform(mat_pca).astype(float)
+            return np.asarray(reducer.fit_transform(mat_pca), dtype=float)
 
     # Too few samples for UMAP: use the leading PCA components, padded to 3.
     coords = np.zeros((n, _UMAP_COMPONENTS), dtype=float)

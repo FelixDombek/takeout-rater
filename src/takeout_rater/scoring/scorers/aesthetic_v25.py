@@ -148,7 +148,7 @@ def _load_model() -> tuple[Any, Any, Any]:
     # no longer extracts the vision part on its own and fails with
     # "'SiglipConfig' object has no attribute 'hidden_size'", so pass it.
     vision_config = SiglipVisionConfig.from_pretrained(_ENCODER_MODEL)
-    model = AestheticPredictorV2_5Model.from_pretrained(
+    model: Any = AestheticPredictorV2_5Model.from_pretrained(
         _ENCODER_MODEL, config=vision_config, low_cpu_mem_usage=True
     )
     head_state = torch.hub.load_state_dict_from_url(HEAD_URL, map_location="cpu")

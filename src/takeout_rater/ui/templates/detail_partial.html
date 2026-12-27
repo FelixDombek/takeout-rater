@@ -48,9 +48,22 @@
         {% endfor %}
       </td>
     </tr>
+    {% if phash_hex %}
+    <tr>
+      <td>pHash</td>
+      <td>
+        <div class="lb-phash-inline">
+          <canvas class="lb-phash-canvas" width="48" height="48"
+                  data-phash="{{ phash_hex }}"
+                  title="Difference hash (dhash16) – 16×16 grid. Bright = left neighbour brighter; dark = right neighbour brighter."></canvas>
+          <div class="lb-phash-hex">{{ phash_lines | join('\n') }}</div>
+        </div>
+      </td>
+    </tr>
+    {% endif %}
   </table>
 
-  {# ── Info tabs: SCORES / JSON / EXIF / pHash / CLIP (shared macro) ─── #}
-  {{ info_tabs(scores, sidecar_json, exif_data, phash_hex, asset.id, ocr=ocr) }}
+  {# ── Info tabs: SCORES / FACES / TEXT / JSON / EXIF / CLIP (shared macro) ─── #}
+  {{ info_tabs(scores, sidecar_json, exif_data, asset.id, ocr=ocr, faces=faces, faces_json=faces_json) }}
 </div>
 

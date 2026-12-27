@@ -44,7 +44,7 @@
     if (!stats || total <= 0) return msg;
     var elapsed = (Date.now() - stats.startTime) / 1000;
     var done = processed - stats.startProcessed;
-    if (elapsed >= 1 && done > 0) {
+    if (elapsed >= 0.5 && done > 0) {
       var rate = done / elapsed;
       var eta = Math.round((total - processed) / rate);
       msg += '\u2002\u00b7\u2002' + rate.toFixed(1) + '/s';
@@ -56,15 +56,30 @@
   /**
    * Update (or create) a throughput anchor object.
    *
-   * Re-anchors when processed has not advanced beyond the previous anchor,
-   * which avoids inflated rate estimates during job-phase transitions where
-   * the processed counter resets.
+   * When *timing* supplies server timing (a status payload with
+   * ``elapsed_seconds`` / ``phase_started_at`` / ``started_at``, or a Unix
+   * timestamp in seconds), anchors to the server's true start time so
+   * reloading a page mid-job immediately shows accurate throughput and ETA.
+   * Otherwise falls back to a client-side anchor that re-anchors when
+   * processed has not advanced beyond the previous anchor.
    *
    * @param {object|null} stats - Existing anchor, or null for a fresh one.
    * @param {number} processed - Current processed count.
+   * @param {object|number|null} [timing] - Server status object or start timestamp (seconds).
    * @returns {object} Updated anchor {startTime, startProcessed}.
    */
-  function updateJobEtaStats(stats, processed) {
+  function updateJobEtaStats(stats, processed, timing) {
+    if (timing && typeof timing === 'object') {
+      if (typeof timing.elapsed_seconds === 'number' && timing.elapsed_seconds >= 0 && (timing.phase_started_at || timing.started_at)) {
+        return { startTime: Date.now() - timing.elapsed_seconds * 1000, startProcessed: 0 };
+      }
+      var ts = timing.phase_started_at || timing.started_at;
+      if (typeof ts === 'number' && ts > 0) {
+        return { startTime: ts * 1000, startProcessed: 0 };
+      }
+    } else if (typeof timing === 'number' && timing > 0) {
+      return { startTime: timing * 1000, startProcessed: 0 };
+    }
     if (!stats || processed <= stats.startProcessed) {
       return { startTime: Date.now(), startProcessed: processed };
     }
@@ -139,4 +154,144 @@
   global.setJobCurrentItem     = setJobCurrentItem;
   global.setJobBadge           = setJobBadge;
   global.setJobBtn             = setJobBtn;
+
+  // ── Top-level nav tab job progress indicators ─────────────────────────────
+  var NAV_JOB_MAP = {
+    index: '/jobs',
+    rescan: '/jobs',
+    export: '/jobs',
+    score: '/scoring',
+    send_immich_scores: '/scoring',
+    cluster: '/clusterings',
+    detect_faces: '/faces',
+    cluster_faces: '/faces',
+    import_immich_faces: '/faces',
+    embed: '/search',
+    ocr: '/search',
+    embedding_map: '/clip',
+    geocode: '/map',
+    trips: '/trips',
+    smart_albums: '/albums',
+  };
+
+  function _computeJobProgressPct(job) {
+    var processed = Number(job.processed || 0);
+    var total = Number(job.total || 0);
+    var diag = job.diagnostics || {};
+    if (job.job_type === 'score') {
+      var passesTotal = Number(diag.score_passes_total || 0);
+      var passesDone = Number(diag.score_passes_completed || 0);
+      if (passesTotal > 1) {
+        var passFrac = total > 0 ? Math.min(1, Math.max(0, processed / total)) : 0;
+        return Math.min(100, Math.max(0, ((passesDone + passFrac) / passesTotal) * 100));
+      }
+    }
+    if (total > 0) {
+      return Math.min(100, Math.max(0, (processed / total) * 100));
+    }
+    return 0;
+  }
+
+  function _initNavJobProgress() {
+    var header = document.querySelector('header');
+    if (!header) return;
+
+    var linksByHref = {};
+    header.querySelectorAll('a[href]').forEach(function (a) {
+      var href = a.getAttribute('href');
+      if (href) {
+        linksByHref[href] = a;
+        if (!('origTitle' in a.dataset)) {
+          a.dataset.origTitle = a.getAttribute('title') || '';
+        }
+      }
+    });
+
+    var timer = null;
+    var inFlight = false;
+
+    function applyStatuses(statuses) {
+      if (!Array.isArray(statuses)) return false;
+      var byHref = {};
+      var anyRunning = false;
+
+      statuses.forEach(function (job) {
+        if (!job || !job.running) return;
+        anyRunning = true;
+        var href = NAV_JOB_MAP[job.job_type] || '/jobs';
+        var pct = _computeJobProgressPct(job);
+        if (!byHref[href]) {
+          byHref[href] = { sumPct: 0, count: 0, msgs: [] };
+        }
+        byHref[href].sumPct += pct;
+        byHref[href].count += 1;
+        if (job.message) {
+          byHref[href].msgs.push(job.message);
+        }
+      });
+
+      Object.keys(linksByHref).forEach(function (href) {
+        var link = linksByHref[href];
+        var info = byHref[href];
+        if (info && info.count > 0) {
+          var avgPct = info.sumPct / info.count;
+          link.classList.add('nav-job-running');
+          link.style.setProperty('--job-progress', avgPct.toFixed(1) + '%');
+          var tip = info.msgs.join(' · ') || ('Running (' + Math.round(avgPct) + '%)');
+          link.setAttribute('title', tip);
+        } else {
+          link.classList.remove('nav-job-running');
+          link.style.removeProperty('--job-progress');
+          var orig = link.dataset.origTitle || '';
+          if (orig) {
+            link.setAttribute('title', orig);
+          } else {
+            link.removeAttribute('title');
+          }
+        }
+      });
+
+      return anyRunning;
+    }
+
+    function scheduleNext(anyRunning) {
+      clearTimeout(timer);
+      if (document.hidden) return;
+      timer = setTimeout(poll, anyRunning ? 1500 : 4000);
+    }
+
+    function poll() {
+      if (inFlight || document.hidden) return;
+      inFlight = true;
+      fetch('/api/jobs/status')
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (data) {
+          inFlight = false;
+          var anyRunning = data ? applyStatuses(data) : false;
+          scheduleNext(anyRunning);
+        })
+        .catch(function () {
+          inFlight = false;
+          scheduleNext(false);
+        });
+    }
+
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) {
+        clearTimeout(timer);
+        poll();
+      } else {
+        clearTimeout(timer);
+      }
+    });
+
+    global.refreshNavJobProgress = poll;
+    poll();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', _initNavJobProgress);
+  } else {
+    _initNavJobProgress();
+  }
 }(window));

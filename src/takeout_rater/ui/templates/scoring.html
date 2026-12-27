@@ -732,20 +732,11 @@
     }
 
     if (running) {
-      // Re-anchor the baseline whenever:
-      //  1. No anchor exists yet.
-      //  2. The active scorer/variant has changed (new phase started).
-      //  3. No new items have been processed since the last anchor (handles
-      //     model-loading time and per-scorer phase resets where processed
-      //     drops back to 0).
-      // Without (2), if a poll misses the processed=0 transition between
-      // variants, the elapsed time includes the previous variant's runtime
-      // and the rate/ETA calculations become wildly inaccurate.
-      var scoreStats = _jobStats.score;
       var activeKey = activeSids.join(',') + ':' + activeVid;
-      if (!scoreStats || scoreStats.activeKey !== activeKey || data.processed <= scoreStats.startProcessed) {
-        _jobStats.score = { startTime: Date.now(), startProcessed: data.processed, activeKey: activeKey };
-      }
+      var prevStats = (_jobStats.score && _jobStats.score.activeKey === activeKey) ? _jobStats.score : null;
+      var nextStats = updateJobEtaStats(prevStats, data.processed, data);
+      nextStats.activeKey = activeKey;
+      _jobStats.score = nextStats;
     } else {
       delete _jobStats.score;
     }
@@ -759,6 +750,8 @@
     }
     if (cancelAll) {
       cancelAll.style.display = running ? '' : 'none';
+      cancelAll.disabled = running && cancelled;
+      cancelAll.textContent = (running && cancelled) ? 'Cancelling\u2026' : '\u2715 Cancel';
     }
 
     // Global progress bar and status (visible during any running phase)
@@ -770,7 +763,10 @@
       if (globalPb) globalPb.style.width = (pct !== null ? Math.min(100, pct) : 0) + '%';
       if (globalStatus) {
         globalStatus.style.display = '';
-        globalStatus.textContent = data.message || 'Running\u2026';
+        globalStatus.textContent = cancelled
+          ? (data.message || 'Cancelling\u2026')
+          : appendJobEtaToMessage(
+              data.message || 'Running\u2026', data.processed, data.total, _jobStats.score);
       }
     } else {
       if (globalPbWrap) globalPbWrap.className = 'progress-bar-wrap';
@@ -796,6 +792,8 @@
       btn.style.display = isThisScorer ? 'none' : '';
       if (cancelBtn) {
         cancelBtn.style.display = isThisScorer ? '' : 'none';
+        cancelBtn.disabled = isThisScorer && cancelled;
+        cancelBtn.textContent = (isThisScorer && cancelled) ? 'Cancelling\u2026' : '\u2715 Cancel';
       }
       if (badge) {
         badge.style.display = isThisScorer ? 'inline-block' : 'none';
@@ -816,18 +814,10 @@
 
       if (isThisScorer) {
         // Show progress for this scorer
-        var statusMsg = data.message || 'Running\u2026';
-        var stats = _jobStats.score;
-        if (data.total > 0 && stats) {
-          var elapsed = (Date.now() - stats.startTime) / 1000;
-          var doneInSession = data.processed - stats.startProcessed;
-          if (elapsed >= 1 && doneInSession > 0) {
-            var rate = doneInSession / elapsed;
-            var eta = Math.round((data.total - data.processed) / rate);
-            statusMsg += '\u2002\u00b7\u2002' + rate.toFixed(1) + '/s';
-            if (eta > 0) statusMsg += '\u2002\u00b7\u2002ETA\u202f' + formatJobEta(eta);
-          }
-        }
+        var statusMsg = cancelled
+          ? (data.message || 'Cancelling\u2026')
+          : appendJobEtaToMessage(
+              data.message || 'Running\u2026', data.processed, data.total, _jobStats.score);
         if (statusEl) { statusEl.textContent = statusMsg; statusEl.className = 'job-status info'; }
         if (pbWrap && pb) {
           pbWrap.className = 'progress-bar-wrap visible';
@@ -946,9 +936,27 @@
   };
 
   window.cancelScoring = function () {
+    var cancelAll = document.getElementById('btn-cancel-all');
+    if (cancelAll && cancelAll.style.display !== 'none') {
+      cancelAll.disabled = true;
+      cancelAll.textContent = 'Cancelling\u2026';
+    }
+    document.querySelectorAll('[id^="cancel-btn-"]').forEach(function (btn) {
+      if (btn.style.display !== 'none') {
+        btn.disabled = true;
+        btn.textContent = 'Cancelling\u2026';
+      }
+    });
+    var globalStatus = document.getElementById('global-running-status');
+    if (globalStatus && globalStatus.style.display !== 'none') {
+      globalStatus.textContent = 'Cancelling\u2026';
+    }
     fetch('/api/jobs/score/cancel', { method: 'POST' })
-      .then(function () { /* poller will pick up the state change */ })
-      .catch(function (err) { showError('Cancel failed: ' + err.message); });
+      .then(function () { pollStatus(); })
+      .catch(function (err) {
+        showError('Cancel failed: ' + err.message);
+        pollStatus();
+      });
   };
 
   function _startScoreJob(body) {
@@ -1000,7 +1008,7 @@
     cancelBtn.style.display = data.running ? '' : 'none';
     setJobCurrentItem(JOB, data.current_item);
     if (data.running) {
-      stats = updateJobEtaStats(stats, data.processed);
+      stats = updateJobEtaStats(stats, data.processed, data);
       setJobStatus(JOB, appendJobEtaToMessage(data.message, data.processed, data.total, stats), 'info');
       setJobProgress(JOB, data.total > 0 ? data.processed / data.total * 100 : 0);
       if (!poller) poller = setInterval(poll, 1000);

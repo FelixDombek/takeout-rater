@@ -40,6 +40,7 @@ from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from takeout_rater.db.queries import CURRENT_INDEXER_VERSION as _CURRENT_INDEXER_VERSION
 
@@ -569,11 +570,14 @@ def run_index(
         device = None
         try:
             if _clip_accelerator != "torch":
+                from takeout_rater.config import get_model_cache_dir
+
                 _diag_set("clip_status", "initializing ONNX/TensorRT session")
                 try:
                     onnx_bundle = get_clip_onnx_session(
-                        library_state_dir(db_root) / "onnxruntime-clip",
+                        get_model_cache_dir("onnxruntime-clip"),
                         accelerator=_clip_accelerator,
+                        max_batch_size=_clip_batch_size,
                     )
                 except Exception as exc:  # noqa: BLE001
                     _log.warning(
@@ -622,7 +626,7 @@ def run_index(
 
             gc.collect()
 
-        def _encode_tensors(tensors: list[object]) -> object:
+        def _encode_tensors(tensors: list[Any]) -> Any:
             import numpy as np
 
             nonlocal device, model, onnx_session
@@ -633,6 +637,8 @@ def run_index(
                     _onnx_input_start = time.perf_counter()
                     batch_tensor = torch.stack(tensors).contiguous()
                     embeddings_np = None
+                    first_onnx_batch = False
+                    _clip_infer_start = _onnx_input_start
                     onnx_providers = onnx_session.get_providers()
                     is_tensorrt_session = "TensorrtExecutionProvider" in onnx_providers
                     use_cuda_binding = (
@@ -653,9 +659,19 @@ def run_index(
                             )
                             first_onnx_batch = int(_diagnostics.get("clip_batches", 0)) == 0
                             if first_onnx_batch:
-                                _diag_set("clip_status", "TensorRT first inference / engine build")
+                                _diag_set(
+                                    "clip_status",
+                                    "TensorRT first inference / engine build"
+                                    if is_tensorrt_session
+                                    else "ONNX CUDA first inference / warmup",
+                                )
                             else:
-                                _diag_set("clip_status", "ONNX/TensorRT inference")
+                                _diag_set(
+                                    "clip_status",
+                                    "TensorRT inference"
+                                    if is_tensorrt_session
+                                    else "ONNX CUDA inference",
+                                )
                             _clip_infer_start = time.perf_counter()
                             _diag_set("clip_inference_started_at", _clip_infer_start)
                             io_binding = onnx_session.io_binding()
@@ -688,9 +704,19 @@ def run_index(
                         )
                         first_onnx_batch = int(_diagnostics.get("clip_batches", 0)) == 0
                         if first_onnx_batch:
-                            _diag_set("clip_status", "TensorRT first inference / engine build")
+                            _diag_set(
+                                "clip_status",
+                                "TensorRT first inference / engine build"
+                                if is_tensorrt_session
+                                else "ONNX CUDA first inference / warmup",
+                            )
                         else:
-                            _diag_set("clip_status", "ONNX/TensorRT inference")
+                            _diag_set(
+                                "clip_status",
+                                "TensorRT inference"
+                                if is_tensorrt_session
+                                else "ONNX CUDA inference",
+                            )
                         _clip_infer_start = time.perf_counter()
                         _diag_set("clip_inference_started_at", _clip_infer_start)
                         _onnx_run_start = time.perf_counter()
@@ -1204,17 +1230,17 @@ def run_index(
     def _enqueue_phash(asset_id: int, dhash_hex: str) -> None:
         _db_queue.put({"kind": "phash", "asset_id": asset_id, "dhash_hex": dhash_hex})
 
-    def _process_one(asset_file: object) -> None:
+    def _process_one(asset_file: Any) -> None:
         """Process a single asset: hash, sidecar, claim, then thumb+phash+embed."""
         if cancel_check is not None and cancel_check():
             return
-        relpath: str = asset_file.relpath  # type: ignore[union-attr]
+        relpath: str = asset_file.relpath
         try:
             _process_one_inner(asset_file, relpath)
         except Exception:
             _log.exception("Unexpected error processing asset %r – skipping", relpath)
 
-    def _process_one_inner(asset_file: object, relpath: str) -> None:  # noqa: PLR0912,PLR0915
+    def _process_one_inner(asset_file: Any, relpath: str) -> None:  # noqa: PLR0912,PLR0915
         # Step 1: Read file bytes + compute sha256 (parallel, no locking)
         sha256: str | None = None
         file_bytes: bytes | None = None

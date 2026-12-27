@@ -420,7 +420,7 @@
       // and per-scorer phase resets (which reset processed back to 0) from
       // the rate calculation, preventing wildly inflated ETA estimates at
       // the start of each scoring phase.
-      _jobStats[jt] = updateJobEtaStats(_jobStats[jt], data.processed);
+      _jobStats[jt] = updateJobEtaStats(_jobStats[jt], data.processed, data);
       setJobCurrentItem(jt, data.current_item || '');
     } else {
       delete _jobStats[jt];

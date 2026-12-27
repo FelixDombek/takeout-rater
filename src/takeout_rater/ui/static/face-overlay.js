@@ -1,0 +1,382 @@
+/**
+ * Shared face bounding-box overlay, pHash canvas, and CLIP embedding helpers
+ * for both the full-page detail view (detail.html) and all lightbox views
+ * (lightbox.js and browse.html).
+ */
+window.FaceOverlay = (function () {
+  'use strict';
+
+  var _styleInjected = false;
+
+  function ensureStyles() {
+    if (_styleInjected) return;
+    _styleInjected = true;
+    var style = document.createElement('style');
+    style.id = 'face-overlay-styles';
+    style.textContent = [
+      '.face-overlay {',
+      '  position: absolute;',
+      '  pointer-events: none;',
+      '  z-index: 3;',
+      '  display: none;',
+      '  overflow: visible;',
+      '}',
+      '.face-overlay.face-overlay--visible { display: block; }',
+      '.face-box {',
+      '  position: absolute;',
+      '  box-sizing: border-box;',
+      '  border: 2.5px solid #fde047;',
+      '  border-radius: 2px;',
+      '  pointer-events: auto;',
+      '  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55);',
+      '  transition: box-shadow 0.08s ease;',
+      '}',
+      '.face-box.face-box--active {',
+      '  z-index: 10;',
+      '  box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.85), 0 0 0 5px #ffffff, 0 0 12px rgba(0, 0, 0, 0.75);',
+      '}',
+      '.face-box-badge {',
+      '  position: absolute;',
+      '  top: -2px;',
+      '  left: -2px;',
+      '  padding: 0 4px;',
+      '  min-width: 15px;',
+      '  height: 15px;',
+      '  line-height: 15px;',
+      '  font-size: 10px;',
+      '  font-weight: 700;',
+      '  text-align: center;',
+      '  color: #18181b;',
+      '  border-radius: 2px 0 3px 0;',
+      '  font-family: system-ui, -apple-system, sans-serif;',
+      '  user-select: none;',
+      '  pointer-events: none;',
+      '}',
+      '.lb-embed-tooltip {',
+      '  position: fixed;',
+      '  z-index: 10000;',
+      '  pointer-events: none;',
+      '  display: none;',
+      '  padding: 2px 6px;',
+      '  border-radius: 3px;',
+      '  background: rgba(18, 18, 22, 0.94);',
+      '  color: #f3f4f6;',
+      '  border: 1px solid rgba(255, 255, 255, 0.18);',
+      '  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;',
+      '  font-size: 11px;',
+      '  line-height: 1.3;',
+      '  white-space: nowrap;',
+      '  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);',
+      '}',
+      '.lb-embed-canvas { cursor: crosshair; }',
+    ].join('\n');
+    document.head.appendChild(style);
+  }
+
+  var _embedTooltip = null;
+  function getEmbedTooltip() {
+    ensureStyles();
+    if (!_embedTooltip) {
+      _embedTooltip = document.createElement('div');
+      _embedTooltip.className = 'lb-embed-tooltip';
+      document.body.appendChild(_embedTooltip);
+    }
+    return _embedTooltip;
+  }
+
+  function formatPhashLines(hex) {
+    if (!hex) return '';
+    var chunk = Math.max(1, Math.ceil(hex.length / 4));
+    var lines = [];
+    for (var i = 0; i < hex.length; i += chunk) {
+      lines.push(hex.slice(i, i + chunk));
+    }
+    return lines.join('\n');
+  }
+
+  function drawPhashCanvas(canvas, hex) {
+    if (!canvas) return;
+    var h = hex != null ? hex : canvas.dataset.phash;
+    if (!h) return;
+    var BITS = 256;
+    var SIDE = 16;
+    var block = canvas.width / SIDE;
+    var ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    var bigInt = BigInt('0x' + h);
+    for (var idx = 0; idx < BITS; idx++) {
+      var bit = Number((bigInt >> BigInt(idx)) & 1n);
+      var row = Math.floor(idx / SIDE);
+      var col = idx % SIDE;
+      ctx.fillStyle = bit ? '#ffffff' : '#1a1a2e';
+      ctx.fillRect(col * block, row * block, block, block);
+    }
+  }
+
+  function drawEmbedCanvas(canvas, values, rawValues) {
+    if (!canvas) return false;
+    var COLS = 32, ROWS = 24, BLOCK = 4;
+    if (!values || values.length !== COLS * ROWS) return false;
+    ensureStyles();
+    var ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    for (var i = 0; i < values.length; i++) {
+      var gray = Math.round(values[i] * 255);
+      var col = i % COLS;
+      var row = Math.floor(i / COLS);
+      ctx.fillStyle = 'rgb(' + gray + ',' + gray + ',' + gray + ')';
+      ctx.fillRect(col * BLOCK, row * BLOCK, BLOCK, BLOCK);
+    }
+    canvas._embedNormValues = values;
+    canvas._embedRawValues = (rawValues && rawValues.length === COLS * ROWS) ? rawValues : null;
+    if (!canvas._embedHoverWired) {
+      canvas._embedHoverWired = true;
+      canvas.addEventListener('mousemove', function (e) {
+        var norm = canvas._embedNormValues;
+        if (!norm) return;
+        var rect = canvas.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+        var col = Math.floor(((e.clientX - rect.left) / rect.width) * COLS);
+        var row = Math.floor(((e.clientY - rect.top) / rect.height) * ROWS);
+        col = Math.max(0, Math.min(COLS - 1, col));
+        row = Math.max(0, Math.min(ROWS - 1, row));
+        var idx = row * COLS + col;
+        var raw = canvas._embedRawValues;
+        var valStr = raw ? Number(raw[idx]).toFixed(5) : Number(norm[idx]).toFixed(4);
+        var tip = getEmbedTooltip();
+        tip.textContent = 'dim ' + idx + ': ' + valStr;
+        tip.style.display = 'block';
+        var tx = e.clientX + 12;
+        var ty = e.clientY - 26;
+        if (tx + tip.offsetWidth > window.innerWidth - 8) {
+          tx = e.clientX - tip.offsetWidth - 12;
+        }
+        if (ty < 8) ty = e.clientY + 14;
+        tip.style.left = tx + 'px';
+        tip.style.top = ty + 'px';
+      });
+      canvas.addEventListener('mouseleave', function () {
+        if (_embedTooltip) _embedTooltip.style.display = 'none';
+      });
+    }
+    return true;
+  }
+
+  function loadEmbedCanvas(container, signal) {
+    if (!container) return;
+    container.querySelectorAll('.lb-embed-wrap[data-asset-id]').forEach(function (wrap) {
+      var assetId = wrap.dataset.assetId;
+      var canvas = wrap.querySelector('.lb-embed-canvas');
+      if (!assetId || !canvas) return;
+      var opts = signal ? { signal: signal } : {};
+      fetch('/api/assets/' + assetId + '/clip-embedding', opts)
+        .then(function (r) { return r.json(); })
+        .then(function (data) {
+          if (!wrap.isConnected) return;
+          if (drawEmbedCanvas(canvas, data.values, data.raw_values)) {
+            wrap.style.display = '';
+          }
+        })
+        .catch(function () {});
+    });
+  }
+
+  function getRenderedImageRect(img) {
+    var parent = img.parentElement;
+    if (!parent) return null;
+    var parentRect = parent.getBoundingClientRect();
+    var imgRect = img.getBoundingClientRect();
+    if (!imgRect.width || !imgRect.height) return null;
+
+    var left = imgRect.left - parentRect.left;
+    var top = imgRect.top - parentRect.top;
+    var width = imgRect.width;
+    var height = imgRect.height;
+
+    var natW = img.naturalWidth;
+    var natH = img.naturalHeight;
+    if (natW > 0 && natH > 0) {
+      var imgAspect = natW / natH;
+      var boxAspect = width / height;
+      if (Math.abs(imgAspect - boxAspect) > 0.002) {
+        if (imgAspect > boxAspect) {
+          var renderedH = width / imgAspect;
+          top += (height - renderedH) / 2;
+          height = renderedH;
+        } else {
+          var renderedW = height * imgAspect;
+          left += (width - renderedW) / 2;
+          width = renderedW;
+        }
+      }
+    }
+    return { left: left, top: top, width: width, height: height };
+  }
+
+  function attach(imgEl, options) {
+    ensureStyles();
+    if (!imgEl || !imgEl.parentElement) {
+      return {
+        bindPanel: function () {},
+        setVisible: function () {},
+        clear: function () {},
+      };
+    }
+
+    var opts = options || {};
+    var forwardClickToImg = !!opts.forwardClickToImg;
+    var parent = imgEl.parentElement;
+    if (window.getComputedStyle(parent).position === 'static') {
+      parent.style.position = 'relative';
+    }
+
+    var overlay = parent.querySelector('.face-overlay');
+    if (!overlay) {
+      overlay = document.createElement('div');
+      overlay.className = 'face-overlay';
+      parent.appendChild(overlay);
+    }
+
+    var currentPanel = null;
+    var currentFaces = [];
+    var isVisible = false;
+    var activeIndex = null;
+
+    function syncPosition() {
+      if (!isVisible || !currentFaces.length) return;
+      var rect = getRenderedImageRect(imgEl);
+      if (!rect) return;
+      overlay.style.left = rect.left + 'px';
+      overlay.style.top = rect.top + 'px';
+      overlay.style.width = rect.width + 'px';
+      overlay.style.height = rect.height + 'px';
+    }
+
+    function setHighlight(idx) {
+      activeIndex = idx;
+      overlay.querySelectorAll('.face-box').forEach(function (box) {
+        var match = idx != null && String(box.dataset.faceIndex) === String(idx);
+        box.classList.toggle('face-box--active', match);
+      });
+      if (currentPanel) {
+        currentPanel.querySelectorAll('.lb-face-row').forEach(function (row) {
+          var match = idx != null && String(row.dataset.faceIndex) === String(idx);
+          row.classList.toggle('face-row--active', match);
+        });
+      }
+    }
+
+    function renderBoxes() {
+      overlay.innerHTML = '';
+      currentFaces.forEach(function (face) {
+        var bbox = face.bbox;
+        if (!bbox || bbox.length !== 4) return;
+        var x1 = bbox[0], y1 = bbox[1], x2 = bbox[2], y2 = bbox[3];
+        var box = document.createElement('div');
+        box.className = 'face-box';
+        box.dataset.faceIndex = String(face.index);
+        box.style.left = (x1 * 100) + '%';
+        box.style.top = (y1 * 100) + '%';
+        box.style.width = (Math.max(0, x2 - x1) * 100) + '%';
+        box.style.height = (Math.max(0, y2 - y1) * 100) + '%';
+        box.style.borderColor = face.color;
+        if (forwardClickToImg) {
+          box.style.cursor = 'zoom-in';
+        }
+
+        var badge = document.createElement('span');
+        badge.className = 'face-box-badge';
+        badge.style.background = face.color;
+        badge.textContent = String(face.index);
+        box.appendChild(badge);
+
+        box.addEventListener('mouseenter', function () {
+          setHighlight(face.index);
+        });
+        box.addEventListener('mouseleave', function () {
+          if (String(activeIndex) === String(face.index)) setHighlight(null);
+        });
+        if (forwardClickToImg) {
+          box.addEventListener('click', function (e) {
+            e.stopPropagation();
+            imgEl.click();
+          });
+        }
+
+        overlay.appendChild(box);
+      });
+      syncPosition();
+    }
+
+    function wirePanelRows(panel) {
+      if (!panel) return;
+      panel.querySelectorAll('.lb-face-row').forEach(function (row) {
+        var idx = row.dataset.faceIndex;
+        row.addEventListener('mouseenter', function () {
+          setHighlight(idx);
+        });
+        row.addEventListener('mouseleave', function () {
+          if (String(activeIndex) === String(idx)) setHighlight(null);
+        });
+      });
+    }
+
+    function setVisible(visible) {
+      isVisible = !!visible && currentFaces.length > 0;
+      overlay.classList.toggle('face-overlay--visible', isVisible);
+      if (isVisible) {
+        syncPosition();
+      } else {
+        setHighlight(null);
+      }
+    }
+
+    function bindPanel(panel) {
+      currentPanel = panel || null;
+      currentFaces = [];
+      activeIndex = null;
+      if (panel && panel.dataset.faces) {
+        try {
+          var parsed = JSON.parse(panel.dataset.faces);
+          if (Array.isArray(parsed)) currentFaces = parsed;
+        } catch (_e) {
+          currentFaces = [];
+        }
+      }
+      renderBoxes();
+      wirePanelRows(panel);
+      setVisible(panel ? panel.classList.contains('active') : false);
+    }
+
+    function clear() {
+      currentPanel = null;
+      currentFaces = [];
+      activeIndex = null;
+      isVisible = false;
+      overlay.innerHTML = '';
+      overlay.classList.remove('face-overlay--visible');
+    }
+
+    imgEl.addEventListener('load', syncPosition);
+    window.addEventListener('resize', syncPosition);
+    if (typeof ResizeObserver !== 'undefined') {
+      var ro = new ResizeObserver(syncPosition);
+      ro.observe(imgEl);
+    }
+
+    return {
+      bindPanel: bindPanel,
+      setVisible: setVisible,
+      clear: clear,
+      sync: syncPosition,
+    };
+  }
+
+  return {
+    attach: attach,
+    drawEmbedCanvas: drawEmbedCanvas,
+    drawPhashCanvas: drawPhashCanvas,
+    formatPhashLines: formatPhashLines,
+    loadEmbedCanvas: loadEmbedCanvas,
+  };
+})();

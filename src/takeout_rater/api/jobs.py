@@ -37,6 +37,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
@@ -118,6 +119,8 @@ class JobProgress:
     current_scorer_ids: list[str] = field(default_factory=list)
     diagnostics: dict[str, object] = field(default_factory=dict)
     cancel_event: threading.Event = field(default_factory=threading.Event)
+    started_at: float = field(default_factory=time.time)
+    phase_started_at: float = field(default_factory=time.time)
 
 
 def _get_jobs(app: object) -> dict[str, JobProgress]:
@@ -192,6 +195,7 @@ def running_job_types(app: object) -> list[str]:
 
 
 def _job_status_dict(p: JobProgress) -> dict:
+    elapsed = round(max(0.0, time.time() - p.phase_started_at), 3) if p.running else 0.0
     return {
         "job_type": p.job_type,
         "running": p.running,
@@ -206,6 +210,9 @@ def _job_status_dict(p: JobProgress) -> dict:
         "current_scorer_ids": p.current_scorer_ids,
         "diagnostics": p.diagnostics,
         "cancelled": p.cancel_event.is_set(),
+        "started_at": p.started_at,
+        "phase_started_at": p.phase_started_at,
+        "elapsed_seconds": elapsed,
     }
 
 
@@ -276,6 +283,21 @@ def _configured_photos_root(app: object) -> Path | None:
 # ---------------------------------------------------------------------------
 
 
+def _status_with_extras(request: Request, p: JobProgress) -> dict[str, object]:
+    """Return ``_job_status_dict(p)`` enriched with live map-build progress."""
+    d = _job_status_dict(p)
+    if p.job_type == "embedding_map" and p.running and p.total == 0:
+        map_prog = getattr(request.app.state, "clip_map_progress", None)
+        if map_prog is not None:
+            snap = map_prog.snapshot()
+            frac = float(snap.get("fraction", 0.0) or 0.0)
+            d["processed"] = max(0, min(1000, round(frac * 1000)))
+            d["total"] = 1000
+            if snap.get("message"):
+                d["message"] = str(snap["message"])
+    return d
+
+
 @router.get("/api/jobs/status")
 def jobs_status(request: Request, job_type: str | None = None) -> JSONResponse:
     """Return current status for all jobs (or a specific job).
@@ -306,9 +328,12 @@ def jobs_status(request: Request, job_type: str | None = None) -> JSONResponse:
                     "current_variant_id": "",
                     "diagnostics": {},
                     "cancelled": False,
+                    "started_at": None,
+                    "phase_started_at": None,
+                    "elapsed_seconds": 0.0,
                 }
             )
-        return JSONResponse(_job_status_dict(p))
+        return JSONResponse(_status_with_extras(request, p))
 
     # Return all
     statuses = []
@@ -329,10 +354,13 @@ def jobs_status(request: Request, job_type: str | None = None) -> JSONResponse:
                     "current_variant_id": "",
                     "diagnostics": {},
                     "cancelled": False,
+                    "started_at": None,
+                    "phase_started_at": None,
+                    "elapsed_seconds": 0.0,
                 }
             )
         else:
-            statuses.append(_job_status_dict(p))
+            statuses.append(_status_with_extras(request, p))
     return JSONResponse(statuses)
 
 
@@ -341,7 +369,7 @@ def jobs_status(request: Request, job_type: str | None = None) -> JSONResponse:
 # ---------------------------------------------------------------------------
 
 
-def _start_index_job(app: object, photos_root: Path, db_root: Path) -> None:
+def _start_index_job(app: Any, photos_root: Path, db_root: Path) -> None:
     """Launch a background thread that indexes *photos_root*.
 
     Progress is stored in ``app.state.jobs["index"]`` as a :class:`JobProgress`
@@ -372,7 +400,13 @@ def _start_index_job(app: object, photos_root: Path, db_root: Path) -> None:
         )
         from takeout_rater.indexing.run import IndexProgress, run_index
 
+        last_phase = ""
+
         def _cb(p: IndexProgress) -> None:
+            nonlocal last_phase
+            if p.phase != last_phase:
+                last_phase = p.phase
+                progress.phase_started_at = time.time()
             # Scan phase: count folders
             # Processing phase: count assets (reset at transition)
             if p.phase == "scanning":
@@ -406,7 +440,7 @@ def _start_index_job(app: object, photos_root: Path, db_root: Path) -> None:
         worker_conn = _open(_db_root)
         pruned_any = False
         try:
-            perf = get_performance_settings()
+            perf: dict[str, Any] = get_performance_settings()
             result = run_index(
                 photos_root,
                 worker_conn,
@@ -719,6 +753,8 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
                 target_cls = next(
                     (cls for cls in list_scorers() if cls.spec().scorer_id == scorer_id), None
                 )
+                if target_cls is None:
+                    raise RuntimeError(f"Unknown scorer: {scorer_id}")
                 spec = target_cls.spec()
                 target_vars = (
                     [v for v in spec.variants if v.variant_id == variant_id]
@@ -777,6 +813,7 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
                 progress.message = f"Scoring {_pass_label}…"
                 progress.processed = 0
                 progress.total = 0
+                progress.phase_started_at = time.time()
                 progress.diagnostics.update(
                     {
                         "score_variants_completed": completed,
@@ -788,7 +825,8 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
                 def _cb(scored: int, total: int, _label: str = _pass_label) -> None:
                     progress.processed = scored
                     progress.total = total
-                    progress.message = f"Scoring {_label}… {scored}\u202f/\u202f{total}"
+                    if not progress.cancel_event.is_set():
+                        progress.message = f"Scoring {_label}… {scored}\u202f/\u202f{total}"
 
                 def _diag_cb(diagnostics: dict[str, object], _done: int = completed) -> None:
                     progress.diagnostics.update(diagnostics)
@@ -801,7 +839,11 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
                 scorers = []
                 try:
                     for sid, vid, _name in group:
+                        if progress.cancel_event.is_set():
+                            break
                         scorers.append(cls_by_id[sid].create(variant_id=vid))
+                    if progress.cancel_event.is_set():
+                        break
                     run_scorer_group(
                         worker_conn,
                         scorers,
@@ -870,14 +912,16 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
 def cancel_score_job(request: Request) -> JSONResponse:
     """Request cancellation of the currently running score job.
 
-    Sets the cancel event on the running job so the worker exits after the
-    current batch completes.  Returns ``404`` if no score job is running.
+    Sets the cancel event on the running job so the worker exits promptly
+    between chunks/images instead of waiting for the full batch.  Returns
+    ``404`` if no score job is running.
     """
     jobs = _get_jobs(request.app)
     p = jobs.get("score")
     if p is None or not p.running:
         raise HTTPException(status_code=404, detail="No score job is currently running.")
     p.cancel_event.set()
+    p.message = "Cancelling…"
     return JSONResponse({"status": "cancelling"})
 
 
@@ -1869,15 +1913,17 @@ def start_detect_faces_job(body: _DetectFacesStartBody, request: Request) -> JSO
                 None,
             )
 
+            from takeout_rater.config import get_model_cache_dir
+
+            trt_cache_dir = get_model_cache_dir("onnxruntime-trt")
             detector = FaceDetector(
                 model_pack=model_pack,
                 det_thresh=det_thresh,
                 accelerator=accelerator,
-                trt_cache_dir=thumbs_dir.parent / "onnxruntime-trt",
+                trt_cache_dir=trt_cache_dir,
             )
             active_accelerator = accelerator
             if accelerator == "tensorrt":
-                trt_cache_dir = thumbs_dir.parent / "onnxruntime-trt"
                 progress.message = "Starting TensorRT engine and building optimized engines…"
                 try:
                     active_providers = detector.verify_tensorrt(probe_thumb)
@@ -1935,6 +1981,7 @@ def start_detect_faces_job(body: _DetectFacesStartBody, request: Request) -> JSO
             asset_ids = list_asset_ids_without_face_detection(worker_conn, run_id=run_id)
             total = len(asset_ids)
             progress.total = total
+            progress.phase_started_at = time.time()
 
             processed = 0
             total_faces = 0
@@ -1965,10 +2012,10 @@ def start_detect_faces_job(body: _DetectFacesStartBody, request: Request) -> JSO
 
                 progress.current_item = str(thumb.name)
                 try:
-                    if img_array is not None and hasattr(detector, "detect_batched"):
-                        faces = detector.detect_batched(img_array)
-                    elif img_array is not None and hasattr(detector, "detect_from_array"):
+                    if img_array is not None and hasattr(detector, "detect_from_array"):
                         faces = detector.detect_from_array(img_array)
+                    elif img_array is not None and hasattr(detector, "detect_batched"):
+                        faces = detector.detect_batched(img_array)
                     else:
                         faces = detector.detect(thumb)
                 except Exception:  # noqa: BLE001

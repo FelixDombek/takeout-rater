@@ -8,10 +8,11 @@ import sqlite3
 from collections.abc import Callable, Generator
 from functools import partial as partial_fn
 from pathlib import Path
+from typing import Any
 
 import regex
 from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from takeout_rater.db.queries import (
     AssetRow,
@@ -27,6 +28,7 @@ from takeout_rater.db.queries import (
     count_assets_with_score,
     get_asset_alias_paths,
     get_asset_by_id,
+    get_asset_faces,
     get_asset_place,
     get_asset_scores,
     get_clip_embedding_for_asset,
@@ -44,12 +46,140 @@ from takeout_rater.db.queries import (
     list_place_facets,
     list_view_presets,
 )
-from takeout_rater.indexing.thumbnailer import thumb_path_for_id
+from takeout_rater.indexing.thumbnailer import THUMB_MAX_PX, thumb_path_for_id
 from takeout_rater.scoring.scorers.registry import list_specs
 
 router = APIRouter()
 
 _PAGE_SIZE = 50
+
+# High-luminance bounding-box / badge colors paired with dark anthracite text.
+_FACE_PALETTE: tuple[str, ...] = (
+    "#fde047",  # yellow
+    "#38bdf8",  # sky cyan
+    "#4ade80",  # green
+    "#fb923c",  # orange
+    "#f472b6",  # pink
+    "#c084fc",  # lavender
+    "#2dd4bf",  # teal
+    "#a3e635",  # lime
+    "#fb7185",  # coral
+    "#60a5fa",  # cornflower
+    "#fdba74",  # peach
+    "#67e8f9",  # aqua
+)
+
+
+def _format_phash_lines(phash_hex: str | None) -> list[str]:
+    """Split *phash_hex* into 4 equal-length lines (16 chars each for 64-char dhash16)."""
+    if not phash_hex:
+        return []
+    n = len(phash_hex)
+    chunk = max(1, (n + 3) // 4)
+    return [phash_hex[i : i + chunk] for i in range(0, n, chunk)]
+
+
+def _thumb_dimensions(
+    thumbs_dir: Path | None,
+    asset: AssetRow,
+) -> tuple[float, float]:
+    """Return ``(width, height)`` of the thumbnail coordinate space for *asset*."""
+    if thumbs_dir is not None:
+        thumb = thumb_path_for_id(thumbs_dir, asset.id)
+        if thumb.exists():
+            try:
+                from PIL import Image
+
+                with Image.open(thumb) as im:
+                    w, h = im.size
+                if w > 0 and h > 0:
+                    return float(w), float(h)
+            except Exception:  # noqa: BLE001
+                pass
+    if asset.width and asset.height and asset.width > 0 and asset.height > 0:
+        scale = min(1.0, THUMB_MAX_PX / max(asset.width, asset.height))
+        return max(1.0, round(asset.width * scale)), max(1.0, round(asset.height * scale))
+    return float(THUMB_MAX_PX), float(THUMB_MAX_PX)
+
+
+def _prepare_asset_faces(
+    conn: sqlite3.Connection,
+    asset: AssetRow,
+    thumbs_dir: Path | None,
+) -> tuple[list[dict], str]:
+    """Build template-ready face rows and JSON overlay payload for *asset*."""
+    raw_faces = get_asset_faces(conn, asset.id)
+    if not raw_faces:
+        return [], "[]"
+
+    coord_w, coord_h = _thumb_dimensions(thumbs_dir, asset)
+    # Guard against boxes slightly exceeding fallback dimensions when thumbnail is absent.
+    max_x2 = max(f["bbox"][2] for f in raw_faces)
+    max_y2 = max(f["bbox"][3] for f in raw_faces)
+    if max_x2 > coord_w * 1.05 or max_y2 > coord_h * 1.05:
+        coord_w = max(coord_w, max_x2)
+        coord_h = max(coord_h, max_y2)
+
+    prepared: list[dict] = []
+    overlay_payload: list[dict] = []
+    for idx, f in enumerate(raw_faces, start=1):
+        color = _FACE_PALETTE[(idx - 1) % len(_FACE_PALETTE)]
+        x1, y1, x2, y2 = f["bbox"]
+        nx1 = round(max(0.0, min(1.0, x1 / coord_w)), 4)
+        ny1 = round(max(0.0, min(1.0, y1 / coord_h)), 4)
+        nx2 = round(max(0.0, min(1.0, x2 / coord_w)), 4)
+        ny2 = round(max(0.0, min(1.0, y2 / coord_h)), 4)
+
+        gender = f.get("gender")
+        gender_label = "Female" if gender == 0 else ("Male" if gender == 1 else None)
+        age = f.get("age")
+        age_rounded = round(float(age)) if age is not None else None
+
+        cluster_id = f.get("cluster_id")
+        cluster_label = f.get("cluster_label")
+        if cluster_id is not None and not cluster_label:
+            cluster_label = f"Person #{cluster_id}"
+
+        prepared.append(
+            {
+                "index": idx,
+                "color": color,
+                "bbox": [nx1, ny1, nx2, ny2],
+                "cluster_id": cluster_id,
+                "cluster_label": cluster_label,
+                "gender_label": gender_label,
+                "age": age_rounded,
+                "det_score": f.get("det_score"),
+                "quality": f.get("quality"),
+                "eyes_open": f.get("eyes_open"),
+                "smile": f.get("smile"),
+                "facing_camera": f.get("facing_camera"),
+                "sharpness": f.get("sharpness"),
+                "visible": f.get("visible"),
+                "has_attributes": any(
+                    f.get(k) is not None
+                    for k in (
+                        "age",
+                        "gender",
+                        "quality",
+                        "eyes_open",
+                        "smile",
+                        "facing_camera",
+                        "sharpness",
+                        "visible",
+                    )
+                ),
+            }
+        )
+        overlay_payload.append(
+            {
+                "index": idx,
+                "color": color,
+                "bbox": [nx1, ny1, nx2, ny2],
+            }
+        )
+
+    return prepared, json.dumps(overlay_payload, separators=(",", ":"))
 
 
 def _get_conn(request: Request) -> Generator[sqlite3.Connection, None, None]:
@@ -128,13 +258,123 @@ def _read_sidecar_json(photos_root: Path | None, asset: AssetRow) -> str | None:
         return None
 
 
-def _make_exif_serializable(value: object) -> object:
+# Windows XP* EXIF tags are stored as UTF-16-LE byte strings.
+_EXIF_UTF16LE_TAGS: frozenset[int] = frozenset(
+    {
+        0x9C9B,  # XPTitle
+        0x9C9C,  # XPComment
+        0x9C9D,  # XPAuthor
+        0x9C9E,  # XPKeywords
+        0x9C9F,  # XPSubject
+    }
+)
+_EXIF_USER_COMMENT_TAG: int = 0x9286
+_EXIF_PADDING_TAG: int = 0xEA1C
+_EXTRA_EXIF_TAG_NAMES: dict[int, str] = {
+    _EXIF_PADDING_TAG: "Padding",
+}
+
+
+def _decode_utf16_bytes(payload: bytes, *, default_endian: str = "le") -> str:
+    """Decode UTF-16 *payload*, auto-detecting BOM or byte order when absent."""
+    if not payload:
+        return ""
+    if payload.startswith((b"\xff\xfe", b"\xfe\xff")):
+        trimmed = payload[: len(payload) - (len(payload) % 2)]
+        return trimmed.decode("utf-16", errors="replace").rstrip("\x00")
+
+    even_len = len(payload) - (len(payload) % 2)
+    trimmed = payload[:even_len]
+    if not trimmed:
+        return ""
+
+    even_nuls = sum(1 for b in trimmed[0::2] if b == 0)
+    odd_nuls = sum(1 for b in trimmed[1::2] if b == 0)
+    if even_nuls > odd_nuls:
+        encoding = "utf-16-be"
+    elif odd_nuls > even_nuls:
+        encoding = "utf-16-le"
+    else:
+        encoding = "utf-16-be" if default_endian == "be" else "utf-16-le"
+    return trimmed.decode(encoding, errors="replace").rstrip("\x00")
+
+
+def _looks_like_utf16(data: bytes) -> str | None:
+    """Return ``'utf-16-le'`` / ``'utf-16-be'`` if *data* looks like unprefixed UTF-16."""
+    if len(data) < 4 or len(data) % 2 != 0:
+        return None
+    n_pairs = len(data) // 2
+    evens = data[0::2]
+    odds = data[1::2]
+    even_nuls = sum(1 for b in evens if b == 0)
+    odd_nuls = sum(1 for b in odds if b == 0)
+    even_print = sum(1 for b in evens if b in (9, 10, 13) or 32 <= b <= 126)
+    odd_print = sum(1 for b in odds if b in (9, 10, 13) or 32 <= b <= 126)
+    if odd_nuls >= n_pairs * 0.6 and even_print >= n_pairs * 0.5:
+        return "utf-16-le"
+    if even_nuls >= n_pairs * 0.6 and odd_print >= n_pairs * 0.5:
+        return "utf-16-be"
+    return None
+
+
+def _decode_exif_bytes(value: bytes, tag_id: int | None = None) -> str:
+    """Decode raw EXIF bytes into a readable string (UTF-16, UserComment, or summary)."""
+    if tag_id == _EXIF_PADDING_TAG:
+        return f"<{len(value)} bytes padding>"
+
+    if tag_id in _EXIF_UTF16LE_TAGS:
+        return _decode_utf16_bytes(value, default_endian="le")
+
+    if tag_id == _EXIF_USER_COMMENT_TAG and len(value) >= 8:
+        prefix = value[:8]
+        payload = value[8:]
+        if prefix == b"UNICODE\x00":
+            return _decode_utf16_bytes(payload, default_endian="be")
+        if prefix == b"ASCII\x00\x00\x00":
+            try:
+                return payload.decode("utf-8").rstrip("\x00")
+            except UnicodeDecodeError:
+                return payload.decode("latin-1").rstrip("\x00")
+        if prefix == b"JIS\x00\x00\x00\x00\x00":
+            try:
+                return payload.decode("shift_jis").rstrip("\x00")
+            except UnicodeDecodeError:
+                return payload.decode("utf-8", errors="replace").rstrip("\x00")
+        if prefix == b"\x00\x00\x00\x00\x00\x00\x00\x00":
+            return _decode_exif_bytes(payload, tag_id=None)
+
+    if value.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return _decode_utf16_bytes(value, default_endian="le")
+
+    utf16_enc = _looks_like_utf16(value)
+    if utf16_enc is not None:
+        return value.decode(utf16_enc, errors="replace").rstrip("\x00")
+
+    stripped = value.rstrip(b"\x00")
+    if not stripped:
+        return f"<{len(value)} bytes padding>" if len(value) >= 16 else ""
+
+    # Summarize opaque binary blobs (e.g. MakerNote, padding) instead of dumping NUL/control noise.
+    non_printable = sum(1 for b in stripped if b < 32 and b not in (9, 10, 13))
+    if len(value) >= 32 and (
+        non_printable / len(stripped) > 0.25 or len(stripped) < len(value) * 0.25
+    ):
+        return f"<{len(value)} bytes binary>"
+
+    try:
+        return stripped.decode("utf-8")
+    except UnicodeDecodeError:
+        return stripped.decode("latin-1")
+
+
+def _make_exif_serializable(value: Any, tag_id: int | None = None) -> Any:
     """Recursively convert a PIL EXIF value to a JSON-serialisable type."""
     if isinstance(value, bytes):
-        try:
-            return value.decode("utf-8")
-        except UnicodeDecodeError:
-            return value.decode("latin-1")
+        return _decode_exif_bytes(value, tag_id=tag_id)
+    if isinstance(value, str):
+        return value.rstrip("\x00")
+    if isinstance(value, (bool, int, float)):
+        return value
     if isinstance(value, (list, tuple)):
         return [_make_exif_serializable(v) for v in value]
     if isinstance(value, dict):
@@ -155,6 +395,9 @@ def _extract_exif_from_image(img: object) -> str | None:
     except ImportError:
         return None
 
+    def _tag_name(tid: int) -> str:
+        return ExifTags.TAGS.get(tid) or _EXTRA_EXIF_TAG_NAMES.get(tid) or f"Tag_{tid:#06x}"
+
     try:
         exif = img.getexif()  # type: ignore[union-attr]
         if not exif:
@@ -162,17 +405,14 @@ def _extract_exif_from_image(img: object) -> str | None:
 
         data: dict[str, object] = {}
         for tag_id, value in exif.items():
-            tag_name = ExifTags.TAGS.get(tag_id, f"Tag_{tag_id:#06x}")
-            data[tag_name] = _make_exif_serializable(value)
+            data[_tag_name(tag_id)] = _make_exif_serializable(value, tag_id=tag_id)
 
         try:
             exif_ifd = exif.get_ifd(ExifTags.IFD.Exif)
             if exif_ifd:
                 section: dict[str, object] = {}
                 for tag_id, value in exif_ifd.items():
-                    section[ExifTags.TAGS.get(tag_id, f"Tag_{tag_id:#06x}")] = (
-                        _make_exif_serializable(value)
-                    )
+                    section[_tag_name(tag_id)] = _make_exif_serializable(value, tag_id=tag_id)
                 data["ExifIFD"] = section
         except Exception:  # noqa: BLE001
             pass
@@ -183,7 +423,7 @@ def _extract_exif_from_image(img: object) -> str | None:
                 section = {}
                 for tag_id, value in gps_ifd.items():
                     section[ExifTags.GPSTAGS.get(tag_id, f"Tag_{tag_id:#06x}")] = (
-                        _make_exif_serializable(value)
+                        _make_exif_serializable(value, tag_id=tag_id)
                     )
                 data["GPSIFD"] = section
         except Exception:  # noqa: BLE001
@@ -348,7 +588,7 @@ def browse_assets(
     cursor_key: str | None = None,
     cursor_id: int | None = None,
     conn: sqlite3.Connection = Depends(_get_conn),  # noqa: B008
-) -> HTMLResponse:
+) -> Response:
     """Render the browse page with paginated asset thumbnails.
 
     Photos in folders on the excluded list (see ``/api/excluded-folders``) are
@@ -421,7 +661,7 @@ def browse_assets(
         (sort_by_3, min_score_3, max_score_3, sort_desc_3),
         (sort_by_4, min_score_4, max_score_4, sort_desc_4),
     ]
-    extra_criteria: list[tuple[str, str | None, str | None, bool]] = []
+    extra_criteria: list[tuple[str, float | None, float | None, bool]] = []
     # canonical forms for template use: (sort_by, min, max, descending)
     canonical_extra: list[tuple[str, float | None, float | None, bool]] = []
     for sb, mn, mx, sd in extra_raw:
@@ -675,9 +915,12 @@ def asset_detail(
     # Load pHash for the asset (used in both partial and full views).
     phash_row = get_phash(conn, asset_id)
     phash_hex: str | None = phash_row["phash_hex"] if phash_row else None
+    phash_lines = _format_phash_lines(phash_hex)
 
     place = get_asset_place(conn, asset_id)
     ocr_row = get_ocr_text(conn, asset_id)
+    thumbs_dir = getattr(request.app.state, "thumbs_dir", None)
+    faces, faces_json = _prepare_asset_faces(conn, asset, thumbs_dir)
 
     templates = request.app.state.templates
     ctx = {
@@ -689,6 +932,9 @@ def asset_detail(
         "sidecar_json": sidecar_json,
         "exif_data": exif_data,
         "phash_hex": phash_hex,
+        "phash_lines": phash_lines,
+        "faces": faces,
+        "faces_json": faces_json,
         "ocr": ocr_row,
         "excluded_folders": list_excluded_folders(conn),
     }
@@ -1100,12 +1346,17 @@ def get_clip_embedding(
     if len(blob) != expected_bytes:
         return JSONResponse({"values": None})
 
-    values = list(struct.unpack(f"{_DIM}f", blob))
-    vmin = min(values)
-    vmax = max(values)
+    raw_values = list(struct.unpack(f"{_DIM}f", blob))
+    vmin = min(raw_values)
+    vmax = max(raw_values)
     span = vmax - vmin
-    values = [(v - vmin) / span for v in values] if span > 0 else [0.5] * _DIM
-    return JSONResponse({"values": [round(v, 4) for v in values]})
+    norm_values = [(v - vmin) / span for v in raw_values] if span > 0 else [0.5] * _DIM
+    return JSONResponse(
+        {
+            "values": [round(v, 4) for v in norm_values],
+            "raw_values": [round(v, 5) for v in raw_values],
+        }
+    )
 
 
 @router.post("/api/upload/analyze")
@@ -1186,6 +1437,7 @@ async def analyze_uploaded_image(
         result["clip_embedding"] = (
             [round((v - vmin) / span, 4) for v in values] if span > 0 else [0.5] * EMBEDDING_DIM
         )
+        result["clip_embedding_raw"] = [round(float(v), 5) for v in values]
 
         # CLIP words: reuse the same vocab/user-tag machinery as get_clip_words
         vocab = _get_clip_vocab_matrix(request)

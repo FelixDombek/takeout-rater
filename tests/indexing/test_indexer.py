@@ -480,6 +480,61 @@ def test_slow_onnx_guard_ignores_warmup_batch() -> None:
     assert guard.observe(11.0, 128) is True
 
 
+def test_run_index_passes_shared_cache_and_batch_size_to_clip_onnx(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PIL import Image
+
+    import takeout_rater.config as cfg
+    from takeout_rater.indexing.run import run_index
+
+    photos_root = tmp_path / "photos"
+    album = photos_root / "Album"
+    album.mkdir(parents=True)
+    Image.new("RGB", (64, 64), color=(10, 20, 30)).save(album / "img.jpg")
+
+    db_root = tmp_path / "db"
+    conn = open_library_db(db_root)
+    monkeypatch.setattr(cfg, "_CONFIG_FILE", tmp_path / "app" / "config.json")
+
+    calls: list[tuple[Path, str, int]] = []
+
+    def _fake_get_clip_onnx_session(
+        cache_dir: Path, accelerator: str = "auto", max_batch_size: int = 128
+    ) -> None:
+        calls.append((cache_dir, accelerator, max_batch_size))
+        return None
+
+    class _FakeClipModel:
+        def encode_image(self, batch):  # type: ignore[no-untyped-def]
+            import torch
+
+            out = torch.zeros(batch.shape[0], 768)
+            out[:, 0] = 1.0
+            return out
+
+    monkeypatch.setattr("takeout_rater.scoring.scorers.clip_backbone.is_available", lambda: True)
+    monkeypatch.setattr(
+        "takeout_rater.scoring.scorers.clip_backbone.get_clip_model",
+        lambda: (_FakeClipModel(), lambda _img: None, None, "cpu"),
+    )
+    monkeypatch.setattr(
+        "takeout_rater.scoring.scorers.clip_backbone.get_clip_onnx_session",
+        _fake_get_clip_onnx_session,
+    )
+
+    run_index(
+        photos_root,
+        conn,
+        db_root=db_root,
+        clip_accelerator="tensorrt",
+        clip_batch_size=96,
+    )
+    conn.close()
+
+    assert calls == [(tmp_path / "app" / "cache" / "onnxruntime-clip", "tensorrt", 96)]
+
+
 def test_slow_onnx_guard_needs_consecutive_strikes() -> None:
     from takeout_rater.indexing.run import _SlowOnnxBatchGuard
 

@@ -1,38 +1,34 @@
 {#
-  Shared macro for the Scores / Text / JSON / EXIF / pHash / CLIP tab panel.
+  Shared macro for the Scores / Faces / Text / JSON / EXIF / CLIP tab panel.
 
-  Rendered with lb-* class names so lightbox.js can handle tab switching and
-  content rendering (pHash canvas, CLIP embedding canvas, CLIP words) in both
-  the full-page detail view and the lightbox panel.
+  Rendered with lb-* class names so lightbox.js, browse.html, and detail.html
+  can handle tab switching, face bounding-box overlays, CLIP embedding canvas,
+  and lazy CLIP words in both the full-page detail view and the lightbox panel.
 
   Parameters
   ----------
   scores       : list of score dicts (scorer_id, variant_id, metric_key, value)
   sidecar_json : str | None  – raw sidecar JSON
   exif_data    : str | None  – EXIF JSON
-  phash_hex    : str | None  – hex-encoded dhash (omits pHash tab when falsy)
-  asset_id     : int          – asset database ID
-  clip_job_url : str          – URL for the "run CLIP embed" link (default /clip)
-  ocr          : dict | None  – stored OCR row (text, n_lines, mean_score, …) or None
+  asset_id     : int         – asset database ID
+  clip_job_url : str         – URL for the "run CLIP embed" link (default /clip)
+  ocr          : dict | None – stored OCR row (text, n_lines, mean_score, …) or None
+  faces        : list | None – prepared per-face dicts (index, color, scores, …)
+  faces_json   : str         – compact JSON array for the bounding-box overlay
 #}
-{% macro info_tabs(scores, sidecar_json, exif_data, phash_hex, asset_id, clip_job_url='/clip', ocr=None) %}
+{% macro info_tabs(scores, sidecar_json, exif_data, asset_id, clip_job_url='/clip', ocr=None, faces=None, faces_json='[]') %}
 <div class="lb-info-tabs">
   <div class="lb-tab-bar" role="tablist">
     <button class="lb-tab-btn active" role="tab" aria-selected="true"
             data-tab="scores">Scores</button>
+    <button class="lb-tab-btn" role="tab" aria-selected="false"
+            data-tab="faces">Faces{% if faces %} ({{ faces | length }}){% endif %}</button>
     <button class="lb-tab-btn" role="tab" aria-selected="false"
             data-tab="ocr">Text</button>
     <button class="lb-tab-btn" role="tab" aria-selected="false"
             data-tab="json">JSON</button>
     <button class="lb-tab-btn" role="tab" aria-selected="false"
             data-tab="exif">EXIF</button>
-    {% if phash_hex %}
-    <button class="lb-tab-btn" role="tab" aria-selected="false"
-            data-tab="phash">pHash</button>
-    {% else %}
-    <button class="lb-tab-btn" role="tab" aria-selected="false"
-            data-tab="phash" style="display:none">pHash</button>
-    {% endif %}
     <button class="lb-tab-btn" role="tab" aria-selected="false"
             data-tab="clip">CLIP</button>
   </div>
@@ -50,6 +46,45 @@
     </table>
     {% else %}
     <p class="lb-empty-note">No scores recorded yet.</p>
+    {% endif %}
+  </div>
+
+  {# FACES tab #}
+  <div class="lb-tab-panel" data-panel="faces" data-faces="{{ faces_json }}">
+    {% if faces %}
+    <table class="lb-detail-table lb-faces-table">
+      {% for f in faces %}
+      <tr class="lb-face-row" data-face-index="{{ f.index }}">
+        <td class="lb-face-idx-cell" style="background:{{ f.color }};">{{ f.index }}</td>
+        <td class="lb-face-metrics-cell">
+          {% if f.cluster_id %}
+          <div class="lb-face-person"><a href="/faces/clusters/{{ f.cluster_id }}">{{ f.cluster_label }}</a></div>
+          {% endif %}
+          {% if f.gender_label or f.age is not none %}
+          <div class="lb-face-demo">
+            {%- if f.gender_label %}{{ f.gender_label }}{% endif -%}
+            {%- if f.gender_label and f.age is not none %} · {% endif -%}
+            {%- if f.age is not none %}~{{ f.age }} y{% endif -%}
+          </div>
+          {% endif %}
+          <div class="lb-face-scores">
+            {% if f.quality is not none %}<span class="lb-face-stat">Quality {{ "%.2f"|format(f.quality) }}</span>{% endif %}
+            {% if f.eyes_open is not none %}<span class="lb-face-stat">Eyes {{ "%.2f"|format(f.eyes_open) }}</span>{% endif %}
+            {% if f.smile is not none %}<span class="lb-face-stat">Smile {{ "%.2f"|format(f.smile) }}</span>{% endif %}
+            {% if f.facing_camera is not none %}<span class="lb-face-stat">Facing {{ "%.2f"|format(f.facing_camera) }}</span>{% endif %}
+            {% if f.sharpness is not none %}<span class="lb-face-stat">Sharp {{ "%.2f"|format(f.sharpness) }}</span>{% endif %}
+            {% if f.visible is not none %}<span class="lb-face-stat">Visible {{ "%.2f"|format(f.visible) }}</span>{% endif %}
+            {% if f.det_score is not none %}<span class="lb-face-stat">Det {{ "%.2f"|format(f.det_score) }}</span>{% endif %}
+          </div>
+          {% if not f.has_attributes %}
+          <div class="lb-face-hint">Run the <a href="/scoring">Face Quality</a> scorer for age, gender &amp; quality scores.</div>
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </table>
+    {% else %}
+    <p class="lb-empty-note">No faces recorded yet. Run <a href="/faces">Face Detection</a> or the <a href="/scoring">Face Quality</a> scorer.</p>
     {% endif %}
   </div>
 
@@ -81,29 +116,18 @@
   {# EXIF tab #}
   <div class="lb-tab-panel" data-panel="exif">
     {% if exif_data %}
-    <pre class="lb-sidecar-pre json-highlight">{{ exif_data }}</pre>
+    <pre class="lb-sidecar-pre lb-exif-pre json-highlight">{{ exif_data }}</pre>
     {% else %}
     <p class="lb-empty-note">No EXIF data available.</p>
     {% endif %}
   </div>
 
-  {# pHash tab — always in DOM; hidden via inline style when no hash is available #}
-  <div class="lb-tab-panel" data-panel="phash"{% if not phash_hex %} style="display:none"{% endif %}>
-    <div class="lb-phash-wrap">
-      <canvas class="lb-phash-canvas" width="64" height="64"
-              data-phash="{{ phash_hex or '' }}"
-              title="Difference hash (dhash16) – 16×16 grid. Bright = left neighbour brighter; dark = right neighbour brighter."></canvas>
-      <div class="lb-phash-hex">{{ phash_hex or '' }}</div>
-    </div>
-    <div class="lb-embed-wrap" data-asset-id="{{ asset_id }}" style="display:none">
-      <div class="lb-embed-label">CLIP embedding (32 × 24, grayscale)</div>
-      <canvas class="lb-embed-canvas" width="128" height="96"
-              title="CLIP image embedding – 768 values arranged as a 32×24 grid of 4×4 px cells, min-max normalised to grayscale."></canvas>
-    </div>
-  </div>
-
   {# CLIP tab #}
   <div class="lb-tab-panel" data-panel="clip" data-asset-id="{{ asset_id }}">
+    <div class="lb-embed-wrap" data-asset-id="{{ asset_id }}" style="display:none">
+      <div class="lb-embed-label">CLIP image embedding – 768 values arranged as a 32×24 grid of 4×4 px cells, min-max normalised to grayscale.</div>
+      <canvas class="lb-embed-canvas" width="128" height="96"></canvas>
+    </div>
     <p class="lb-empty-note lb-clip-loading" style="display:none">Loading…</p>
     <p class="lb-empty-note lb-clip-empty">Run the Embed job on the <a href="{{ clip_job_url }}">CLIP page</a> to generate CLIP tags.</p>
   </div>

@@ -145,7 +145,7 @@ def remove_tag(
 
 class _BuildMapRequest(BaseModel):
     clustering_method: Literal["kmeans", "hdbscan"] = "kmeans"
-    max_clusters: int = Field(24, ge=1, le=200)
+    max_clusters: int = Field(default=24, ge=1, le=200)
 
 
 @router.post("/api/clip/embedding-map/build", status_code=202)
@@ -201,7 +201,7 @@ def start_embedding_map_build(
             if _is_current():
                 app.state.clip_map_progress = progress
 
-            if same_photos:
+            if same_photos and previous is not None:
                 result = recluster_embedding_map(
                     previous, progress, body.clustering_method, body.max_clusters
                 )

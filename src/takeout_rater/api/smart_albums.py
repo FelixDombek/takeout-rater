@@ -37,9 +37,9 @@ _PAGE_SIZE = 100
 class SmartAlbumsBody(BaseModel):
     """Settings accepted by ``POST /api/jobs/smart_albums/start``."""
 
-    n_albums: int = Field(DEFAULT_PARAMS.n_albums, ge=2, le=300)
-    min_photos: int = Field(DEFAULT_PARAMS.min_photos, ge=1, le=10000)
-    terms_per_name: int = Field(DEFAULT_PARAMS.terms_per_name, ge=1, le=3)
+    n_albums: int = Field(default=DEFAULT_PARAMS.n_albums, ge=2, le=300)
+    min_photos: int = Field(default=DEFAULT_PARAMS.min_photos, ge=1, le=10000)
+    terms_per_name: int = Field(default=DEFAULT_PARAMS.terms_per_name, ge=1, le=3)
 
 
 @router.get("/smart-albums", response_class=HTMLResponse)
