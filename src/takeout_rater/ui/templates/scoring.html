@@ -750,6 +750,8 @@
     }
     if (cancelAll) {
       cancelAll.style.display = running ? '' : 'none';
+      cancelAll.disabled = running && cancelled;
+      cancelAll.textContent = (running && cancelled) ? 'Cancelling\u2026' : '\u2715 Cancel';
     }
 
     // Global progress bar and status (visible during any running phase)
@@ -761,8 +763,10 @@
       if (globalPb) globalPb.style.width = (pct !== null ? Math.min(100, pct) : 0) + '%';
       if (globalStatus) {
         globalStatus.style.display = '';
-        globalStatus.textContent = appendJobEtaToMessage(
-          data.message || 'Running\u2026', data.processed, data.total, _jobStats.score);
+        globalStatus.textContent = cancelled
+          ? (data.message || 'Cancelling\u2026')
+          : appendJobEtaToMessage(
+              data.message || 'Running\u2026', data.processed, data.total, _jobStats.score);
       }
     } else {
       if (globalPbWrap) globalPbWrap.className = 'progress-bar-wrap';
@@ -788,6 +792,8 @@
       btn.style.display = isThisScorer ? 'none' : '';
       if (cancelBtn) {
         cancelBtn.style.display = isThisScorer ? '' : 'none';
+        cancelBtn.disabled = isThisScorer && cancelled;
+        cancelBtn.textContent = (isThisScorer && cancelled) ? 'Cancelling\u2026' : '\u2715 Cancel';
       }
       if (badge) {
         badge.style.display = isThisScorer ? 'inline-block' : 'none';
@@ -808,8 +814,10 @@
 
       if (isThisScorer) {
         // Show progress for this scorer
-        var statusMsg = appendJobEtaToMessage(
-          data.message || 'Running\u2026', data.processed, data.total, _jobStats.score);
+        var statusMsg = cancelled
+          ? (data.message || 'Cancelling\u2026')
+          : appendJobEtaToMessage(
+              data.message || 'Running\u2026', data.processed, data.total, _jobStats.score);
         if (statusEl) { statusEl.textContent = statusMsg; statusEl.className = 'job-status info'; }
         if (pbWrap && pb) {
           pbWrap.className = 'progress-bar-wrap visible';
@@ -928,9 +936,27 @@
   };
 
   window.cancelScoring = function () {
+    var cancelAll = document.getElementById('btn-cancel-all');
+    if (cancelAll && cancelAll.style.display !== 'none') {
+      cancelAll.disabled = true;
+      cancelAll.textContent = 'Cancelling\u2026';
+    }
+    document.querySelectorAll('[id^="cancel-btn-"]').forEach(function (btn) {
+      if (btn.style.display !== 'none') {
+        btn.disabled = true;
+        btn.textContent = 'Cancelling\u2026';
+      }
+    });
+    var globalStatus = document.getElementById('global-running-status');
+    if (globalStatus && globalStatus.style.display !== 'none') {
+      globalStatus.textContent = 'Cancelling\u2026';
+    }
     fetch('/api/jobs/score/cancel', { method: 'POST' })
-      .then(function () { /* poller will pick up the state change */ })
-      .catch(function (err) { showError('Cancel failed: ' + err.message); });
+      .then(function () { pollStatus(); })
+      .catch(function (err) {
+        showError('Cancel failed: ' + err.message);
+        pollStatus();
+      });
   };
 
   function _startScoreJob(body) {

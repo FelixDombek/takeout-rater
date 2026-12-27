@@ -50,7 +50,9 @@ from takeout_rater.scoring.scorers.base import (
     BaseScorer,
     MetricSpec,
     ScorerSpec,
+    ScoringCancelled,
     VariantSpec,
+    check_scoring_cancelled,
 )
 
 logger = logging.getLogger(__name__)
@@ -322,6 +324,7 @@ class FaceQualityScorer(BaseScorer):
         height, width = image_bgr.shape[:2]
         results: list[FaceQuality] = []
         for face in self._app.get(image_bgr):
+            check_scoring_cancelled()
             landmarks = getattr(face, "landmark_2d_106", None)
             kps = getattr(face, "kps", None)
             if landmarks is None or kps is None:
@@ -359,12 +362,20 @@ class FaceQualityScorer(BaseScorer):
         self._last_batch_faces = []
         if not image_paths:
             return []
+        check_scoring_cancelled()
         self._ensure_loaded()
+        check_scoring_cancelled()
 
         results: list[dict[str, float]] = []
         batch_faces: list[list[FaceQuality] | None] = []
-        with ThreadPoolExecutor(max_workers=_DECODE_WORKERS) as pool:
-            for path, image in zip(image_paths, pool.map(_decode, image_paths), strict=True):
+        pool = ThreadPoolExecutor(max_workers=_DECODE_WORKERS)
+        cancelled = False
+        futures = [pool.submit(_decode, path) for path in image_paths]
+        try:
+            for path, fut in zip(image_paths, futures, strict=True):
+                check_scoring_cancelled()
+                image = fut.result()
+                check_scoring_cancelled()
                 if image is None:
                     logger.debug("Could not decode %s", path)
                     results.append({})
@@ -372,6 +383,8 @@ class FaceQualityScorer(BaseScorer):
                     continue
                 try:
                     faces = self.analyze_image(image)
+                except ScoringCancelled:
+                    raise
                 except Exception:  # noqa: BLE001
                     logger.warning("Face quality analysis failed for %s", path, exc_info=True)
                     results.append({})
@@ -379,6 +392,13 @@ class FaceQualityScorer(BaseScorer):
                     continue
                 batch_faces.append(faces)
                 results.append(aggregate_faces(faces))
+        except ScoringCancelled:
+            cancelled = True
+            for fut in futures:
+                fut.cancel()
+            raise
+        finally:
+            pool.shutdown(wait=not cancelled, cancel_futures=cancelled)
         self._last_batch_faces = batch_faces
         return results
 

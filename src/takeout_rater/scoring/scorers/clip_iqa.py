@@ -22,6 +22,7 @@ from takeout_rater.scoring.scorers.base import (
     ScorerSpec,
     VariantSpec,
     _run_pipelined_batches,
+    check_scoring_cancelled,
 )
 from takeout_rater.scoring.shared_decode import open_rgb
 
@@ -218,6 +219,7 @@ class CLIPIQAScorer(BaseScorer):
         text_features = self._text_features
         results: list[dict[str, float]] = []
         for start in range(0, len(embeddings), _EMBEDDING_BATCH_SIZE):
+            check_scoring_cancelled()
             chunk = torch.as_tensor(embeddings[start : start + _EMBEDDING_BATCH_SIZE])
             with torch.no_grad():
                 feats = chunk.to(device=self._device, dtype=text_features.dtype)
@@ -270,6 +272,7 @@ class CLIPIQAScorer(BaseScorer):
             tensors: list[Any] = []
             failed: set[int] = set()
             for i, path in enumerate(chunk):
+                check_scoring_cancelled()
                 try:
                     img = open_rgb(path)
                     tensors.append(self._preprocess(img))
@@ -303,6 +306,7 @@ class CLIPIQAScorer(BaseScorer):
                 except RuntimeError:
                     # Fallback: score each valid image individually (e.g. VRAM OOM)
                     for _j, idx in enumerate(valid_indices):
+                        check_scoring_cancelled()
                         path = chunk[idx]
                         try:
                             img = open_rgb(path)

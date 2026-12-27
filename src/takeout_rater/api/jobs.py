@@ -822,7 +822,8 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
                 def _cb(scored: int, total: int, _label: str = _pass_label) -> None:
                     progress.processed = scored
                     progress.total = total
-                    progress.message = f"Scoring {_label}… {scored}\u202f/\u202f{total}"
+                    if not progress.cancel_event.is_set():
+                        progress.message = f"Scoring {_label}… {scored}\u202f/\u202f{total}"
 
                 def _diag_cb(diagnostics: dict[str, object], _done: int = completed) -> None:
                     progress.diagnostics.update(diagnostics)
@@ -835,7 +836,11 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
                 scorers = []
                 try:
                     for sid, vid, _name in group:
+                        if progress.cancel_event.is_set():
+                            break
                         scorers.append(cls_by_id[sid].create(variant_id=vid))
+                    if progress.cancel_event.is_set():
+                        break
                     run_scorer_group(
                         worker_conn,
                         scorers,
@@ -904,14 +909,16 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
 def cancel_score_job(request: Request) -> JSONResponse:
     """Request cancellation of the currently running score job.
 
-    Sets the cancel event on the running job so the worker exits after the
-    current batch completes.  Returns ``404`` if no score job is running.
+    Sets the cancel event on the running job so the worker exits promptly
+    between chunks/images instead of waiting for the full batch.  Returns
+    ``404`` if no score job is running.
     """
     jobs = _get_jobs(request.app)
     p = jobs.get("score")
     if p is None or not p.running:
         raise HTTPException(status_code=404, detail="No score job is currently running.")
     p.cancel_event.set()
+    p.message = "Cancelling…"
     return JSONResponse({"status": "cancelling"})
 
 

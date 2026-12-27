@@ -29,7 +29,12 @@ from takeout_rater.db.queries import (
     upsert_asset_scores,
 )
 from takeout_rater.indexing.thumbnailer import thumb_path_for_id
-from takeout_rater.scoring.scorers.base import BaseScorer, LibraryScorer
+from takeout_rater.scoring.scorers.base import (
+    BaseScorer,
+    LibraryScorer,
+    ScoringCancelled,
+    scoring_cancel_scope,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -75,6 +80,8 @@ def _score_batch_with_context(
     """
     try:
         return scorer.score_batch(paths)
+    except ScoringCancelled:
+        raise
     except Exception as exc:  # noqa: BLE001
         # Build a compact asset list for the error message.
         _MAX_SHOWN = 3
@@ -134,6 +141,8 @@ def _score_pairs(
         matrix = blobs_to_matrix([embeddings[pairs[i][0]] for i in emb_idx], dim=_CLIP_DIM)
         try:
             emb_scores = scorer.score_clip_embeddings(matrix)
+        except ScoringCancelled:
+            raise
         except Exception as exc:  # noqa: BLE001
             _logger.error(
                 "Scorer %r (variant %r) failed on %d stored CLIP embedding(s): %s",
@@ -198,6 +207,9 @@ def _run_library_scorer(
     rows = [(aid, key, value) for aid, metrics in results for key, value in metrics.items()]
     write_start = time.perf_counter()
     for start in range(0, len(rows), 10_000):
+        if cancel_check is not None and cancel_check():
+            emit_diagnostics()
+            return 0
         upsert_asset_scores(
             conn,
             spec.scorer_id,
@@ -377,62 +389,73 @@ def run_scorer(
         _emit_diagnostics()
 
         id_cur = conn.execute("SELECT id FROM assets ORDER BY id")
-        while True:
-            if cancel_check is not None and cancel_check():
-                break
-            id_rows = id_cur.fetchmany(batch_size)
-            if not id_rows:
-                break
+        with scoring_cancel_scope(cancel_check):
+            while True:
+                if cancel_check is not None and cancel_check():
+                    break
+                id_rows = id_cur.fetchmany(batch_size)
+                if not id_rows:
+                    break
 
-            batch_ids = [int(r[0]) for r in id_rows]
+                batch_ids = [int(r[0]) for r in id_rows]
 
-            valid_pairs: list[tuple[int, Path]] = []
-            path_start = time.perf_counter()
-            for aid in batch_ids:
-                thumb = thumb_path_for_id(thumbs_dir, aid)
-                exists_start = time.perf_counter()
-                if thumb.exists():
-                    _diag_add("score_thumbnail_exists_seconds", time.perf_counter() - exists_start)
-                    valid_pairs.append((aid, thumb))
-                else:
-                    _diag_add("score_thumbnail_exists_seconds", time.perf_counter() - exists_start)
-                    _diag_inc("score_thumbnails_missing")
-            _diag_add("score_path_build_seconds", time.perf_counter() - path_start)
-            _diag_inc("score_assets_seen", len(batch_ids))
-            _diag_inc("score_assets_with_thumbnails", len(valid_pairs))
+                valid_pairs: list[tuple[int, Path]] = []
+                path_start = time.perf_counter()
+                for aid in batch_ids:
+                    thumb = thumb_path_for_id(thumbs_dir, aid)
+                    exists_start = time.perf_counter()
+                    if thumb.exists():
+                        _diag_add(
+                            "score_thumbnail_exists_seconds", time.perf_counter() - exists_start
+                        )
+                        valid_pairs.append((aid, thumb))
+                    else:
+                        _diag_add(
+                            "score_thumbnail_exists_seconds", time.perf_counter() - exists_start
+                        )
+                        _diag_inc("score_thumbnails_missing")
+                _diag_add("score_path_build_seconds", time.perf_counter() - path_start)
+                _diag_inc("score_assets_seen", len(batch_ids))
+                _diag_inc("score_assets_with_thumbnails", len(valid_pairs))
 
-            if valid_pairs:
-                batch_start = time.perf_counter()
-                score_dicts, from_embeddings = _score_pairs(
-                    conn, scorer, valid_pairs, scorer_id, variant_id
-                )
-                _diag_add("score_batch_seconds", time.perf_counter() - batch_start)
-                _diag_inc("score_from_clip_embeddings", from_embeddings)
-                _diag_inc("score_batches")
+                if cancel_check is not None and cancel_check():
+                    break
 
-                rows: list[tuple[int, str, float]] = []
-                for (aid, _), score_dict in zip(valid_pairs, score_dicts, strict=True):
-                    for metric_key, value in score_dict.items():
-                        rows.append((aid, metric_key, value))
+                if valid_pairs:
+                    batch_start = time.perf_counter()
+                    try:
+                        score_dicts, from_embeddings = _score_pairs(
+                            conn, scorer, valid_pairs, scorer_id, variant_id
+                        )
+                    except ScoringCancelled:
+                        break
+                    _diag_add("score_batch_seconds", time.perf_counter() - batch_start)
+                    _diag_inc("score_from_clip_embeddings", from_embeddings)
+                    _diag_inc("score_batches")
 
-                if rows:
-                    write_start = time.perf_counter()
-                    upsert_asset_scores(
-                        conn,
-                        scorer_id,
-                        variant_id,
-                        rows,
-                        scorer_version=scorer_version,
-                    )
-                    _diag_add("score_db_write_seconds", time.perf_counter() - write_start)
-                    _diag_inc("score_rows_written", len(rows))
-                    _diag_inc("score_metrics_written", sum(len(score) for score in score_dicts))
-                _persist_scorer_extras(conn, scorer, [aid for aid, _ in valid_pairs])
+                    rows: list[tuple[int, str, float]] = []
+                    for (aid, _), score_dict in zip(valid_pairs, score_dicts, strict=True):
+                        for metric_key, value in score_dict.items():
+                            rows.append((aid, metric_key, value))
 
-            scored += len(batch_ids)
-            _emit_diagnostics()
-            if on_progress is not None:
-                on_progress(scored, total)
+                    if rows:
+                        write_start = time.perf_counter()
+                        upsert_asset_scores(
+                            conn,
+                            scorer_id,
+                            variant_id,
+                            rows,
+                            scorer_version=scorer_version,
+                        )
+                        _diag_add("score_db_write_seconds", time.perf_counter() - write_start)
+                        _diag_inc("score_rows_written", len(rows))
+                        _diag_inc("score_metrics_written", sum(len(score) for score in score_dicts))
+                    _persist_scorer_extras(conn, scorer, [aid for aid, _ in valid_pairs])
+
+                scored += len(batch_ids)
+                _emit_diagnostics()
+                if on_progress is not None:
+                    on_progress(scored, total)
 
     else:
         assert asset_ids is not None
@@ -440,59 +463,70 @@ def run_scorer(
         diagnostics["score_assets_total"] = total
         _emit_diagnostics()
 
-        for batch_start in range(0, total, batch_size):
-            if cancel_check is not None and cancel_check():
-                break
-            batch_ids = asset_ids[batch_start : batch_start + batch_size]
+        with scoring_cancel_scope(cancel_check):
+            for batch_start in range(0, total, batch_size):
+                if cancel_check is not None and cancel_check():
+                    break
+                batch_ids = asset_ids[batch_start : batch_start + batch_size]
 
-            # Build (asset_id, thumb_path) pairs, skipping missing thumbnails
-            valid_pairs = []
-            path_start = time.perf_counter()
-            for aid in batch_ids:
-                thumb = thumb_path_for_id(thumbs_dir, aid)
-                exists_start = time.perf_counter()
-                if thumb.exists():
-                    _diag_add("score_thumbnail_exists_seconds", time.perf_counter() - exists_start)
-                    valid_pairs.append((aid, thumb))
-                else:
-                    _diag_add("score_thumbnail_exists_seconds", time.perf_counter() - exists_start)
-                    _diag_inc("score_thumbnails_missing")
-            _diag_add("score_path_build_seconds", time.perf_counter() - path_start)
-            _diag_inc("score_assets_seen", len(batch_ids))
-            _diag_inc("score_assets_with_thumbnails", len(valid_pairs))
+                # Build (asset_id, thumb_path) pairs, skipping missing thumbnails
+                valid_pairs = []
+                path_start = time.perf_counter()
+                for aid in batch_ids:
+                    thumb = thumb_path_for_id(thumbs_dir, aid)
+                    exists_start = time.perf_counter()
+                    if thumb.exists():
+                        _diag_add(
+                            "score_thumbnail_exists_seconds", time.perf_counter() - exists_start
+                        )
+                        valid_pairs.append((aid, thumb))
+                    else:
+                        _diag_add(
+                            "score_thumbnail_exists_seconds", time.perf_counter() - exists_start
+                        )
+                        _diag_inc("score_thumbnails_missing")
+                _diag_add("score_path_build_seconds", time.perf_counter() - path_start)
+                _diag_inc("score_assets_seen", len(batch_ids))
+                _diag_inc("score_assets_with_thumbnails", len(valid_pairs))
 
-            if valid_pairs:
-                score_start = time.perf_counter()
-                score_dicts, from_embeddings = _score_pairs(
-                    conn, scorer, valid_pairs, scorer_id, variant_id
-                )
-                _diag_add("score_batch_seconds", time.perf_counter() - score_start)
-                _diag_inc("score_from_clip_embeddings", from_embeddings)
-                _diag_inc("score_batches")
+                if cancel_check is not None and cancel_check():
+                    break
 
-                rows = []
-                for (aid, _), score_dict in zip(valid_pairs, score_dicts, strict=True):
-                    for metric_key, value in score_dict.items():
-                        rows.append((aid, metric_key, value))
+                if valid_pairs:
+                    score_start = time.perf_counter()
+                    try:
+                        score_dicts, from_embeddings = _score_pairs(
+                            conn, scorer, valid_pairs, scorer_id, variant_id
+                        )
+                    except ScoringCancelled:
+                        break
+                    _diag_add("score_batch_seconds", time.perf_counter() - score_start)
+                    _diag_inc("score_from_clip_embeddings", from_embeddings)
+                    _diag_inc("score_batches")
 
-                if rows:
-                    write_start = time.perf_counter()
-                    upsert_asset_scores(
-                        conn,
-                        scorer_id,
-                        variant_id,
-                        rows,
-                        scorer_version=scorer_version,
-                    )
-                    _diag_add("score_db_write_seconds", time.perf_counter() - write_start)
-                    _diag_inc("score_rows_written", len(rows))
-                    _diag_inc("score_metrics_written", sum(len(score) for score in score_dicts))
-                _persist_scorer_extras(conn, scorer, [aid for aid, _ in valid_pairs])
+                    rows = []
+                    for (aid, _), score_dict in zip(valid_pairs, score_dicts, strict=True):
+                        for metric_key, value in score_dict.items():
+                            rows.append((aid, metric_key, value))
 
-            scored += len(batch_ids)
-            _emit_diagnostics()
-            if on_progress is not None:
-                on_progress(scored, total)
+                    if rows:
+                        write_start = time.perf_counter()
+                        upsert_asset_scores(
+                            conn,
+                            scorer_id,
+                            variant_id,
+                            rows,
+                            scorer_version=scorer_version,
+                        )
+                        _diag_add("score_db_write_seconds", time.perf_counter() - write_start)
+                        _diag_inc("score_rows_written", len(rows))
+                        _diag_inc("score_metrics_written", sum(len(score) for score in score_dicts))
+                    _persist_scorer_extras(conn, scorer, [aid for aid, _ in valid_pairs])
+
+                scored += len(batch_ids)
+                _emit_diagnostics()
+                if on_progress is not None:
+                    on_progress(scored, total)
 
     return scored
 
@@ -644,7 +678,9 @@ def plan_scorer_groups[T](
     return [[items[i] for i in g] for g in ordered]
 
 
-def _decode_or_none(path: Path) -> Any:
+def _decode_or_none(path: Path, cancel_check: Callable[[], bool] | None = None) -> Any:
+    if cancel_check is not None and cancel_check():
+        return None
     from takeout_rater.scoring.shared_decode import decode_rgb
 
     try:
@@ -852,67 +888,101 @@ def run_scorer_group(
                 if s.consumes_clip_embeddings and len(embeddings.get(aid, b"")) == _CLIP_BLOB_BYTES:
                     continue
                 to_decode[str(path)] = path
-        futures = {key: pool.submit(_decode_or_none, path) for key, path in to_decode.items()}
+        futures = {
+            key: pool.submit(_decode_or_none, path, cancel_check) for key, path in to_decode.items()
+        }
         return per_scorer, embeddings, futures, len(thumbs)
 
     batches = [union[i : i + batch_size] for i in range(0, total, batch_size)]
     processed = 0
+    cancelled = False
     pool = ThreadPoolExecutor(max_workers=_decode_workers(), thread_name_prefix="score-decode")
+    planned: (
+        tuple[list[list[tuple[int, Path]]], dict[int, bytes], dict[str, Future[Any]], int] | None
+    ) = None
     try:
-        planned = _plan(batches[0], pool)
-        for b_idx, batch_ids in enumerate(batches):
-            if cancel_check is not None and cancel_check():
-                break
-            per_scorer, embeddings, futures, n_thumbs = planned
-            # Queue the next batch's decodes before scoring this one.
-            planned = _plan(batches[b_idx + 1], pool) if b_idx + 1 < len(batches) else planned
+        with scoring_cancel_scope(cancel_check):
+            planned = _plan(batches[0], pool)
+            for b_idx, batch_ids in enumerate(batches):
+                if cancel_check is not None and cancel_check():
+                    cancelled = True
+                    break
+                per_scorer, embeddings, futures, n_thumbs = planned
+                # Queue the next batch's decodes before scoring this one.
+                if b_idx + 1 < len(batches) and not (cancel_check is not None and cancel_check()):
+                    planned = _plan(batches[b_idx + 1], pool)
+                else:
+                    planned = None
 
-            wait_start = time.perf_counter()
-            images = {key: fut.result() for key, fut in futures.items()}
-            images = {key: img for key, img in images.items() if img is not None}
-            _add("score_decode_wait_seconds", time.perf_counter() - wait_start)
-            _add("score_shared_decodes", len(images))
+                wait_start = time.perf_counter()
+                images: dict[str, Any] = {}
+                for key, fut in futures.items():
+                    if cancel_check is not None and cancel_check():
+                        cancelled = True
+                        break
+                    img = fut.result()
+                    if img is not None:
+                        images[key] = img
+                if cancelled:
+                    for fut in futures.values():
+                        fut.cancel()
+                    break
+                _add("score_decode_wait_seconds", time.perf_counter() - wait_start)
+                _add("score_shared_decodes", len(images))
 
-            with shared_images(images):
-                for scorer, key, pairs in zip(scorers, keys, per_scorer, strict=True):
-                    if not pairs:
-                        continue
-                    sid, vid = key
-                    score_start = time.perf_counter()
-                    score_dicts, from_emb = _score_pairs(
-                        conn, scorer, pairs, sid, vid, embeddings=embeddings
-                    )
-                    _add("score_batch_seconds", time.perf_counter() - score_start)
-                    _add("score_from_clip_embeddings", from_emb)
-                    if several_gpu_models:
-                        # Hand cached activation memory back before the next
-                        # model (ONNX Runtime cannot use torch's cache).
-                        _release_cuda_cache()
+                with shared_images(images):
+                    for scorer, key, pairs in zip(scorers, keys, per_scorer, strict=True):
+                        if cancel_check is not None and cancel_check():
+                            cancelled = True
+                            break
+                        if not pairs:
+                            continue
+                        sid, vid = key
+                        score_start = time.perf_counter()
+                        try:
+                            score_dicts, from_emb = _score_pairs(
+                                conn, scorer, pairs, sid, vid, embeddings=embeddings
+                            )
+                        except ScoringCancelled:
+                            cancelled = True
+                            break
+                        _add("score_batch_seconds", time.perf_counter() - score_start)
+                        _add("score_from_clip_embeddings", from_emb)
+                        if several_gpu_models:
+                            # Hand cached activation memory back before the next
+                            # model (ONNX Runtime cannot use torch's cache).
+                            _release_cuda_cache()
 
-                    rows = [
-                        (aid, metric_key, value)
-                        for (aid, _), score in zip(pairs, score_dicts, strict=True)
-                        for metric_key, value in score.items()
-                    ]
-                    if rows:
-                        write_start = time.perf_counter()
-                        upsert_asset_scores(
-                            conn, sid, vid, rows, scorer_version=scorer.spec().version
-                        )
-                        _add("score_db_write_seconds", time.perf_counter() - write_start)
-                        _add("score_rows_written", len(rows))
-                        _add("score_metrics_written", sum(len(d) for d in score_dicts))
-                    _persist_scorer_extras(conn, scorer, [aid for aid, _ in pairs])
-                    counts[key] += len(pairs)
-            del images
+                        rows = [
+                            (aid, metric_key, value)
+                            for (aid, _), score in zip(pairs, score_dicts, strict=True)
+                            for metric_key, value in score.items()
+                        ]
+                        if rows:
+                            write_start = time.perf_counter()
+                            upsert_asset_scores(
+                                conn, sid, vid, rows, scorer_version=scorer.spec().version
+                            )
+                            _add("score_db_write_seconds", time.perf_counter() - write_start)
+                            _add("score_rows_written", len(rows))
+                            _add("score_metrics_written", sum(len(d) for d in score_dicts))
+                        _persist_scorer_extras(conn, scorer, [aid for aid, _ in pairs])
+                        counts[key] += len(pairs)
+                del images
+                if cancelled:
+                    _emit()
+                    break
 
-            processed += len(batch_ids)
-            _add("score_batches", 1)
-            _add("score_assets_seen", len(batch_ids))
-            _add("score_assets_with_thumbnails", n_thumbs)
-            _emit()
-            if on_progress is not None:
-                on_progress(processed, total)
+                processed += len(batch_ids)
+                _add("score_batches", 1)
+                _add("score_assets_seen", len(batch_ids))
+                _add("score_assets_with_thumbnails", n_thumbs)
+                _emit()
+                if on_progress is not None:
+                    on_progress(processed, total)
     finally:
-        pool.shutdown(wait=True, cancel_futures=True)
+        if cancelled and planned is not None:
+            for fut in planned[2].values():
+                fut.cancel()
+        pool.shutdown(wait=not cancelled, cancel_futures=True)
     return counts

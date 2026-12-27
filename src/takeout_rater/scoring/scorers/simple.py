@@ -14,7 +14,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from takeout_rater.scoring.scorers.base import BaseScorer, MetricSpec, ScorerSpec, VariantSpec
+from takeout_rater.scoring.scorers.base import (
+    BaseScorer,
+    MetricSpec,
+    ScorerSpec,
+    VariantSpec,
+    check_scoring_cancelled,
+)
 from takeout_rater.scoring.shared_decode import open_rgb
 
 # ---------------------------------------------------------------------------
@@ -179,6 +185,7 @@ class SimpleScorer(BaseScorer):
 
         results: list[dict[str, float]] = []
         for path in image_paths:
+            check_scoring_cancelled()
             try:
                 img = open_rgb(path).convert("L")
                 edges = img.filter(ImageFilter.FIND_EDGES)
@@ -196,6 +203,7 @@ class SimpleScorer(BaseScorer):
 
         results: list[dict[str, float]] = []
         for path in image_paths:
+            check_scoring_cancelled()
             try:
                 img = open_rgb(path).convert("L")
                 stat = ImageStat.Stat(img)
@@ -215,6 +223,7 @@ class SimpleScorer(BaseScorer):
 
         results: list[dict[str, float]] = []
         for path in image_paths:
+            check_scoring_cancelled()
             try:
                 img = open_rgb(path).convert("L")
                 blurred = img.filter(ImageFilter.GaussianBlur(radius=1))

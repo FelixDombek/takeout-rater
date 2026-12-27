@@ -21,7 +21,16 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from takeout_rater.scoring.scorers.base import BaseScorer, MetricSpec, ScorerSpec, VariantSpec
+from takeout_rater.scoring.scorers.base import (
+    BaseScorer,
+    MetricSpec,
+    ScorerSpec,
+    ScoringCancelled,
+    VariantSpec,
+    _current_cancel_check,
+    check_scoring_cancelled,
+    scoring_cancel_scope,
+)
 from takeout_rater.scoring.shared_decode import open_rgb
 
 if TYPE_CHECKING:
@@ -323,6 +332,7 @@ class AestheticScorer(BaseScorer):
         tensors: list[Any] = []
         failed: set[int] = set()
         for i, path in enumerate(chunk):
+            check_scoring_cancelled()
             try:
                 img = open_rgb(path)
                 tensors.append(self._preprocess(img))
@@ -353,6 +363,7 @@ class AestheticScorer(BaseScorer):
         self._ensure_mlp()
         results: list[dict[str, float]] = []
         for start in range(0, len(embeddings), _EMBEDDING_BATCH_SIZE):
+            check_scoring_cancelled()
             chunk = torch.as_tensor(embeddings[start : start + _EMBEDDING_BATCH_SIZE])
             with torch.no_grad():
                 raw_scores = self._mlp(chunk.float().to(self._device)).reshape(-1).tolist()
@@ -406,26 +417,45 @@ class AestheticScorer(BaseScorer):
         # Use a cancel event so the background thread exits cleanly if the
         # main thread raises before draining the queue.
         cancel = threading.Event()
+        outer_cancel_check = _current_cancel_check()
+
+        def _is_cancelled() -> bool:
+            return cancel.is_set() or (outer_cancel_check is not None and outer_cancel_check())
+
         prefetch_queue: queue.Queue[tuple[Any, set[int], list[Path]] | None] = queue.Queue(
             maxsize=_PREFETCH_BATCHES
         )
 
         def _producer() -> None:
             try:
-                for chunk in chunks:
-                    if cancel.is_set():
-                        return
-                    tensor, failed = self._preprocess_batch(chunk)
-                    # Block on a full queue, but bail out if cancelled.
-                    while True:
+                with scoring_cancel_scope(_is_cancelled):
+                    for chunk in chunks:
+                        if _is_cancelled():
+                            return
                         try:
-                            prefetch_queue.put((tensor, failed, chunk), timeout=0.1)
-                            break
-                        except queue.Full:
-                            if cancel.is_set():
+                            tensor, failed = self._preprocess_batch(chunk)
+                        except ScoringCancelled:
+                            return
+                        # Block on a full queue, but bail out if cancelled.
+                        while True:
+                            if _is_cancelled():
                                 return
+                            try:
+                                prefetch_queue.put((tensor, failed, chunk), timeout=0.1)
+                                break
+                            except queue.Full:
+                                if _is_cancelled():
+                                    return
             finally:
-                prefetch_queue.put(None)  # sentinel — always placed so consumer unblocks
+                while True:
+                    try:
+                        prefetch_queue.put(
+                            None, timeout=0.1
+                        )  # sentinel — always placed so consumer unblocks
+                        break
+                    except queue.Full:
+                        if cancel.is_set():
+                            return
 
         producer = threading.Thread(target=_producer, daemon=True)
         producer.start()
@@ -433,9 +463,16 @@ class AestheticScorer(BaseScorer):
         results: list[dict[str, float]] = []
         try:
             while True:
-                item = prefetch_queue.get()
+                if _is_cancelled():
+                    raise ScoringCancelled
+                try:
+                    item = prefetch_queue.get(timeout=0.1)
+                except queue.Empty:
+                    continue
                 if item is None:
                     break
+                if _is_cancelled():
+                    raise ScoringCancelled
                 tensor, failed, chunk = item
 
                 # All-failed shortcut — no forward pass needed.
@@ -459,6 +496,7 @@ class AestheticScorer(BaseScorer):
                 except RuntimeError:
                     # Fallback: score each image individually (e.g. on VRAM OOM).
                     for i, path in enumerate(chunk):
+                        check_scoring_cancelled()
                         if i in failed:
                             results.append({"aesthetic": 0.0})
                             continue
@@ -473,7 +511,9 @@ class AestheticScorer(BaseScorer):
                         except (OSError, ValueError, RuntimeError):
                             score = 0.0
                         results.append({"aesthetic": score})
-        except Exception:
+            if _is_cancelled():
+                raise ScoringCancelled
+        except BaseException:
             cancel.set()
             # Drain the queue so the producer thread isn't blocked on a put(),
             # allowing it to observe the cancel event and exit promptly.

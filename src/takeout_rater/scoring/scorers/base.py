@@ -2,13 +2,52 @@
 
 from __future__ import annotations
 
+import contextlib
 import queue
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+
+class ScoringCancelled(Exception):
+    """Raised internally when a scoring run is cancelled mid-batch."""
+
+
+_cancel_local = threading.local()
+
+
+@contextlib.contextmanager
+def scoring_cancel_scope(cancel_check: Callable[[], bool] | None) -> Iterator[None]:
+    """Bind *cancel_check* to the current thread for mid-batch cancellation."""
+    previous = getattr(_cancel_local, "cancel_check", None)
+    _cancel_local.cancel_check = cancel_check
+    try:
+        yield
+    finally:
+        if previous is None:
+            with contextlib.suppress(AttributeError):
+                del _cancel_local.cancel_check
+        else:
+            _cancel_local.cancel_check = previous
+
+
+def _current_cancel_check() -> Callable[[], bool] | None:
+    return getattr(_cancel_local, "cancel_check", None)
+
+
+def is_scoring_cancelled() -> bool:
+    """Return ``True`` if the active scoring job on this thread was cancelled."""
+    check = _current_cancel_check()
+    return bool(check is not None and check())
+
+
+def check_scoring_cancelled() -> None:
+    """Raise :exc:`ScoringCancelled` if the active scoring job was cancelled."""
+    if is_scoring_cancelled():
+        raise ScoringCancelled
 
 
 @dataclass(frozen=True)
@@ -154,23 +193,40 @@ def _run_pipelined_batches(
         Concatenated list of score dicts for all chunks, in input order.
     """
     cancel = threading.Event()
+    outer_cancel_check = _current_cancel_check()
+
+    def _is_cancelled() -> bool:
+        return cancel.is_set() or (outer_cancel_check is not None and outer_cancel_check())
+
     q: queue.Queue[tuple[Any, set[int], list[Path]] | None] = queue.Queue(maxsize=prefetch)
 
     def _producer() -> None:
         try:
-            for chunk in chunks:
-                if cancel.is_set():
-                    return
-                preprocessed, failed = preprocess_fn(chunk)
-                while True:
+            with scoring_cancel_scope(_is_cancelled):
+                for chunk in chunks:
+                    if _is_cancelled():
+                        return
                     try:
-                        q.put((preprocessed, failed, chunk), timeout=0.1)
-                        break
-                    except queue.Full:
-                        if cancel.is_set():
+                        preprocessed, failed = preprocess_fn(chunk)
+                    except ScoringCancelled:
+                        return
+                    while True:
+                        if _is_cancelled():
                             return
+                        try:
+                            q.put((preprocessed, failed, chunk), timeout=0.1)
+                            break
+                        except queue.Full:
+                            if _is_cancelled():
+                                return
         finally:
-            q.put(None)  # sentinel — always placed so the consumer unblocks
+            while True:
+                try:
+                    q.put(None, timeout=0.1)  # sentinel — always placed so consumer unblocks
+                    break
+                except queue.Full:
+                    if cancel.is_set():
+                        return
 
     producer = threading.Thread(target=_producer, daemon=True)
     producer.start()
@@ -178,12 +234,21 @@ def _run_pipelined_batches(
     results: list[dict[str, float]] = []
     try:
         while True:
-            item = q.get()
+            if _is_cancelled():
+                raise ScoringCancelled
+            try:
+                item = q.get(timeout=0.1)
+            except queue.Empty:
+                continue
             if item is None:
                 break
+            if _is_cancelled():
+                raise ScoringCancelled
             preprocessed, failed, chunk = item
             results.extend(infer_fn(preprocessed, failed, chunk))
-    except Exception:
+        if _is_cancelled():
+            raise ScoringCancelled
+    except BaseException:
         cancel.set()
         # Drain the queue so the producer is not blocked on a full put() and
         # can observe the cancel event and exit promptly.
