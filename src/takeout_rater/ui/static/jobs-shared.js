@@ -44,7 +44,7 @@
     if (!stats || total <= 0) return msg;
     var elapsed = (Date.now() - stats.startTime) / 1000;
     var done = processed - stats.startProcessed;
-    if (elapsed >= 1 && done > 0) {
+    if (elapsed >= 0.5 && done > 0) {
       var rate = done / elapsed;
       var eta = Math.round((total - processed) / rate);
       msg += '\u2002\u00b7\u2002' + rate.toFixed(1) + '/s';
@@ -56,15 +56,30 @@
   /**
    * Update (or create) a throughput anchor object.
    *
-   * Re-anchors when processed has not advanced beyond the previous anchor,
-   * which avoids inflated rate estimates during job-phase transitions where
-   * the processed counter resets.
+   * When *timing* supplies server timing (a status payload with
+   * ``elapsed_seconds`` / ``phase_started_at`` / ``started_at``, or a Unix
+   * timestamp in seconds), anchors to the server's true start time so
+   * reloading a page mid-job immediately shows accurate throughput and ETA.
+   * Otherwise falls back to a client-side anchor that re-anchors when
+   * processed has not advanced beyond the previous anchor.
    *
    * @param {object|null} stats - Existing anchor, or null for a fresh one.
    * @param {number} processed - Current processed count.
+   * @param {object|number|null} [timing] - Server status object or start timestamp (seconds).
    * @returns {object} Updated anchor {startTime, startProcessed}.
    */
-  function updateJobEtaStats(stats, processed) {
+  function updateJobEtaStats(stats, processed, timing) {
+    if (timing && typeof timing === 'object') {
+      if (typeof timing.elapsed_seconds === 'number' && timing.elapsed_seconds >= 0 && (timing.phase_started_at || timing.started_at)) {
+        return { startTime: Date.now() - timing.elapsed_seconds * 1000, startProcessed: 0 };
+      }
+      var ts = timing.phase_started_at || timing.started_at;
+      if (typeof ts === 'number' && ts > 0) {
+        return { startTime: ts * 1000, startProcessed: 0 };
+      }
+    } else if (typeof timing === 'number' && timing > 0) {
+      return { startTime: timing * 1000, startProcessed: 0 };
+    }
     if (!stats || processed <= stats.startProcessed) {
       return { startTime: Date.now(), startProcessed: processed };
     }

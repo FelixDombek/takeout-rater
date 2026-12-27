@@ -118,6 +118,8 @@ class JobProgress:
     current_scorer_ids: list[str] = field(default_factory=list)
     diagnostics: dict[str, object] = field(default_factory=dict)
     cancel_event: threading.Event = field(default_factory=threading.Event)
+    started_at: float = field(default_factory=time.time)
+    phase_started_at: float = field(default_factory=time.time)
 
 
 def _get_jobs(app: object) -> dict[str, JobProgress]:
@@ -192,6 +194,7 @@ def running_job_types(app: object) -> list[str]:
 
 
 def _job_status_dict(p: JobProgress) -> dict:
+    elapsed = round(max(0.0, time.time() - p.phase_started_at), 3) if p.running else 0.0
     return {
         "job_type": p.job_type,
         "running": p.running,
@@ -206,6 +209,9 @@ def _job_status_dict(p: JobProgress) -> dict:
         "current_scorer_ids": p.current_scorer_ids,
         "diagnostics": p.diagnostics,
         "cancelled": p.cancel_event.is_set(),
+        "started_at": p.started_at,
+        "phase_started_at": p.phase_started_at,
+        "elapsed_seconds": elapsed,
     }
 
 
@@ -321,6 +327,9 @@ def jobs_status(request: Request, job_type: str | None = None) -> JSONResponse:
                     "current_variant_id": "",
                     "diagnostics": {},
                     "cancelled": False,
+                    "started_at": None,
+                    "phase_started_at": None,
+                    "elapsed_seconds": 0.0,
                 }
             )
         return JSONResponse(_status_with_extras(request, p))
@@ -344,6 +353,9 @@ def jobs_status(request: Request, job_type: str | None = None) -> JSONResponse:
                     "current_variant_id": "",
                     "diagnostics": {},
                     "cancelled": False,
+                    "started_at": None,
+                    "phase_started_at": None,
+                    "elapsed_seconds": 0.0,
                 }
             )
         else:
@@ -387,7 +399,13 @@ def _start_index_job(app: object, photos_root: Path, db_root: Path) -> None:
         )
         from takeout_rater.indexing.run import IndexProgress, run_index
 
+        last_phase = ""
+
         def _cb(p: IndexProgress) -> None:
+            nonlocal last_phase
+            if p.phase != last_phase:
+                last_phase = p.phase
+                progress.phase_started_at = time.time()
             # Scan phase: count folders
             # Processing phase: count assets (reset at transition)
             if p.phase == "scanning":
@@ -792,6 +810,7 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
                 progress.message = f"Scoring {_pass_label}…"
                 progress.processed = 0
                 progress.total = 0
+                progress.phase_started_at = time.time()
                 progress.diagnostics.update(
                     {
                         "score_variants_completed": completed,
@@ -1952,6 +1971,7 @@ def start_detect_faces_job(body: _DetectFacesStartBody, request: Request) -> JSO
             asset_ids = list_asset_ids_without_face_detection(worker_conn, run_id=run_id)
             total = len(asset_ids)
             progress.total = total
+            progress.phase_started_at = time.time()
 
             processed = 0
             total_faces = 0

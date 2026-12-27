@@ -604,6 +604,37 @@ def test_jobs_status_includes_embedding_map_progress(tmp_path: Path) -> None:
     assert data["message"] == "Running UMAP…"
 
 
+def test_jobs_status_exposes_start_time_and_elapsed_seconds(tmp_path: Path) -> None:
+    """Running jobs report started_at, phase_started_at, and elapsed_seconds for accurate ETA on reload."""
+    import time
+
+    from takeout_rater.api.jobs import JobProgress
+    from takeout_rater.db.connection import open_library_db
+
+    app = create_app(tmp_path, open_library_db(tmp_path), db_root=tmp_path)
+    started = time.time() - 50.0
+    phase_started = time.time() - 20.0
+    app.state.jobs["score"] = JobProgress(
+        job_type="score",
+        running=True,
+        processed=500,
+        total=1000,
+        started_at=started,
+        phase_started_at=phase_started,
+    )
+    client = TestClient(app, follow_redirects=False)
+
+    running_data = client.get("/api/jobs/status?job_type=score").json()
+    assert running_data["started_at"] == pytest.approx(started, abs=1e-3)
+    assert running_data["phase_started_at"] == pytest.approx(phase_started, abs=1e-3)
+    assert running_data["elapsed_seconds"] >= 19.5
+
+    idle_data = client.get("/api/jobs/status?job_type=cluster").json()
+    assert idle_data["started_at"] is None
+    assert idle_data["phase_started_at"] is None
+    assert idle_data["elapsed_seconds"] == 0.0
+
+
 def test_jobs_page_contains_job_cards(client_with_db: TestClient) -> None:
     resp = client_with_db.get("/jobs")
     assert "Rescan" in resp.text

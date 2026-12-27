@@ -339,7 +339,7 @@
         // Still running — show progress with throughput and ETA.
         var pct = data.total > 0 ? Math.round((data.processed / data.total) * 100) : 0;
         setProgressBar('progress-wrap', 'progress-bar', pct);
-        _indexStats = updateJobEtaStats(_indexStats, data.processed);
+        _indexStats = updateJobEtaStats(_indexStats, data.processed, data);
         var msg = appendJobEtaToMessage(
           data.message || 'Scanning for photos\u2026',
           data.processed, data.total, _indexStats);
