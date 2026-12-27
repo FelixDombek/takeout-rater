@@ -90,8 +90,8 @@ class FaceDetector:
         self._recognition_batching = (
             accelerator != "tensorrt" if recognition_batching is None else recognition_batching
         )
-        self._app: object | None = None
-        self._rec_model: object | None = None
+        self._app: Any = None
+        self._rec_model: Any = None
 
     @property
     def model_pack(self) -> str:
@@ -150,7 +150,7 @@ class FaceDetector:
         except Exception as exc:  # noqa: BLE001
             logger.debug("Could not preload ONNX Runtime CUDA DLLs: %s", exc)
 
-    def _ensure_loaded(self) -> object:
+    def _ensure_loaded(self) -> Any:
         """Lazily initialise the InsightFace FaceAnalysis app."""
         if self._app is not None:
             return self._app
@@ -267,7 +267,7 @@ class FaceDetector:
             else self._detect_via_face_analysis(img)
         )
 
-    def detect_from_array(self, img_array: object) -> list[DetectedFace]:
+    def detect_from_array(self, img_array: Any) -> list[DetectedFace]:
         """Detect faces from a numpy BGR array (e.g. already-loaded thumbnail).
 
         Args:
@@ -282,7 +282,7 @@ class FaceDetector:
             else self._detect_via_face_analysis(img_array)
         )
 
-    def _detect_via_face_analysis(self, img_array: object) -> list[DetectedFace]:
+    def _detect_via_face_analysis(self, img_array: Any) -> list[DetectedFace]:
         """Fallback implementation using InsightFace's standard single-image API."""
         import numpy as np
 
@@ -313,7 +313,7 @@ class FaceDetector:
 
         return results
 
-    def detect_batched(self, img_array: object) -> list[DetectedFace]:
+    def detect_batched(self, img_array: Any) -> list[DetectedFace]:
         """Detect faces and batch recognition for all faces in one image.
 
         InsightFace's public ``FaceAnalysis.get()`` recognises each detected

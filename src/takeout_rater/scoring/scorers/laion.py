@@ -455,7 +455,7 @@ class AestheticScorer(BaseScorer):
                         break
                     except queue.Full:
                         if cancel.is_set():
-                            return
+                            break
 
         producer = threading.Thread(target=_producer, daemon=True)
         producer.start()

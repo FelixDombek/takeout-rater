@@ -161,7 +161,7 @@ def export_clip_image_onnx(cache_dir: Path) -> Path:
             warnings.simplefilter("ignore")
             torch.onnx.export(
                 wrapper,
-                dummy,
+                (dummy,),
                 tmp_path,
                 input_names=[CLIP_IMAGE_INPUT_NAME],
                 output_names=[CLIP_IMAGE_OUTPUT_NAME],
@@ -202,7 +202,7 @@ def preprocess_clip_image_fast(image: object) -> Any:
     import torch
     from PIL import Image, ImageOps
 
-    resampling = getattr(Image, "Resampling", Image).BICUBIC
+    resampling = Image.Resampling.BICUBIC
     if image.mode != "RGB":  # type: ignore[union-attr]
         image = image.convert("RGB")  # type: ignore[union-attr]
     image = ImageOps.fit(
@@ -352,7 +352,7 @@ def get_clip_onnx_session(
         log.warning("CLIP ONNX Runtime session creation failed", exc_info=True)
         return None
     log.info("CLIP ONNX Runtime active providers: %s", ", ".join(session.get_providers()))
-    return session, preprocess, session.get_providers()
+    return session, preprocess, list(session.get_providers())
 
 
 def is_available() -> bool:

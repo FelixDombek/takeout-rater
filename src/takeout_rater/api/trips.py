@@ -274,12 +274,12 @@ def api_asset_trips(
 class TripDetectBody(BaseModel):
     """Detection thresholds accepted by ``POST /api/jobs/trips/start``."""
 
-    trip_min_distance_km: float = Field(DEFAULT_PARAMS.trip_min_distance_km, gt=0, le=20000)
-    trip_min_photos: int = Field(DEFAULT_PARAMS.trip_min_photos, ge=1)
-    trip_max_gap_days: int = Field(DEFAULT_PARAMS.trip_max_gap_days, ge=0, le=30)
-    trip_max_days: int = Field(DEFAULT_PARAMS.trip_max_days, ge=1, le=3650)
-    event_gap_hours: float = Field(DEFAULT_PARAMS.event_gap_hours, gt=0, le=240)
-    event_min_photos: int = Field(DEFAULT_PARAMS.event_min_photos, ge=2)
+    trip_min_distance_km: float = Field(default=DEFAULT_PARAMS.trip_min_distance_km, gt=0, le=20000)
+    trip_min_photos: int = Field(default=DEFAULT_PARAMS.trip_min_photos, ge=1)
+    trip_max_gap_days: int = Field(default=DEFAULT_PARAMS.trip_max_gap_days, ge=0, le=30)
+    trip_max_days: int = Field(default=DEFAULT_PARAMS.trip_max_days, ge=1, le=3650)
+    event_gap_hours: float = Field(default=DEFAULT_PARAMS.event_gap_hours, gt=0, le=240)
+    event_min_photos: int = Field(default=DEFAULT_PARAMS.event_min_photos, ge=2)
 
 
 class _RenameBody(BaseModel):

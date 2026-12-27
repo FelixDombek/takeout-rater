@@ -165,7 +165,11 @@ def _cluster_coords(
     # min_samples defaults to min_cluster_size, and HDBSCAN keeps that many
     # neighbours of every point in memory: over 10 GB for 120,000 photos.
     min_samples = min(_HDBSCAN_MIN_SAMPLES, min_cluster_size)
-    clusterer = HDBSCAN(min_cluster_size=min_cluster_size, min_samples=min_samples, copy=True)
+    clusterer = HDBSCAN(
+        min_cluster_size=min_cluster_size,
+        min_samples=min_samples,
+        copy=True,  # type: ignore[arg-type]
+    )
     labels = clusterer.fit_predict(coords)
     labels = _cap_hdbscan_clusters(coords, labels, max_clusters=max_clusters)
     labels = _normalise_cluster_labels(labels)
@@ -280,7 +284,7 @@ def _project(mat: Any, progress: BuildProgress) -> Any:
             progress.epoch(done, total)
 
         with _track_umap_epochs(_on_epoch):
-            return reducer.fit_transform(mat_pca).astype(float)
+            return np.asarray(reducer.fit_transform(mat_pca), dtype=float)
 
     # Too few samples for UMAP: use the leading PCA components, padded to 3.
     coords = np.zeros((n, _UMAP_COMPONENTS), dtype=float)

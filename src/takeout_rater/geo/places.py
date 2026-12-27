@@ -146,7 +146,7 @@ def snap_radius_km(population: int) -> float:
 
 class _Gazetteer:
     def __init__(self, locations: list[dict], countries: dict[str, str]) -> None:
-        from scipy.spatial import cKDTree
+        from scipy.spatial import KDTree
 
         n = len(locations)
         lat = np.fromiter((loc["latitude"] for loc in locations), dtype=np.float64, count=n)
@@ -160,7 +160,7 @@ class _Gazetteer:
         self.admin2: list[str | None] = [loc.get("county") or None for loc in locations]
         self.countries = countries
         self.xyz = _to_xyz(lat, lon)
-        self.tree = cKDTree(self.xyz)
+        self.tree = KDTree(self.xyz)
         self._snap_cache: dict[int, int] = {}
         self._snap_chord = _km_to_chord(_MAX_SNAP_KM)
 
@@ -199,7 +199,7 @@ class _Gazetteer:
                 out.append(None)
                 continue
             cc = self.cc[idx]
-            country = self.countries.get(cc, cc)
+            country = self.countries.get(cc) or cc
             if dist > CITY_MAX_DISTANCE_KM:
                 out.append(Place(cc, country, self.admin1[idx], None, None, round(dist, 2)))
                 continue

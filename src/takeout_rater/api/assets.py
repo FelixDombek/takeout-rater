@@ -8,10 +8,11 @@ import sqlite3
 from collections.abc import Callable, Generator
 from functools import partial as partial_fn
 from pathlib import Path
+from typing import Any
 
 import regex
 from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from takeout_rater.db.queries import (
     AssetRow,
@@ -366,7 +367,7 @@ def _decode_exif_bytes(value: bytes, tag_id: int | None = None) -> str:
         return stripped.decode("latin-1")
 
 
-def _make_exif_serializable(value: object, tag_id: int | None = None) -> object:
+def _make_exif_serializable(value: Any, tag_id: int | None = None) -> Any:
     """Recursively convert a PIL EXIF value to a JSON-serialisable type."""
     if isinstance(value, bytes):
         return _decode_exif_bytes(value, tag_id=tag_id)
@@ -587,7 +588,7 @@ def browse_assets(
     cursor_key: str | None = None,
     cursor_id: int | None = None,
     conn: sqlite3.Connection = Depends(_get_conn),  # noqa: B008
-) -> HTMLResponse:
+) -> Response:
     """Render the browse page with paginated asset thumbnails.
 
     Photos in folders on the excluded list (see ``/api/excluded-folders``) are
@@ -660,7 +661,7 @@ def browse_assets(
         (sort_by_3, min_score_3, max_score_3, sort_desc_3),
         (sort_by_4, min_score_4, max_score_4, sort_desc_4),
     ]
-    extra_criteria: list[tuple[str, str | None, str | None, bool]] = []
+    extra_criteria: list[tuple[str, float | None, float | None, bool]] = []
     # canonical forms for template use: (sort_by, min, max, descending)
     canonical_extra: list[tuple[str, float | None, float | None, bool]] = []
     for sb, mn, mx, sd in extra_raw:

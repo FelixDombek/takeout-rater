@@ -84,7 +84,8 @@ def select_best_assets(
                 best_asset_id = next(
                     (a.id for a, _d, is_rep in members if is_rep), members[0][0].id
                 )
-            picks.append((cluster_id, best_asset_id))
+            if best_asset_id is not None:
+                picks.append((cluster_id, best_asset_id))
     return picks
 
 

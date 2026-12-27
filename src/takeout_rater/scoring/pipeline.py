@@ -278,7 +278,7 @@ def run_scorer(
     variant_id = scorer.variant_id
     scorer_version = spec.version
     started_at = time.perf_counter()
-    diagnostics: dict[str, object] = {
+    diagnostics: dict[str, Any] = {
         "scorer_id": scorer_id,
         "variant_id": variant_id,
         "scorer_version": scorer_version,
@@ -784,7 +784,7 @@ def run_scorer_group(
     started_at = time.perf_counter()
     keys = [(s.spec().scorer_id, s.variant_id) for s in scorers]
     counts: dict[tuple[str, str], int] = dict.fromkeys(keys, 0)
-    diagnostics: dict[str, object] = {
+    diagnostics: dict[str, Any] = {
         "scorer_id": ", ".join(sorted({k[0] for k in keys})),
         "variant_id": ", ".join(f"{sid}/{vid}" for sid, vid in keys),
         "score_group_size": len(scorers),
@@ -907,6 +907,7 @@ def run_scorer_group(
                 if cancel_check is not None and cancel_check():
                     cancelled = True
                     break
+                assert planned is not None
                 per_scorer, embeddings, futures, n_thumbs = planned
                 # Queue the next batch's decodes before scoring this one.
                 if b_idx + 1 < len(batches) and not (cancel_check is not None and cancel_check()):

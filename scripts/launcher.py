@@ -430,7 +430,7 @@ def main() -> None:
     _log(f"Checking TensorRT library folder at {TENSORRT_BIN_DIR} ...", end="")
     if os.path.exists(TENSORRT_BIN_DIR):
         if hasattr(os, "add_dll_directory"):
-            os.add_dll_directory(TENSORRT_BIN_DIR)
+            os.add_dll_directory(str(TENSORRT_BIN_DIR))
         os.environ["PATH"] = str(TENSORRT_BIN_DIR) + os.pathsep + os.environ["PATH"]
         _log_done("added for faster face detection.")
     else:

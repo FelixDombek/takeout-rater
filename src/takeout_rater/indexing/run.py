@@ -40,6 +40,7 @@ from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from takeout_rater.db.queries import CURRENT_INDEXER_VERSION as _CURRENT_INDEXER_VERSION
 
@@ -625,7 +626,7 @@ def run_index(
 
             gc.collect()
 
-        def _encode_tensors(tensors: list[object]) -> object:
+        def _encode_tensors(tensors: list[Any]) -> Any:
             import numpy as np
 
             nonlocal device, model, onnx_session
@@ -636,6 +637,8 @@ def run_index(
                     _onnx_input_start = time.perf_counter()
                     batch_tensor = torch.stack(tensors).contiguous()
                     embeddings_np = None
+                    first_onnx_batch = False
+                    _clip_infer_start = _onnx_input_start
                     onnx_providers = onnx_session.get_providers()
                     is_tensorrt_session = "TensorrtExecutionProvider" in onnx_providers
                     use_cuda_binding = (
@@ -1227,17 +1230,17 @@ def run_index(
     def _enqueue_phash(asset_id: int, dhash_hex: str) -> None:
         _db_queue.put({"kind": "phash", "asset_id": asset_id, "dhash_hex": dhash_hex})
 
-    def _process_one(asset_file: object) -> None:
+    def _process_one(asset_file: Any) -> None:
         """Process a single asset: hash, sidecar, claim, then thumb+phash+embed."""
         if cancel_check is not None and cancel_check():
             return
-        relpath: str = asset_file.relpath  # type: ignore[union-attr]
+        relpath: str = asset_file.relpath
         try:
             _process_one_inner(asset_file, relpath)
         except Exception:
             _log.exception("Unexpected error processing asset %r – skipping", relpath)
 
-    def _process_one_inner(asset_file: object, relpath: str) -> None:  # noqa: PLR0912,PLR0915
+    def _process_one_inner(asset_file: Any, relpath: str) -> None:  # noqa: PLR0912,PLR0915
         # Step 1: Read file bytes + compute sha256 (parallel, no locking)
         sha256: str | None = None
         file_bytes: bytes | None = None

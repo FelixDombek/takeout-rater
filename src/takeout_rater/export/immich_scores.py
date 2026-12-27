@@ -18,6 +18,7 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from itertools import batched
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 from takeout_rater.indexing.hashing import sha1_files
@@ -63,12 +64,13 @@ def normalize_server_url(url: str) -> str:
     url = url.strip()
     if "://" not in url:
         url = f"http://{url}"
+    parts = None
     try:
         parts = urlsplit(url)
         valid = parts.scheme in ("http", "https") and parts.hostname and parts.port != 0
     except ValueError:
         valid = False
-    if not valid:
+    if not valid or parts is None:
         raise ImmichSendError("Enter the address of your Immich server, like http://nas:2283.")
     return f"{parts.scheme}://{parts.netloc}"
 
@@ -76,7 +78,15 @@ def normalize_server_url(url: str) -> str:
 class _NoRedirects(urllib.request.HTTPRedirectHandler):
     """Report redirects as errors: following one would hand the API key to another server."""
 
-    def redirect_request(self, *_args: object) -> None:
+    def redirect_request(
+        self,
+        req: Any,
+        fp: Any,
+        code: Any,
+        msg: Any,
+        headers: Any,
+        newurl: Any,
+    ) -> None:
         return None
 
 

@@ -37,6 +37,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
@@ -368,7 +369,7 @@ def jobs_status(request: Request, job_type: str | None = None) -> JSONResponse:
 # ---------------------------------------------------------------------------
 
 
-def _start_index_job(app: object, photos_root: Path, db_root: Path) -> None:
+def _start_index_job(app: Any, photos_root: Path, db_root: Path) -> None:
     """Launch a background thread that indexes *photos_root*.
 
     Progress is stored in ``app.state.jobs["index"]`` as a :class:`JobProgress`
@@ -439,7 +440,7 @@ def _start_index_job(app: object, photos_root: Path, db_root: Path) -> None:
         worker_conn = _open(_db_root)
         pruned_any = False
         try:
-            perf = get_performance_settings()
+            perf: dict[str, Any] = get_performance_settings()
             result = run_index(
                 photos_root,
                 worker_conn,
@@ -752,6 +753,8 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
                 target_cls = next(
                     (cls for cls in list_scorers() if cls.spec().scorer_id == scorer_id), None
                 )
+                if target_cls is None:
+                    raise RuntimeError(f"Unknown scorer: {scorer_id}")
                 spec = target_cls.spec()
                 target_vars = (
                     [v for v in spec.variants if v.variant_id == variant_id]
