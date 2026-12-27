@@ -30,6 +30,19 @@ jobs:
         with:
           commit_message: "style: ruff auto-fix and format"
 
+  typecheck:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/felixdombek/takeout-rater:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install current package
+        run: pip install --no-deps -e .
+      - name: Ensure pyright is installed
+        run: command -v pyright >/dev/null 2>&1 || pip install --no-cache-dir pyright
+      - name: Run Pyright
+        run: pyright
+
   test:
     runs-on: ubuntu-latest
     container:

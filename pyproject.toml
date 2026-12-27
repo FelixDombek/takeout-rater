@@ -55,6 +55,7 @@ dependencies = [
 dev = [
     "pytest>=8.0",
     "ruff==0.15.11",
+    "pyright>=1.1.390",
     "httpx>=0.26",
 ]
 
@@ -78,3 +79,10 @@ quote-style = "double"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--ignore=tests/slow --basetemp=.pytest-tmp/default"
+
+[tool.pyright]
+include = ["src", "scripts"]
+pythonVersion = "3.12"
+# Ruff F401 already checks unused imports and honours `# noqa: F401` on intentional
+# availability-probe imports inside `is_available()`.
+reportUnusedImport = "none"
