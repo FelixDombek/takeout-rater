@@ -30,35 +30,122 @@ def _make_smi_result(stdout: str, returncode: int = 0) -> MagicMock:
     return r
 
 
-def test_detect_cuda_version_parses_output() -> None:
-    smi_output = (
-        "+-----------------------------------------------------------------------------+\n"
-        "| NVIDIA-SMI 535.86.10    Driver Version: 535.86.10    CUDA Version: 12.2     |\n"
-        "+-----------------------------------------------------------------------------+\n"
+class _FakeCudaLib:
+    def __init__(
+        self,
+        *,
+        init_rc: int = 0,
+        device_count: int = 1,
+        count_rc: int = 0,
+        driver_version: int = 13050,
+        version_rc: int = 0,
+    ) -> None:
+        self._init_rc = init_rc
+        self._device_count = device_count
+        self._count_rc = count_rc
+        self._driver_version = driver_version
+        self._version_rc = version_rc
+
+    def cuInit(self, _flags: int) -> int:
+        return self._init_rc
+
+    def cuDeviceGetCount(self, out_ptr: object) -> int:
+        out_ptr._obj.value = self._device_count  # type: ignore[attr-defined]
+        return self._count_rc
+
+    def cuDriverGetVersion(self, out_ptr: object) -> int:
+        out_ptr._obj.value = self._driver_version  # type: ignore[attr-defined]
+        return self._version_rc
+
+
+def test_detect_cuda_version_from_driver_parses_version() -> None:
+    fake = _FakeCudaLib(device_count=1, driver_version=13050)
+    with (
+        patch.object(launcher.sys, "platform", "linux"),
+        patch.object(launcher.ctypes, "CDLL", return_value=fake),
+    ):
+        assert launcher._detect_cuda_version_from_driver() == (13, 5)
+
+
+def test_detect_cuda_version_from_driver_missing_library() -> None:
+    with (
+        patch.object(launcher.sys, "platform", "linux"),
+        patch.object(launcher.ctypes, "CDLL", side_effect=OSError("not found")),
+    ):
+        assert launcher._detect_cuda_version_from_driver() is None
+
+
+def test_detect_cuda_version_from_driver_no_gpus() -> None:
+    fake = _FakeCudaLib(device_count=0, driver_version=13050)
+    with (
+        patch.object(launcher.sys, "platform", "linux"),
+        patch.object(launcher.ctypes, "CDLL", return_value=fake),
+    ):
+        assert launcher._detect_cuda_version_from_driver() is None
+
+
+def test_detect_cuda_version_from_driver_init_fails() -> None:
+    fake = _FakeCudaLib(init_rc=100)
+    with (
+        patch.object(launcher.sys, "platform", "linux"),
+        patch.object(launcher.ctypes, "CDLL", return_value=fake),
+    ):
+        assert launcher._detect_cuda_version_from_driver() is None
+
+
+def test_detect_cuda_version_from_nvidia_smi_xml() -> None:
+    xml_output = (
+        '<?xml version="1.0" ?>\n'
+        "<nvidia_smi_log>\n"
+        "  <driver_version>621.47</driver_version>\n"
+        "  <cuda_version>13.5</cuda_version>\n"
+        "  <attached_gpus>1</attached_gpus>\n"
+        "</nvidia_smi_log>\n"
     )
-    with patch("subprocess.run", return_value=_make_smi_result(smi_output)):
-        assert launcher._detect_cuda_version() == (12, 2)
+    with patch("subprocess.run", return_value=_make_smi_result(xml_output)) as mock_run:
+        assert launcher._detect_cuda_version_from_nvidia_smi() == (13, 5)
+    assert mock_run.call_args.args[0] == ["nvidia-smi", "-q", "-x"]
 
 
-def test_detect_cuda_version_not_found() -> None:
+def test_detect_cuda_version_from_nvidia_smi_zero_gpus() -> None:
+    xml_output = (
+        "<nvidia_smi_log><cuda_version>13.5</cuda_version><attached_gpus>0</attached_gpus>"
+        "</nvidia_smi_log>"
+    )
+    with patch("subprocess.run", return_value=_make_smi_result(xml_output)):
+        assert launcher._detect_cuda_version_from_nvidia_smi() is None
+
+
+def test_detect_cuda_version_from_nvidia_smi_not_found() -> None:
     with patch("subprocess.run", side_effect=FileNotFoundError):
-        assert launcher._detect_cuda_version() is None
+        assert launcher._detect_cuda_version_from_nvidia_smi() is None
 
 
-def test_detect_cuda_version_nonzero_returncode() -> None:
+def test_detect_cuda_version_from_nvidia_smi_nonzero_returncode() -> None:
     with patch("subprocess.run", return_value=_make_smi_result("", returncode=1)):
-        assert launcher._detect_cuda_version() is None
+        assert launcher._detect_cuda_version_from_nvidia_smi() is None
 
 
-def test_detect_cuda_version_no_match() -> None:
-    with patch("subprocess.run", return_value=_make_smi_result("no version here")):
-        assert launcher._detect_cuda_version() is None
+def test_detect_cuda_version_from_nvidia_smi_invalid_xml() -> None:
+    with patch("subprocess.run", return_value=_make_smi_result("not xml")):
+        assert launcher._detect_cuda_version_from_nvidia_smi() is None
 
 
-def test_detect_cuda_version_cuda13() -> None:
-    smi_output = "CUDA Version: 13.0"
-    with patch("subprocess.run", return_value=_make_smi_result(smi_output)):
-        assert launcher._detect_cuda_version() == (13, 0)
+def test_detect_cuda_version_prefers_driver_api_over_smi() -> None:
+    with (
+        patch.object(launcher, "_detect_cuda_version_from_driver", return_value=(13, 5)),
+        patch.object(launcher, "_detect_cuda_version_from_nvidia_smi") as mock_smi,
+    ):
+        assert launcher._detect_cuda_version() == (13, 5)
+    mock_smi.assert_not_called()
+
+
+def test_detect_cuda_version_falls_back_to_smi_xml() -> None:
+    with (
+        patch.object(launcher, "_detect_cuda_version_from_driver", return_value=None),
+        patch.object(launcher, "_detect_cuda_version_from_nvidia_smi", return_value=(12, 8)),
+    ):
+        assert launcher._detect_cuda_version() == (12, 8)
 
 
 # ---------------------------------------------------------------------------

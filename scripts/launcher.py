@@ -28,10 +28,10 @@ a browser-based setup page when the library path has not been set yet.
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import os
-import re
 import signal
 import subprocess
 import sys
@@ -39,6 +39,7 @@ import time
 import urllib.error
 import urllib.request
 import webbrowser
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
@@ -191,15 +192,44 @@ _PYTORCH_WHL_BASE = "https://download.pytorch.org/whl"
 _MIN_SUPPORTED_CUDA = (12, 1)
 
 
-def _detect_cuda_version() -> tuple[int, int] | None:
-    """Return the (major, minor) CUDA version reported by ``nvidia-smi``.
+def _detect_cuda_version_from_driver() -> tuple[int, int] | None:
+    """Query the installed NVIDIA CUDA driver directly via the CUDA Driver C API.
 
-    Returns ``None`` if ``nvidia-smi`` is not found, fails, or reports no
-    recognisable CUDA version string.
+    Uses ``nvcuda.dll`` on Windows or ``libcuda.so.1`` on Linux to call
+    ``cuInit``, ``cuDeviceGetCount``, and ``cuDriverGetVersion``.  Returns
+    ``None`` if no driver library or CUDA-capable GPU is present.
     """
     try:
+        if sys.platform == "win32":
+            win_dll = getattr(ctypes, "WinDLL", None)
+            lib = win_dll("nvcuda.dll") if win_dll is not None else ctypes.CDLL("nvcuda.dll")
+        elif sys.platform == "darwin":
+            return None
+        else:
+            lib = ctypes.CDLL("libcuda.so.1")
+    except OSError:
+        return None
+
+    try:
+        if lib.cuInit(0) != 0:
+            return None
+        device_count = ctypes.c_int(0)
+        if lib.cuDeviceGetCount(ctypes.byref(device_count)) != 0 or device_count.value <= 0:
+            return None
+        driver_version = ctypes.c_int(0)
+        if lib.cuDriverGetVersion(ctypes.byref(driver_version)) != 0 or driver_version.value <= 0:
+            return None
+    except (AttributeError, OSError):
+        return None
+
+    return driver_version.value // 1000, (driver_version.value % 1000) // 10
+
+
+def _detect_cuda_version_from_nvidia_smi() -> tuple[int, int] | None:
+    """Fallback: query ``nvidia-smi -q -x`` and read ``<cuda_version>`` from XML."""
+    try:
         result = subprocess.run(
-            ["nvidia-smi"],
+            ["nvidia-smi", "-q", "-x"],
             capture_output=True,
             text=True,
             timeout=10,
@@ -208,10 +238,40 @@ def _detect_cuda_version() -> tuple[int, int] | None:
         return None
     if result.returncode != 0:
         return None
-    match = re.search(r"CUDA Version:\s*(\d+)\.(\d+)", result.stdout)
-    if not match:
+    try:
+        root = ET.fromstring(result.stdout)
+    except ET.ParseError:
         return None
-    return int(match.group(1)), int(match.group(2))
+
+    attached_raw = root.findtext("attached_gpus")
+    if attached_raw is not None:
+        try:
+            if int(attached_raw.strip()) <= 0:
+                return None
+        except ValueError:
+            pass
+
+    ver_text = (root.findtext("cuda_version") or "").strip()
+    parts = ver_text.split(".")
+    if len(parts) < 2:
+        return None
+    try:
+        return int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+
+
+def _detect_cuda_version() -> tuple[int, int] | None:
+    """Return the ``(major, minor)`` CUDA version supported by the GPU driver.
+
+    Queries the CUDA Driver C API directly first, falling back to structured
+    XML output from ``nvidia-smi -q -x`` if the driver library cannot be loaded
+    directly (for example in some container or WSL setups).
+    """
+    version = _detect_cuda_version_from_driver()
+    if version is not None:
+        return version
+    return _detect_cuda_version_from_nvidia_smi()
 
 
 def _cuda_to_whl_url(cuda_ver: tuple[int, int]) -> str | None:
@@ -241,7 +301,7 @@ def _install_torch() -> None:
     version, the function returns without doing anything and the CPU wheel
     installed by ``pip install -e .`` will be used instead.
     """
-    _log("Checking NVIDIA CUDA version via nvidia-smi ...", end="")
+    _log("Checking NVIDIA CUDA driver version ...", end="")
     cuda_ver = _detect_cuda_version()
     if cuda_ver is None:
         _log_done("not found (using CPU PyTorch).")
