@@ -124,3 +124,62 @@ def test_close_releases_models() -> None:
     scorer.close()
     assert scorer._app is None  # noqa: SLF001
     assert scorer._fer is None  # noqa: SLF001
+
+
+def test_run_scorer_persists_per_face_attributes_and_genderage(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from takeout_rater.db.connection import library_state_dir, open_library_db
+    from takeout_rater.db.queries import get_asset_faces
+    from takeout_rater.indexing.thumbnailer import thumb_path_for_id
+    from takeout_rater.scoring.pipeline import run_scorer
+
+    conn = open_library_db(tmp_path)
+    conn.execute(
+        "INSERT INTO assets (relpath, filename, ext, size_bytes, indexed_at)"
+        " VALUES ('Album/portrait.jpg', 'portrait.jpg', '.jpg', 1234, 1700000000)"
+    )
+    aid = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+    conn.commit()
+
+    thumbs_dir = library_state_dir(tmp_path) / "thumbs"
+    thumb = thumb_path_for_id(thumbs_dir, aid)
+    thumb.parent.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(7)
+    ok, buf = cv2.imencode(".jpg", rng.integers(0, 255, size=(240, 320, 3), dtype=np.uint8))
+    assert ok
+    thumb.write_bytes(buf.tobytes())
+
+    base_app = _FakeApp(faces_per_image=1)
+
+    class _FakeGenderAgeApp:
+        def get(self, img: np.ndarray) -> list[object]:
+            faces = base_app.get(img)
+            return [
+                SimpleNamespace(
+                    bbox=f.bbox,
+                    det_score=f.det_score,
+                    kps=f.kps,
+                    landmark_2d_106=f.landmark_2d_106,
+                    pose=f.pose,
+                    age=32,
+                    gender=0,
+                )
+                for f in faces
+            ]
+
+    scorer = FaceQualityScorer.create()
+    scorer._app = _FakeGenderAgeApp()  # noqa: SLF001
+    scorer._fer = _FakeFer()  # noqa: SLF001
+    scorer._fer_input = "x"  # noqa: SLF001
+
+    scored = run_scorer(conn, scorer, thumbs_dir, skip_existing=False)
+    assert scored == 1
+
+    stored_faces = get_asset_faces(conn, aid)
+    assert len(stored_faces) == 1
+    assert stored_faces[0]["age"] == pytest.approx(32.0)
+    assert stored_faces[0]["gender"] == 0
+    assert stored_faces[0]["eyes_open"] == pytest.approx(1.0)
+    assert stored_faces[0]["quality"] is not None
+    conn.close()

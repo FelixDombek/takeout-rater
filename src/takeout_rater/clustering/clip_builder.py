@@ -50,7 +50,7 @@ import math
 import sqlite3
 import struct
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     pass
@@ -76,7 +76,7 @@ _BATCH = 512  # rows processed at once in the pairwise similarity pass
 
 def _load_embeddings(
     rows: list[tuple[int, bytes]],
-) -> tuple[list[int], object]:  # returns (valid_ids, ndarray)
+) -> tuple[list[int], Any]:  # returns (valid_ids, ndarray)
     """Decode raw embedding blobs into a normalised float32 numpy matrix.
 
     Rows whose blob length does not match ``_DIM * 4`` bytes or whose L2
@@ -88,7 +88,7 @@ def _load_embeddings(
     import numpy as np
 
     valid_ids: list[int] = []
-    vecs: list[object] = []
+    vecs: list[Any] = []
     expected = _DIM * 4
 
     for asset_id, blob in rows:
@@ -139,7 +139,7 @@ def _are_similar(cos_sim: float, metric: str, threshold: float) -> bool:
 
 def _split_by_complete_linkage_clip(
     component: list[int],
-    emb_matrix: object,
+    emb_matrix: Any,
     aid_to_idx: dict[int, int],
     metric: str,
     threshold: float,
@@ -182,7 +182,7 @@ def _split_by_complete_linkage_clip(
 
 def _find_representative(
     members: list[int],
-    emb_matrix: object,
+    emb_matrix: Any,
     aid_to_idx: dict[int, int],
 ) -> int:
     """Return the most *central* asset in the cluster.
@@ -217,7 +217,7 @@ def _find_representative(
 
 def _compute_diameter_clip(
     members: list[int],
-    emb_matrix: object,
+    emb_matrix: Any,
     aid_to_idx: dict[int, int],
     metric: str,
 ) -> float:

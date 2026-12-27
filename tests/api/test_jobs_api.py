@@ -56,10 +56,13 @@ def test_jobs_status_returns_list_by_default(client_no_db: TestClient) -> None:
         "embed",
         "detect_faces",
         "cluster_faces",
+        "import_immich_faces",
+        "send_immich_scores",
         "geocode",
         "ocr",
         "trips",
         "smart_albums",
+        "embedding_map",
     }
 
 
@@ -493,6 +496,77 @@ def test_detect_faces_tensorrt_startup_failure_falls_back_to_cuda(
         check_conn.close()
 
 
+def test_detect_faces_job_uses_detect_from_array_over_detect_batched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Face detection job must call detect_from_array so TensorRT batching guard applies."""
+    import threading
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    import takeout_rater.api.jobs as jobs_mod
+    from takeout_rater.db.connection import library_state_dir, open_library_db
+    from takeout_rater.faces.detector import EMBEDDING_DIM
+    from takeout_rater.indexing.thumbnailer import thumb_path_for_id
+
+    conn = open_library_db(tmp_path)
+    conn.execute(
+        "INSERT INTO assets (relpath, filename, ext, size_bytes, indexed_at)"
+        " VALUES ('Album/a.jpg', 'a.jpg', '.jpg', 100, 1700000000)"
+    )
+    conn.commit()
+    aid = int(conn.execute("SELECT id FROM assets").fetchone()[0])
+    conn.close()
+
+    thumbs_dir = library_state_dir(tmp_path) / "thumbs"
+    thumb = thumb_path_for_id(thumbs_dir, aid)
+    thumb.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (64, 64), color=(10, 20, 30)).save(thumb, "JPEG")
+
+    called: list[str] = []
+
+    class _FakeDetector:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def verify_tensorrt(self, probe_thumb: Path | None = None) -> list[str]:
+            return ["TensorrtExecutionProvider", "CUDAExecutionProvider"]
+
+        def detect_from_array(self, _img: object) -> list[object]:
+            called.append("detect_from_array")
+            return [
+                SimpleNamespace(
+                    embedding=[0.0] * EMBEDDING_DIM,
+                    face_index=0,
+                    bbox=(1.0, 2.0, 3.0, 4.0),
+                    det_score=0.9,
+                )
+            ]
+
+        def detect_batched(self, _img: object) -> list[object]:
+            called.append("detect_batched")
+            raise AssertionError("detect_batched must not bypass detect_from_array")
+
+    monkeypatch.setattr("takeout_rater.faces.detector.FaceDetector", _FakeDetector)
+
+    original_thread = threading.Thread
+
+    class _SyncThread(original_thread):
+        def start(self) -> None:
+            self.run()
+
+    monkeypatch.setattr(jobs_mod.threading, "Thread", _SyncThread)
+
+    app = create_app(tmp_path, open_library_db(tmp_path), db_root=tmp_path)
+    client = TestClient(app, follow_redirects=False)
+
+    resp = client.post("/api/jobs/detect_faces/start", json={"accelerator": "tensorrt"})
+
+    assert resp.status_code == 200
+    assert called == ["detect_from_array"]
+
+
 # ---------------------------------------------------------------------------
 # GET /jobs page
 # ---------------------------------------------------------------------------
@@ -502,6 +576,63 @@ def test_jobs_page_returns_200_with_db(client_with_db: TestClient) -> None:
     resp = client_with_db.get("/jobs")
     assert resp.status_code == 200
     assert "text/html" in resp.headers["content-type"]
+    assert "nav-job-running" in resp.text
+
+
+def test_jobs_status_includes_embedding_map_progress(tmp_path: Path) -> None:
+    """GET /api/jobs/status enriches running embedding_map job with live fraction."""
+    from types import SimpleNamespace
+
+    from takeout_rater.api.jobs import JobProgress
+    from takeout_rater.db.connection import open_library_db
+
+    app = create_app(tmp_path, open_library_db(tmp_path), db_root=tmp_path)
+    app.state.jobs["embedding_map"] = JobProgress(
+        job_type="embedding_map", running=True, message="Starting…"
+    )
+    app.state.clip_map_progress = SimpleNamespace(
+        snapshot=lambda: {"fraction": 0.42, "message": "Running UMAP…"}
+    )
+    client = TestClient(app, follow_redirects=False)
+
+    resp = client.get("/api/jobs/status?job_type=embedding_map")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["running"] is True
+    assert data["processed"] == 420
+    assert data["total"] == 1000
+    assert data["message"] == "Running UMAP…"
+
+
+def test_jobs_status_exposes_start_time_and_elapsed_seconds(tmp_path: Path) -> None:
+    """Running jobs report started_at, phase_started_at, and elapsed_seconds for accurate ETA on reload."""
+    import time
+
+    from takeout_rater.api.jobs import JobProgress
+    from takeout_rater.db.connection import open_library_db
+
+    app = create_app(tmp_path, open_library_db(tmp_path), db_root=tmp_path)
+    started = time.time() - 50.0
+    phase_started = time.time() - 20.0
+    app.state.jobs["score"] = JobProgress(
+        job_type="score",
+        running=True,
+        processed=500,
+        total=1000,
+        started_at=started,
+        phase_started_at=phase_started,
+    )
+    client = TestClient(app, follow_redirects=False)
+
+    running_data = client.get("/api/jobs/status?job_type=score").json()
+    assert running_data["started_at"] == pytest.approx(started, abs=1e-3)
+    assert running_data["phase_started_at"] == pytest.approx(phase_started, abs=1e-3)
+    assert running_data["elapsed_seconds"] >= 19.5
+
+    idle_data = client.get("/api/jobs/status?job_type=cluster").json()
+    assert idle_data["started_at"] is None
+    assert idle_data["phase_started_at"] is None
+    assert idle_data["elapsed_seconds"] == 0.0
 
 
 def test_jobs_page_contains_job_cards(client_with_db: TestClient) -> None:
@@ -833,6 +964,56 @@ def test_rescan_worker_sets_indexer_version(tmp_path: Path) -> None:
     check_conn.close()
     assert row is not None
     assert row[0] == CURRENT_INDEXER_VERSION
+
+
+def test_rescan_finds_sidecar_missed_by_earlier_version(tmp_path: Path) -> None:
+    """Assets indexed without a sidecar get one when the lookup now finds it."""
+    import json  # noqa: E402
+    import time  # noqa: E402
+
+    from fastapi.testclient import TestClient  # noqa: E402
+
+    from takeout_rater.db.connection import open_library_db  # noqa: E402
+    from takeout_rater.db.queries import upsert_asset  # noqa: E402
+    from takeout_rater.ui.app import create_app  # noqa: E402
+
+    (tmp_path / "Trip").mkdir()
+    (tmp_path / "Trip" / "a-bearbeitet.jpg").write_bytes(b"x")
+    sidecar = tmp_path / "Trip" / "a.jpg.supplemental-metadata.json"
+    sidecar.write_text(
+        json.dumps({"title": "a.jpg", "photoTakenTime": {"timestamp": "1599330566"}}),
+        encoding="utf-8",
+    )
+    conn = open_library_db(tmp_path)
+    asset_id = upsert_asset(
+        conn,
+        {
+            "relpath": "Trip/a-bearbeitet.jpg",
+            "filename": "a-bearbeitet.jpg",
+            "ext": ".jpg",
+            "mime": "image/jpeg",
+            "size_bytes": 1,
+            "indexer_version": 2,
+        },
+    )
+    conn.commit()
+
+    client = TestClient(create_app(tmp_path, conn, db_root=tmp_path))
+    resp = client.post("/api/jobs/rescan/start", json={"mode": "missing_only"})
+    assert resp.status_code == 200
+
+    check_conn = open_library_db(tmp_path)
+    deadline = time.monotonic() + 10
+    row = None
+    while time.monotonic() < deadline:
+        row = check_conn.execute(
+            "SELECT taken_at, sidecar_relpath FROM assets WHERE id = ?", (asset_id,)
+        ).fetchone()
+        if row[0] is not None:
+            break
+        time.sleep(0.05)
+    check_conn.close()
+    assert tuple(row) == (1599330566, str(sidecar.relative_to(tmp_path)))
 
 
 def test_rescan_full_regenerates_thumbnail_for_direct_photos_root(

@@ -80,7 +80,7 @@ def geocode_library(
         places = reverse_geocode_many([(lat, lon) for _, lat, lon in batch])
         rows = []
         for (asset_id, lat, lon), place in zip(batch, places, strict=True):
-            row: dict = {
+            place_row: dict[str, object] = {
                 "asset_id": asset_id,
                 "lat": lat,
                 "lon": lon,
@@ -88,7 +88,7 @@ def geocode_library(
             }
             if place is not None:
                 result.named += 1
-                row.update(
+                place_row.update(
                     country_code=place.country_code,
                     country=place.country,
                     admin1=place.admin1,
@@ -96,7 +96,7 @@ def geocode_library(
                     city=place.city,
                     distance_km=place.distance_km,
                 )
-            rows.append(row)
+            rows.append(place_row)
         upsert_asset_places(conn, rows)
         result.processed += len(batch)
         if on_progress is not None:

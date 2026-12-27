@@ -63,6 +63,20 @@
 - Listing queries take `files: FileFilter | None` (filename regex, optional
   inversion, excluded folders).  Other pages do not apply it.
 
+### Imported faces
+
+- Faces imported from Immich (`takeout_rater.faces.immich`) are an ordinary
+  `face_detection_runs` / `face_cluster_runs` pair with `"source": "immich"` in
+  `params_json`.  `clear_face_detection_data` keeps them, so an asset can have
+  faces from two runs: always filter `face_embeddings` by `run_id`.
+
+### Hashes for Immich
+
+- `asset_sha1` (schema v22) caches the SHA-1 of file contents, by which Immich
+  identifies photos.  A row counts only while its `sha256` equals the asset's.
+  Filled by `takeout_rater.export.immich_scores` (Scoring → *Send scores to
+  Immich*).
+
 ### Indexer versioning
 
 - `assets.indexer_version` (INTEGER, nullable) tracks which version of the
@@ -92,6 +106,7 @@
 |---------|-----------|--------------|
 | 1 | 8 | Baseline: `indexer_version` column introduced; rescan re-parses sidecar metadata |
 | 2 | 11 | Rescan now also regenerates thumbnails (`missing_only`: absent thumbs only; `full`: all thumbs) |
+| 3 | – | Finds the sidecars of edited (`a-edited.jpg`) and numbered (`a(1).jpg`) photos; rescan looks again for assets without one |
 
 ---
 

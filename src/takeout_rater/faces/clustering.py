@@ -17,6 +17,7 @@ import sqlite3
 import struct
 import time
 from collections.abc import Callable
+from typing import Any
 
 from takeout_rater.faces.detector import EMBEDDING_DIM
 
@@ -84,7 +85,7 @@ def cluster_faces(
         return 0
 
     face_ids: list[int] = []
-    vectors: list[object] = []
+    vectors: list[Any] = []
     expected_bytes = EMBEDDING_DIM * 4
 
     for face_id, blob in rows:
@@ -121,7 +122,7 @@ def cluster_faces(
             min_cluster_size=min_cluster_size,
             min_samples=min_samples,
             metric="euclidean",
-            copy=True,
+            copy=True,  # type: ignore[arg-type]
         )
         labels = clusterer.fit_predict(matrix)
 

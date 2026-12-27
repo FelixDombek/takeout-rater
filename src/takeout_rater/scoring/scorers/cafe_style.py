@@ -26,7 +26,13 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from takeout_rater.scoring.scorers.base import BaseScorer, MetricSpec, ScorerSpec, VariantSpec
+from takeout_rater.scoring.scorers.base import (
+    BaseScorer,
+    MetricSpec,
+    ScorerSpec,
+    VariantSpec,
+    check_scoring_cancelled,
+)
 from takeout_rater.scoring.shared_decode import open_rgb
 
 # ---------------------------------------------------------------------------
@@ -243,31 +249,37 @@ class CafeStyleScorer(BaseScorer):
         if not image_paths:
             return []
 
+        check_scoring_cancelled()
         self._ensure_loaded()
+        check_scoring_cancelled()
 
         # Pre-load all images; keep input positions so failures can stay zeroed.
         imgs: list[Any] = []
         for path in image_paths:
+            check_scoring_cancelled()
             try:
                 imgs.append(open_rgb(path))
             except (OSError, ValueError, RuntimeError):
                 imgs.append(None)
 
-        valid_imgs = [img for img in imgs if img is not None]
         valid_indices = [i for i, img in enumerate(imgs) if img is not None]
 
         results: list[dict[str, float]] = [_empty_result() for _ in image_paths]
 
-        if valid_imgs:
+        for start in range(0, len(valid_indices), _SCORE_BATCH_SIZE):
+            check_scoring_cancelled()
+            chunk_indices = valid_indices[start : start + _SCORE_BATCH_SIZE]
+            chunk_imgs = [imgs[i] for i in chunk_indices]
             try:
                 all_preds: list[list[dict[str, Any]]] = self._pipeline(
-                    valid_imgs, batch_size=_SCORE_BATCH_SIZE
+                    chunk_imgs, batch_size=_SCORE_BATCH_SIZE
                 )
-                for j, idx in enumerate(valid_indices):
+                for j, idx in enumerate(chunk_indices):
                     results[idx] = _preds_to_scores(all_preds[j])
             except RuntimeError:  # noqa: BLE001
                 # Fallback: score each image individually if bulk call fails.
-                for _j, idx in enumerate(valid_indices):
+                for idx in chunk_indices:
+                    check_scoring_cancelled()
                     try:
                         preds = self._pipeline(imgs[idx])
                         results[idx] = _preds_to_scores(preds)

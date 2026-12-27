@@ -35,6 +35,8 @@ window.SharedLightbox = (function () {
 
     var lbIndex = 0;
     var lbDetailAbort = null;
+    var lbActiveTab = 'scores';
+    var faceOverlay = window.FaceOverlay ? window.FaceOverlay.attach(lbImg) : null;
 
     function getCards() {
       var root = gridEl || document;
@@ -59,20 +61,26 @@ window.SharedLightbox = (function () {
     }
 
     function lbLoadClipWords(panel) {
+      if (panel.dataset.loaded === '1' || panel.dataset.loading === '1') return;
+      panel.dataset.loading = '1';
       var assetId = panel.dataset.assetId;
       var loadingEl = panel.querySelector('.lb-clip-loading');
       var emptyEl   = panel.querySelector('.lb-clip-empty');
       if (loadingEl) loadingEl.style.display = '';
       if (emptyEl)   emptyEl.style.display   = 'none';
-      fetch('/api/assets/' + assetId + '/clip-words?top_k=30')
+      var fetchOpts = lbDetailAbort ? { signal: lbDetailAbort.signal } : {};
+      fetch('/api/assets/' + assetId + '/clip-words?top_k=30', fetchOpts)
         .then(function (r) { return r.json(); })
         .then(function (data) {
+          delete panel.dataset.loading;
+          if (!panel.isConnected) return;
           if (loadingEl) loadingEl.style.display = 'none';
           if (!data.words || data.words.length === 0) {
             if (emptyEl) emptyEl.style.display = '';
             return;
           }
           panel.dataset.loaded = '1';
+          panel.querySelectorAll('.lb-clip-cloud').forEach(function (el) { el.remove(); });
           var maxScore = data.words[0].score || 1;
           var cloud = document.createElement('div');
           cloud.className = 'lb-clip-cloud';
@@ -88,7 +96,10 @@ window.SharedLightbox = (function () {
           });
           panel.appendChild(cloud);
         })
-        .catch(function () {
+        .catch(function (err) {
+          delete panel.dataset.loading;
+          if (err && err.name === 'AbortError') return;
+          if (!panel.isConnected) return;
           if (loadingEl) loadingEl.style.display = 'none';
           if (emptyEl)   emptyEl.style.display   = '';
         });
@@ -96,6 +107,7 @@ window.SharedLightbox = (function () {
 
     function loadDetails(assetId) {
       if (lbDetailAbort) lbDetailAbort.abort();
+      if (faceOverlay) faceOverlay.clear();
       lbDetailAbort = new AbortController();
       lbDetails.innerHTML = '<div class="lb-details-loading">Loading\u2026</div>';
       fetch('/assets/' + assetId + '?partial=1', { signal: lbDetailAbort.signal })
@@ -109,63 +121,54 @@ window.SharedLightbox = (function () {
 
           // Draw pHash canvas (inline scripts don't run via innerHTML).
           lbDetails.querySelectorAll('.lb-phash-canvas[data-phash]').forEach(function (canvas) {
-            var hex = canvas.dataset.phash;
-            if (!hex) return;
-            var ctx = canvas.getContext('2d');
-            var BITS = 256, SIDE = 16, BLOCK = 4;
-            var bigInt = BigInt('0x' + hex);
-            for (var idx = 0; idx < BITS; idx++) {
-              var bit = Number((bigInt >> BigInt(idx)) & 1n);
-              var row = Math.floor(idx / SIDE);
-              var col = idx % SIDE;
-              ctx.fillStyle = bit ? '#ffffff' : '#1a1a2e';
-              ctx.fillRect(col * BLOCK, row * BLOCK, BLOCK, BLOCK);
+            if (window.FaceOverlay) {
+              window.FaceOverlay.drawPhashCanvas(canvas);
             }
           });
 
           // Fetch and draw CLIP embedding grid (32×24 grayscale).
-          lbDetails.querySelectorAll('.lb-embed-wrap[data-asset-id]').forEach(function (wrap) {
-            var assetId = wrap.dataset.assetId;
-            var canvas = wrap.querySelector('.lb-embed-canvas');
-            if (!assetId || !canvas) return;
-            fetch('/api/assets/' + assetId + '/clip-embedding')
-              .then(function (r) { return r.json(); })
-              .then(function (data) {
-                var COLS = 32, ROWS = 24, BLOCK = 4;
-                if (!data.values || data.values.length !== COLS * ROWS) return;
-                wrap.style.display = '';
-                var ctx = canvas.getContext('2d');
-                for (var i = 0; i < data.values.length; i++) {
-                  var gray = Math.round(data.values[i] * 255);
-                  var col = i % COLS;
-                  var row = Math.floor(i / COLS);
-                  ctx.fillStyle = 'rgb(' + gray + ',' + gray + ',' + gray + ')';
-                  ctx.fillRect(col * BLOCK, row * BLOCK, BLOCK, BLOCK);
-                }
-              })
-              .catch(function () {});
-          });
+          if (window.FaceOverlay) {
+            window.FaceOverlay.loadEmbedCanvas(lbDetails, lbDetailAbort ? lbDetailAbort.signal : null);
+          }
+
+          // Bind Faces overlay to the injected Faces panel (hidden until Faces tab is active).
+          if (faceOverlay) {
+            faceOverlay.bindPanel(lbDetails.querySelector('[data-panel="faces"]'));
+          }
 
           // Wire tab buttons (injected via innerHTML don't have event listeners).
+          function activateTab(tabName) {
+            if (!lbDetails.querySelector('.lb-tab-btn[data-tab="' + tabName + '"]')) {
+              tabName = 'scores';
+            }
+            lbActiveTab = tabName;
+            lbDetails.querySelectorAll('.lb-tab-btn').forEach(function (b) {
+              var active = b.dataset.tab === tabName;
+              b.classList.toggle('active', active);
+              b.setAttribute('aria-selected', active ? 'true' : 'false');
+            });
+            lbDetails.querySelectorAll('.lb-tab-panel').forEach(function (p) {
+              p.classList.toggle('active', p.dataset.panel === tabName);
+            });
+            if (faceOverlay) {
+              faceOverlay.setVisible(tabName === 'faces');
+            }
+            if (tabName === 'clip') {
+              var panel = lbDetails.querySelector('[data-panel="clip"]');
+              if (panel && !panel.dataset.loaded && !panel.dataset.loading) {
+                lbLoadClipWords(panel);
+              }
+            }
+          }
+
           lbDetails.querySelectorAll('.lb-tab-btn').forEach(function (btn) {
             btn.addEventListener('click', function () {
-              var tabName = btn.dataset.tab;
-              lbDetails.querySelectorAll('.lb-tab-btn').forEach(function (b) {
-                var active = b.dataset.tab === tabName;
-                b.classList.toggle('active', active);
-                b.setAttribute('aria-selected', active ? 'true' : 'false');
-              });
-              lbDetails.querySelectorAll('.lb-tab-panel').forEach(function (p) {
-                p.classList.toggle('active', p.dataset.panel === tabName);
-              });
-              if (tabName === 'clip') {
-                var panel = lbDetails.querySelector('[data-panel="clip"]');
-                if (panel && !panel.dataset.loaded) {
-                  lbLoadClipWords(panel);
-                }
-              }
+              activateTab(btn.dataset.tab);
             });
           });
+
+          // Restore whichever tab was open on the previous image.
+          activateTab(lbActiveTab);
         })
         .catch(function (err) {
           if (err.name !== 'AbortError') {
@@ -199,6 +202,7 @@ window.SharedLightbox = (function () {
 
     function lbClose() {
       if (lbDetailAbort) { lbDetailAbort.abort(); lbDetailAbort = null; }
+      if (faceOverlay) faceOverlay.clear();
       var active = document.querySelector('.card--active');
       if (active) active.classList.remove('card--active');
       lightbox.style.display = 'none';

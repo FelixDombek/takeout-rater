@@ -13,6 +13,7 @@ Sub-commands:
 from __future__ import annotations
 
 import argparse
+import os
 import socket
 import sys
 from pathlib import Path
@@ -554,23 +555,42 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     configured yet.  In that case the UI shows a setup page that lets the user
     select the folder from their browser.
     """
-    print("Importing server framework …", flush=True)
+
+    def _serve_log(msg: str, *, end: str = "\n") -> None:
+        print(f"[serve] {msg}", end=end, flush=True)
+
+    def _serve_done(msg: str = "done.") -> None:
+        print(f" {msg}", flush=True)
+
+    _serve_log(f"Server CLI started (host={args.host}, port={args.port}, pid={os.getpid()}).")
+    _serve_log("Importing server framework (uvicorn) ...", end="")
     try:
         import uvicorn
     except ImportError:
+        _serve_done("failed.")
         print(
             "error: uvicorn is required for the serve command.\n"
             "       Install it with: pip install 'takeout-rater[web]'",
             file=sys.stderr,
+            flush=True,
         )
         return 1
+    _serve_done()
 
-    print("Loading application modules …", flush=True)
+    _serve_log("Loading configuration module ...", end="")
     from takeout_rater.config import get_db_root, get_photos_root
+
+    _serve_done()
+
+    _serve_log("Loading web application modules (FastAPI and routers) ...", end="")
     from takeout_rater.ui.app import create_app
 
+    _serve_done()
+
+    _serve_log("Reading library configuration ...", end="")
     photos_root = get_photos_root()
     db_root = get_db_root()
+    _serve_done(f"photos_root={photos_root}, db_root={db_root}.")
     conn = None
 
     if photos_root is not None and db_root is not None:
@@ -578,46 +598,65 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         from takeout_rater.db.schema import SchemaMismatchError
 
         db_path = library_db_path(db_root)
+        _serve_log(f"Checking library database at {db_path} ...", end="")
         if db_path.exists():
-            print("Opening library database …", flush=True)
+            _serve_done("found.")
+            _serve_log("Opening library database and applying migrations ...", end="")
             try:
                 conn = open_library_db(db_root)
             except SchemaMismatchError as exc:
+                _serve_done("schema mismatch.")
                 print(
                     f"error: {exc}\n       Database path: {db_path}",
                     file=sys.stderr,
                     flush=True,
                 )
                 return _EXIT_SCHEMA_MISMATCH
-            print("Database ready.", flush=True)
+            _serve_done()
         else:
+            _serve_done("not found (setup mode).")
             print(
                 f"note: library database not found at {db_path}\n"
                 "      Run 'takeout-rater index --db-root <db_root> <photos_root>' "
                 "to index your photos folder.\n"
                 "      The UI will remind you.",
+                flush=True,
             )
+    else:
+        _serve_log("No library configured yet -- starting in setup mode.")
 
-    print("Building application …", flush=True)
+    _serve_log("Building FastAPI application (templates, static files, routers) ...", end="")
     app = create_app(photos_root, conn, db_root=db_root)
+    _serve_done()
 
+    _serve_log(f"Checking port availability on {args.host}:{args.port} ...", end="")
     try:
         port = _find_free_port(args.host, args.port)
     except OSError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        _serve_done("failed.")
+        print(f"error: {exc}", file=sys.stderr, flush=True)
         return 1
+    _serve_done(f"using {args.host}:{port}.")
     if port != args.port:
-        print(f"note: port {args.port} is in use, using port {port} instead.", file=sys.stderr)
+        print(
+            f"note: port {args.port} is in use, using port {port} instead.",
+            file=sys.stderr,
+            flush=True,
+        )
 
     if conn is not None:
-        print(f"Starting takeout-rater UI at http://{args.host}:{port}/assets")
+        print(f"Starting takeout-rater UI at http://{args.host}:{port}/assets", flush=True)
     else:
-        print(f"Starting takeout-rater UI at http://{args.host}:{port}/setup")
-    print("Press Ctrl+C to stop.")
+        print(f"Starting takeout-rater UI at http://{args.host}:{port}/setup", flush=True)
+    print("Press Ctrl+C to stop.", flush=True)
 
+    _serve_log("Handing off to uvicorn.run() ...")
     uvicorn.run(app, host=args.host, port=port, log_level="info")
     if conn is not None:
+        _serve_log("Closing library database connection ...", end="")
         conn.close()
+        _serve_done()
+    _serve_log("Server shutdown complete.")
     return 0
 
 

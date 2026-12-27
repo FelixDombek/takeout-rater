@@ -33,6 +33,7 @@ from takeout_rater.scoring.scorers.base import (
     ScorerSpec,
     VariantSpec,
     _run_pipelined_batches,
+    check_scoring_cancelled,
     group_indices_by_shape,
 )
 from takeout_rater.scoring.shared_decode import open_rgb
@@ -334,6 +335,7 @@ class NIMAScorer(BaseScorer):
             tensors: list[Any] = []
             failed: set[int] = set()
             for i, path in enumerate(chunk):
+                check_scoring_cancelled()
                 try:
                     img = open_rgb(path)
                     tensors.append(to_tensor(img))
@@ -350,6 +352,7 @@ class NIMAScorer(BaseScorer):
             # Batch images of equal size together (thumbnails differ in
             # aspect ratio, so one stack over the whole chunk would fail).
             for group in group_indices_by_shape(tensors):
+                check_scoring_cancelled()
                 try:
                     batch = torch.stack([tensors[i] for i in group])
                     raw_out = self._model(batch)
@@ -364,6 +367,7 @@ class NIMAScorer(BaseScorer):
                 except RuntimeError:
                     # Fallback: score each image of the group individually.
                     for idx in group:
+                        check_scoring_cancelled()
                         try:
                             raw = float(self._model(tensors[idx].unsqueeze(0)).item())
                             sub_scores[idx] = _rescale(raw)

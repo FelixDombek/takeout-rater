@@ -220,3 +220,21 @@ def test_reset_library_refuses_while_detached_worker_still_runs(tmp_path: Path) 
     stuck.running = False
     stuck.done = True
     assert jobs_mod.running_job_types(app) == []
+
+
+def test_cancel_score_sets_cancelling_message_immediately(tmp_path: Path) -> None:
+    """POST /api/jobs/score/cancel immediately updates status message to Cancelling…."""
+    app = create_app(tmp_path, open_library_db(tmp_path), db_root=tmp_path)
+    client = TestClient(app, follow_redirects=False)
+    progress = JobProgress(job_type="score", running=True, message="Scoring blur… 10/100")
+    app.state.jobs = {"score": progress}
+
+    resp = client.post("/api/jobs/score/cancel")
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "cancelling"}
+    assert progress.cancel_event.is_set()
+
+    status = client.get("/api/jobs/status", params={"job_type": "score"}).json()
+    assert status["running"] is True
+    assert status["cancelled"] is True
+    assert status["message"] == "Cancelling…"

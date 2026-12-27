@@ -421,11 +421,4 @@ CLIP_VOCAB_SUBJECT_TERMS: frozenset[str] = frozenset(
 ) - {"abstract"}  # also listed as a style
 
 # De-duplicate while preserving order
-_seen: set[str] = set()
-_deduped: list[str] = []
-for _t in CLIP_VOCAB_TERMS:
-    if _t not in _seen:
-        _seen.add(_t)
-        _deduped.append(_t)
-CLIP_VOCAB_TERMS = _deduped
-del _seen, _deduped, _t
+CLIP_VOCAB_TERMS = list(dict.fromkeys(CLIP_VOCAB_TERMS))

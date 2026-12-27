@@ -214,6 +214,10 @@ def sharpness_raw(image_bgr: np.ndarray, kps: np.ndarray) -> float:
     import cv2
     from insightface.utils import face_align
 
+    from takeout_rater.faces.align import patch_insightface_face_align
+
+    patch_insightface_face_align()
+
     kps_arr = np.asarray(kps, dtype=np.float32)
     eye_dist = float(np.linalg.norm(kps_arr[1] - kps_arr[0]))
     # The 112 px ArcFace template has ~38 px between the eyes, ~0.75 of a face.
@@ -326,6 +330,8 @@ class FaceQuality:
     pitch: float = 0.0
     sharpness_raw: float = 0.0
     in_frame: float = 1.0
+    age: float | None = None
+    gender: int | None = None
 
     @property
     def height(self) -> float:
@@ -342,6 +348,8 @@ def build_face_quality(
     sharpness_raw_value: float,
     width: int,
     height: int,
+    age: float | None = None,
+    gender: int | None = None,
 ) -> FaceQuality:
     """Compute every dimension of one face from model outputs.
 
@@ -377,6 +385,8 @@ def build_face_quality(
         pitch=pitch,
         sharpness_raw=float(sharpness_raw_value),
         in_frame=frame,
+        age=float(age) if age is not None else None,
+        gender=int(gender) if gender is not None else None,
     )
 
 

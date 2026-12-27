@@ -98,12 +98,19 @@ def cluster_embeddings(mat: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]
         from sklearn.cluster import MiniBatchKMeans
 
         labels = MiniBatchKMeans(
-            n_clusters=k, random_state=_SEED, batch_size=4096, n_init=3
+            n_clusters=k,
+            random_state=_SEED,
+            batch_size=4096,
+            n_init=3,  # type: ignore[arg-type]
         ).fit_predict(mat)
     else:
         from sklearn.cluster import KMeans
 
-        labels = KMeans(n_clusters=k, random_state=_SEED, n_init=3).fit_predict(mat)
+        labels = KMeans(
+            n_clusters=k,
+            random_state=_SEED,
+            n_init=3,  # type: ignore[arg-type]
+        ).fit_predict(mat)
 
     centroids = np.zeros((k, mat.shape[1]), dtype=np.float32)
     for cid in range(k):
