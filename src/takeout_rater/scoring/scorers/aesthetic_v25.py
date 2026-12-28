@@ -210,7 +210,6 @@ def _try_load_trt_model() -> tuple[_TrtAestheticModel, Any, Any] | None:
         input_name=input_name,
         input_shape_chw=(3, INPUT_SIZE, INPUT_SIZE),
         max_batch_size=_infer_batch_size(),
-        fp16=True,
     )
     if session_info is None:
         return None

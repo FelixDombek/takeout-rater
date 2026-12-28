@@ -650,11 +650,8 @@ class TestFacesUIRoutes:
         assert "Detect Faces" in resp.text
         assert "Run Detection" in resp.text
         assert "Face Detection Runs" in resp.text
-        assert 'data-face-accelerator="tensorrt"' in resp.text
-        assert 'data-face-accelerator="gpu"' in resp.text
-        assert 'class="seg-tab active" id="face-accelerator-tensorrt"' in resp.text
-        assert "TensorRT" in resp.text
-        assert "CUDA" in resp.text
+        assert 'id="face-model"' in resp.text
+        assert 'id="face-det-thresh"' in resp.text
 
     def test_faces_page_has_face_clustering_card(self, face_client: TestClient) -> None:
         resp = face_client.get("/faces")

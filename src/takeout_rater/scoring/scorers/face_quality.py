@@ -149,6 +149,7 @@ def _onnx_providers(*, use_tensorrt: bool = True) -> list[Any]:
         build_trt_provider_entry,
         preload_ort_dlls,
         scorer_accelerator,
+        use_fp16,
     )
 
     preload_ort_dlls()
@@ -166,7 +167,7 @@ def _onnx_providers(*, use_tensorrt: bool = True) -> list[Any]:
         and "TensorrtExecutionProvider" in available
     ):
         providers.append(
-            build_trt_provider_entry(get_model_cache_dir("onnxruntime-trt"), fp16=True)
+            build_trt_provider_entry(get_model_cache_dir("onnxruntime-trt"), fp16=use_fp16())
         )
     if "CUDAExecutionProvider" in available:
         providers.append("CUDAExecutionProvider")

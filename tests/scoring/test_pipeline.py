@@ -65,7 +65,7 @@ def _make_thumbnail(thumbs_dir: Path, asset_id: int) -> Path:
 def test_run_scorer_returns_int(tmp_path: Path) -> None:
     conn = _open_in_memory()
     _add_asset(conn)
-    scorer = SimpleScorer.create(variant_id="blur")
+    scorer = SimpleScorer.create()
     num_scored = run_scorer(conn, scorer, tmp_path / "thumbs")
     assert isinstance(num_scored, int)
     assert num_scored >= 0
@@ -77,13 +77,13 @@ def test_run_scorer_writes_scores_when_thumb_present(tmp_path: Path) -> None:
     asset_id = _add_asset(conn)
     _make_thumbnail(thumbs_dir, asset_id)
 
-    scorer = SimpleScorer.create(variant_id="blur")
+    scorer = SimpleScorer.create()
     run_scorer(conn, scorer, thumbs_dir)
 
     scores = get_asset_scores(conn, asset_id)
-    assert len(scores) == 1
-    assert scores[0]["metric_key"] == "sharpness"
-    assert 0.0 <= scores[0]["value"] <= 100.0
+    assert {s["metric_key"] for s in scores} == {"sharpness", "brightness", "contrast", "noise"}
+    for s in scores:
+        assert 0.0 <= s["value"] <= 100.0
 
 
 def test_run_scorer_skips_missing_thumbnails(tmp_path: Path) -> None:
@@ -91,7 +91,7 @@ def test_run_scorer_skips_missing_thumbnails(tmp_path: Path) -> None:
     asset_id = _add_asset(conn)
     # No thumbnail created
 
-    scorer = SimpleScorer.create(variant_id="blur")
+    scorer = SimpleScorer.create()
     run_scorer(conn, scorer, tmp_path / "thumbs")
 
     scores = get_asset_scores(conn, asset_id)
@@ -105,7 +105,7 @@ def test_run_scorer_skip_existing_true(tmp_path: Path) -> None:
     asset_id = _add_asset(conn)
     _make_thumbnail(thumbs_dir, asset_id)
 
-    scorer = SimpleScorer.create(variant_id="blur")
+    scorer = SimpleScorer.create()
     num1 = run_scorer(conn, scorer, thumbs_dir, skip_existing=True)
     num2 = run_scorer(conn, scorer, thumbs_dir, skip_existing=True)
 
@@ -113,9 +113,9 @@ def test_run_scorer_skip_existing_true(tmp_path: Path) -> None:
     assert num1 == 1
     assert num2 == 0
 
-    # Only one score row should exist
+    # Four metric rows (sharpness, brightness, contrast, noise) should exist
     count = conn.execute("SELECT COUNT(*) FROM asset_scores").fetchone()[0]
-    assert count == 1
+    assert count == 4
 
 
 def test_skip_existing_does_not_hide_scores_from_browse(tmp_path: Path) -> None:
@@ -130,7 +130,7 @@ def test_skip_existing_does_not_hide_scores_from_browse(tmp_path: Path) -> None:
     asset_id = _add_asset(conn)
     _make_thumbnail(thumbs_dir, asset_id)
 
-    scorer = SimpleScorer.create(variant_id="blur")
+    scorer = SimpleScorer.create()
     spec = scorer.spec()
     scorer_id = spec.scorer_id
     metric_key = spec.all_metrics()[0].key
@@ -138,7 +138,7 @@ def test_skip_existing_does_not_hide_scores_from_browse(tmp_path: Path) -> None:
     # Second run — simulates clicking "Score" again from the UI
     run_scorer(conn, scorer, thumbs_dir, skip_existing=True)
 
-    results = list_assets_by_score(conn, scorer_id, metric_key, variant_id="blur")
+    results = list_assets_by_score(conn, scorer_id, metric_key, variant_id="default")
     assert len(results) == 1, "Scores should still be visible after a second skip_existing=True run"
 
 
@@ -149,14 +149,14 @@ def test_run_scorer_rerun(tmp_path: Path) -> None:
     asset_id = _add_asset(conn)
     _make_thumbnail(thumbs_dir, asset_id)
 
-    scorer = SimpleScorer.create(variant_id="blur")
+    scorer = SimpleScorer.create()
     run_scorer(conn, scorer, thumbs_dir, skip_existing=False)
     num2 = run_scorer(conn, scorer, thumbs_dir, skip_existing=False)
 
     # Second run should have re-scored the asset
     assert num2 == 1
     count = conn.execute("SELECT COUNT(*) FROM asset_scores").fetchone()[0]
-    assert count == 1  # overwritten, not duplicated
+    assert count == 4  # overwritten, not duplicated
 
 
 def test_run_scorer_progress_callback(tmp_path: Path) -> None:
@@ -167,7 +167,7 @@ def test_run_scorer_progress_callback(tmp_path: Path) -> None:
         _make_thumbnail(thumbs_dir, aid)
 
     calls: list[tuple[int, int]] = []
-    scorer = SimpleScorer.create(variant_id="blur")
+    scorer = SimpleScorer.create()
     run_scorer(
         conn, scorer, thumbs_dir, batch_size=2, on_progress=lambda d, t: calls.append((d, t))
     )
@@ -185,7 +185,7 @@ def test_run_scorer_diagnostics_callback(tmp_path: Path) -> None:
         _make_thumbnail(thumbs_dir, aid)
 
     calls: list[dict[str, object]] = []
-    scorer = SimpleScorer.create(variant_id="blur")
+    scorer = SimpleScorer.create()
     run_scorer(
         conn,
         scorer,
@@ -197,12 +197,12 @@ def test_run_scorer_diagnostics_callback(tmp_path: Path) -> None:
     assert calls
     latest = calls[-1]
     assert latest["scorer_id"] == "simple"
-    assert latest["variant_id"] == "blur"
+    assert latest["variant_id"] == "default"
     assert latest["score_assets_total"] == 3
     assert latest["score_assets_seen"] == 3
     assert latest["score_assets_with_thumbnails"] == 3
     assert latest["score_batches"] == 2
-    assert latest["score_rows_written"] == 3
+    assert latest["score_rows_written"] == 12
     assert "score_batch_ms_per_asset" in latest
 
 
@@ -213,12 +213,12 @@ def test_run_scorer_explicit_asset_ids(tmp_path: Path) -> None:
     for aid in ids:
         _make_thumbnail(thumbs_dir, aid)
 
-    scorer = SimpleScorer.create(variant_id="blur")
+    scorer = SimpleScorer.create()
     # Only score the first asset
     run_scorer(conn, scorer, thumbs_dir, asset_ids=[ids[0]])
 
     count = conn.execute("SELECT COUNT(*) FROM asset_scores").fetchone()[0]
-    assert count == 1
+    assert count == 4
 
 
 # ── run_scorer_by_id ──────────────────────────────────────────────────────────
@@ -230,18 +230,18 @@ def test_run_scorer_by_id_unknown_raises_key_error(tmp_path: Path) -> None:
         run_scorer_by_id(conn, "nonexistent_scorer", tmp_path / "thumbs")
 
 
-def test_run_scorer_by_id_simple_blur_variant(tmp_path: Path) -> None:
+def test_run_scorer_by_id_simple_default_variant(tmp_path: Path) -> None:
     conn = _open_in_memory()
     thumbs_dir = tmp_path / "thumbs"
     asset_id = _add_asset(conn)
     _make_thumbnail(thumbs_dir, asset_id)
 
-    num_scored = run_scorer_by_id(conn, "simple", thumbs_dir, variant_id="blur")
+    num_scored = run_scorer_by_id(conn, "simple", thumbs_dir, variant_id="default")
     assert isinstance(num_scored, int)
 
     scores = get_asset_scores(conn, asset_id)
-    assert len(scores) == 1
-    assert scores[0]["scorer_id"] == "simple"
+    assert len(scores) == 4
+    assert all(s["scorer_id"] == "simple" for s in scores)
 
 
 # ── error context ─────────────────────────────────────────────────────────────
@@ -254,7 +254,7 @@ def test_run_scorer_error_includes_scorer_id(tmp_path: Path) -> None:
     asset_id = _add_asset(conn)
     _make_thumbnail(thumbs_dir, asset_id)
 
-    scorer = SimpleScorer.create(variant_id="blur")
+    scorer = SimpleScorer.create()
     with (
         patch.object(scorer, "score_batch", side_effect=RuntimeError("inner boom")),
         pytest.raises(RuntimeError, match="simple"),
@@ -269,7 +269,7 @@ def test_run_scorer_error_includes_asset_path(tmp_path: Path) -> None:
     asset_id = _add_asset(conn)
     thumb = _make_thumbnail(thumbs_dir, asset_id)
 
-    scorer = SimpleScorer.create(variant_id="blur")
+    scorer = SimpleScorer.create()
     with (
         patch.object(scorer, "score_batch", side_effect=RuntimeError("inner boom")),
         pytest.raises(RuntimeError, match=re.escape(str(thumb))),
@@ -284,7 +284,7 @@ def test_run_scorer_error_is_logged(tmp_path: Path, caplog: pytest.LogCaptureFix
     asset_id = _add_asset(conn)
     _make_thumbnail(thumbs_dir, asset_id)
 
-    scorer = SimpleScorer.create(variant_id="blur")
+    scorer = SimpleScorer.create()
     with (
         caplog.at_level(logging.ERROR, logger="takeout_rater.scoring.pipeline"),
         patch.object(scorer, "score_batch", side_effect=RuntimeError("boom")),
@@ -292,7 +292,7 @@ def test_run_scorer_error_is_logged(tmp_path: Path, caplog: pytest.LogCaptureFix
     ):
         run_scorer(conn, scorer, thumbs_dir)
 
-    assert any("blur" in r.message and r.levelno == logging.ERROR for r in caplog.records)
+    assert any("default" in r.message and r.levelno == logging.ERROR for r in caplog.records)
 
 
 # ── end-to-end: index then score ──────────────────────────────────────────────
@@ -313,7 +313,7 @@ def test_index_then_score_pipeline(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     conn = open_library_db(tmp_path)
     thumbs_dir = tmp_path / "takeout-rater" / "thumbs"
 
-    scorer = SimpleScorer.create(variant_id="blur")
+    scorer = SimpleScorer.create()
     run_scorer(conn, scorer, thumbs_dir)
 
     thumbs = list(thumbs_dir.rglob("*.jpg"))
@@ -321,8 +321,8 @@ def test_index_then_score_pipeline(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
     scored = conn.execute("SELECT COUNT(*) FROM asset_scores").fetchone()[0]
     conn.close()
-    assert scored == len(thumbs), (
-        f"Expected {len(thumbs)} score rows (one per thumbnail), got {scored}"
+    assert scored == len(thumbs) * 4, (
+        f"Expected {len(thumbs) * 4} score rows (4 metrics per thumbnail), got {scored}"
     )
 
 
@@ -370,7 +370,7 @@ def test_run_scorer_cancels_mid_batch_cleanly(tmp_path: Path) -> None:
     for aid in ids:
         _make_thumbnail(thumbs_dir, aid)
 
-    scorer = SimpleScorer.create(variant_id="blur")
+    scorer = SimpleScorer.create()
     cancelled = False
     visited = 0
 
@@ -402,6 +402,30 @@ def test_run_scorer_cancels_mid_batch_cleanly(tmp_path: Path) -> None:
 def test_run_scorer_group_cancels_between_scorers(tmp_path: Path) -> None:
     """run_scorer_group stops between scorers within a shared batch when cancelled."""
     from takeout_rater.scoring.pipeline import run_scorer_group
+    from takeout_rater.scoring.scorers.base import BaseScorer, MetricSpec, ScorerSpec, VariantSpec
+
+    class _DummySecondScorer(BaseScorer):
+        @classmethod
+        def spec(cls) -> ScorerSpec:
+            return ScorerSpec(
+                scorer_id="dummy2",
+                display_name="Dummy 2",
+                variants=(
+                    VariantSpec(
+                        variant_id="default",
+                        display_name="Default",
+                        metrics=(MetricSpec(key="m", display_name="m"),),
+                    ),
+                ),
+                default_variant_id="default",
+            )
+
+        @classmethod
+        def is_available(cls) -> bool:
+            return True
+
+        def score_batch(self, image_paths: list[Path], *, variant_id: str | None = None):
+            return [{"m": 1.0} for _ in image_paths]
 
     conn = _open_in_memory()
     thumbs_dir = tmp_path / "thumbs"
@@ -409,8 +433,8 @@ def test_run_scorer_group_cancels_between_scorers(tmp_path: Path) -> None:
     for aid in ids:
         _make_thumbnail(thumbs_dir, aid)
 
-    s1 = SimpleScorer.create(variant_id="blur")
-    s2 = SimpleScorer.create(variant_id="noise")
+    s1 = SimpleScorer.create()
+    s2 = _DummySecondScorer.create()
     cancelled = False
     s2_calls = 0
     orig_s1 = s1.score_batch
@@ -424,7 +448,7 @@ def test_run_scorer_group_cancels_between_scorers(tmp_path: Path) -> None:
     def _s2_should_not_run(paths: list[Path]) -> list[dict[str, float]]:
         nonlocal s2_calls
         s2_calls += 1
-        return [{"noise": 1.0} for _ in paths]
+        return [{"m": 1.0} for _ in paths]
 
     with (
         patch.object(s1, "score_batch", side_effect=_s1_then_cancel),
@@ -438,8 +462,8 @@ def test_run_scorer_group_cancels_between_scorers(tmp_path: Path) -> None:
             cancel_check=lambda: cancelled,
         )
 
-    assert counts[("simple", "blur")] == 3
-    assert counts[("simple", "noise")] == 0
+    assert counts[("simple", "default")] == 3
+    assert counts[("dummy2", "default")] == 0
     assert s2_calls == 0
 
 
@@ -454,7 +478,7 @@ def test_run_scorer_group_cancels_mid_scorer(tmp_path: Path) -> None:
     for aid in ids:
         _make_thumbnail(thumbs_dir, aid)
 
-    scorer = SimpleScorer.create(variant_id="blur")
+    scorer = SimpleScorer.create()
     cancelled = False
     visited = 0
 
@@ -477,5 +501,5 @@ def test_run_scorer_group_cancels_mid_scorer(tmp_path: Path) -> None:
         )
 
     assert visited == 1
-    assert counts[("simple", "blur")] == 0
+    assert counts[("simple", "default")] == 0
     assert conn.execute("SELECT COUNT(*) FROM asset_scores").fetchone()[0] == 0

@@ -492,14 +492,14 @@ def test_sort_options_appear_after_scoring(tmp_path: Path) -> None:
     upsert_asset_scores(
         conn,
         "simple",
-        "blur",
+        "default",
         [(aid, "sharpness", float(i * 20)) for i, aid in enumerate(ids)],
     )
     app = create_app(tmp_path, conn, db_root=tmp_path)
     client = TestClient(app, follow_redirects=True)
     resp = client.get("/assets")
     assert resp.status_code == 200
-    assert "simple:blur:sharpness" in resp.text
+    assert "simple:default:sharpness" in resp.text
 
 
 def test_sort_by_unscored_metric_shows_helpful_message(tmp_path: Path) -> None:

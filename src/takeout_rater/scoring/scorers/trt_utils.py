@@ -72,20 +72,43 @@ def is_tensorrt_available() -> bool:
         return False
 
 
+def use_fp16() -> bool:
+    """Return whether FP16 precision is enabled in the Setup performance settings."""
+    try:
+        from takeout_rater.config import get_performance_settings
+
+        return bool(get_performance_settings().get("clip_fp16", True))
+    except Exception:  # noqa: BLE001
+        return True
+
+
 def scorer_accelerator() -> str:
     """Return the active scorer accelerator: ``"tensorrt"`` or ``"torch"``.
 
-    Honours ``TAKEOUT_RATER_SCORER_ACCELERATOR``:
-    - ``"auto"`` (default) or ``"tensorrt"``: returns ``"tensorrt"`` when
-      ONNX Runtime's ``TensorrtExecutionProvider`` is available, else ``"torch"``.
-    - ``"torch"``, ``"cuda"``, ``"cpu"``: disables TensorRT for scorers.
+    Resolution order:
+    1. ``TAKEOUT_RATER_SCORER_ACCELERATOR`` env var (if set):
+       - ``"torch"``, ``"cuda"``, ``"cpu"``, ``"off"``, ``"false"``, ``"0"``:
+         disables TensorRT for scorers.
+       - ``"auto"`` or ``"tensorrt"``: uses TensorRT when available.
+    2. Persisted Setup setting ``performance.accelerator`` (``"tensorrt"`` or
+       ``"cuda"``), defaulting to ``"tensorrt"``.
     """
-    raw = os.environ.get("TAKEOUT_RATER_SCORER_ACCELERATOR", "auto").strip().lower()
-    if raw in {"torch", "cuda", "cpu", "off", "false", "0"}:
-        return "torch"
-    if is_tensorrt_available():
-        return "tensorrt"
-    return "torch"
+    raw = os.environ.get("TAKEOUT_RATER_SCORER_ACCELERATOR", "").strip().lower()
+    if raw:
+        if raw in {"torch", "cuda", "cpu", "off", "false", "0"}:
+            return "torch"
+        return "tensorrt" if is_tensorrt_available() else "torch"
+
+    try:
+        from takeout_rater.config import get_performance_settings
+
+        configured = str(get_performance_settings().get("accelerator", "tensorrt")).strip().lower()
+        if configured == "cuda":
+            return "torch"
+    except Exception:  # noqa: BLE001
+        pass
+
+    return "tensorrt" if is_tensorrt_available() else "torch"
 
 
 def build_trt_provider_entry(
@@ -199,7 +222,7 @@ def create_trt_session(
     input_name: str,
     input_shape_chw: tuple[int, int, int],
     max_batch_size: int,
-    fp16: bool = True,
+    fp16: bool | None = None,
 ) -> tuple[Any, list[str]] | None:
     """Create an ONNX Runtime TensorRT session with explicit ``1..max_batch_size`` profile.
 
@@ -224,14 +247,15 @@ def create_trt_session(
 
     c, h, w = input_shape_chw
     max_bs = max(1, int(max_batch_size))
+    use_half = use_fp16() if fp16 is None else fp16
     trt_cache_root = cache_dir / "tensorrt"
     trt_entry = build_trt_provider_entry(
         trt_cache_root,
-        engine_subdir=f"bs{max_bs}",
+        engine_subdir=f"bs{max_bs}" if use_half else f"bs{max_bs}_fp32",
         min_shapes=f"{input_name}:1x{c}x{h}x{w}",
         opt_shapes=f"{input_name}:{max_bs}x{c}x{h}x{w}",
         max_shapes=f"{input_name}:{max_bs}x{c}x{h}x{w}",
-        fp16=fp16,
+        fp16=use_half,
     )
     providers: list[Any] = [trt_entry]
     if "CUDAExecutionProvider" in available:
@@ -434,7 +458,6 @@ def load_hf_classifier_trt(
         input_name=input_name,
         input_shape_chw=(3, h, w),
         max_batch_size=max_batch_size,
-        fp16=True,
     )
     if session_info is None:
         return None

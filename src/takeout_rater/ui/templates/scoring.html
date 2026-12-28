@@ -275,7 +275,7 @@
   <div class="sidebar-radio-group">
     <label class="sidebar-radio">
       <input type="radio" checked disabled>
-      <span>CLIP accelerator<small><code>performance.clip_accelerator</code> (auto / onnx / torch / tensorrt)</small></span>
+      <span>Accelerator<small><code>performance.accelerator</code> (tensorrt / cuda)</small></span>
     </label>
     <label class="sidebar-radio">
       <input type="radio" checked disabled>
@@ -283,13 +283,21 @@
     </label>
     <label class="sidebar-radio">
       <input type="radio" checked disabled>
-      <span>Torch fp16<small><code>performance.clip_fp16</code> (enabled / disabled)</small></span>
+      <span>Scorer batch size<small><code>performance.score_batch_size</code> (64 / 128 / 256)</small></span>
+    </label>
+    <label class="sidebar-radio">
+      <input type="radio" checked disabled>
+      <span>FP16 precision<small><code>performance.clip_fp16</code> (enabled / disabled)</small></span>
     </label>
   </div>
 
   <div class="sidebar-divider"></div>
   <div class="sidebar-section-title">Environment variables</div>
   <div class="sidebar-radio-group">
+    <label class="sidebar-radio">
+      <input type="radio" checked disabled>
+      <span><code>TAKEOUT_RATER_SCORER_ACCELERATOR</code><small>Override scorer accelerator (auto / tensorrt / torch).</small></span>
+    </label>
     <label class="sidebar-radio">
       <input type="radio" checked disabled>
       <span><code>TAKEOUT_RATER_SCORE_BATCH_SIZE</code><small>Override scorer batch size used by scoring jobs.</small></span>

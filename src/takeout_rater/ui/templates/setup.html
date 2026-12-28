@@ -98,33 +98,23 @@
 {% block content %}
 <div class="setup-layout sidebar-layout">
 <aside class="setup-sidebar app-sidebar">
-  <div class="sidebar-section-title">Indexing</div>
+  <div class="sidebar-section-title">Performance</div>
   <p class="sidebar-note">
-    These settings apply to future indexing and re-indexing jobs.
+    Applies to future indexing, scoring, search embedding, and face detection jobs.
   </p>
 
   <div class="sidebar-divider"></div>
-  <div class="sidebar-section-title">CLIP accelerator</div>
-  <div class="sidebar-radio-group" id="clip-accelerator-group">
+  <div class="sidebar-section-title">Accelerator</div>
+  <div class="sidebar-radio-group" id="accelerator-group">
     <label class="sidebar-radio">
-      <input type="radio" name="clip_accelerator" value="torch"
-             {% if performance.clip_accelerator == "torch" %}checked{% endif %}>
-      <span>Torch<small>Use the OpenCLIP PyTorch model directly.</small></span>
+      <input type="radio" name="accelerator" value="tensorrt"
+             {% if performance.accelerator == "tensorrt" %}checked{% endif %}>
+      <span>TensorRT<small>Use TensorRT FP16 wherever supported (fastest; one-time engine build per model).</small></span>
     </label>
     <label class="sidebar-radio">
-      <input type="radio" name="clip_accelerator" value="auto"
-             {% if performance.clip_accelerator == "auto" %}checked{% endif %}>
-      <span>Auto<small>Use ONNX Runtime CUDA when available, with slow-batch Torch fallback.</small></span>
-    </label>
-    <label class="sidebar-radio">
-      <input type="radio" name="clip_accelerator" value="onnx"
-             {% if performance.clip_accelerator == "onnx" %}checked{% endif %}>
-      <span>ONNX CUDA<small>Use ONNX Runtime CUDA with slow-batch Torch fallback.</small></span>
-    </label>
-    <label class="sidebar-radio">
-      <input type="radio" name="clip_accelerator" value="tensorrt"
-             {% if performance.clip_accelerator == "tensorrt" %}checked{% endif %}>
-      <span>TensorRT<small>Opt-in engine build through ONNX Runtime.</small></span>
+      <input type="radio" name="accelerator" value="cuda"
+             {% if performance.accelerator == "cuda" %}checked{% endif %}>
+      <span>CUDA<small>Use PyTorch / ONNX CUDA everywhere (instant startup, no engine builds).</small></span>
     </label>
   </div>
 
@@ -141,17 +131,29 @@
   </div>
 
   <div class="sidebar-divider"></div>
-  <div class="sidebar-section-title">Torch fp16</div>
+  <div class="sidebar-section-title">Scorer batch size</div>
+  <div class="sidebar-radio-group" id="score-batch-group">
+    {% for size in [64, 128, 256] %}
+    <label class="sidebar-radio">
+      <input type="radio" name="score_batch_size" value="{{ size }}"
+             {% if performance.score_batch_size == size %}checked{% endif %}>
+      <span>{{ size }}</span>
+    </label>
+    {% endfor %}
+  </div>
+
+  <div class="sidebar-divider"></div>
+  <div class="sidebar-section-title">FP16 precision</div>
   <div class="sidebar-radio-group" id="clip-fp16-group">
     <label class="sidebar-radio">
       <input type="radio" name="clip_fp16" value="1"
              {% if performance.clip_fp16 %}checked{% endif %}>
-      <span>Enabled<small>Use CUDA autocast for Torch CLIP inference.</small></span>
+      <span>Enabled<small>Use FP16 for CUDA and TensorRT inference (faster, lower VRAM).</small></span>
     </label>
     <label class="sidebar-radio">
       <input type="radio" name="clip_fp16" value="0"
              {% if not performance.clip_fp16 %}checked{% endif %}>
-      <span>Disabled<small>Use full precision Torch CLIP inference.</small></span>
+      <span>Disabled<small>Use full FP32 precision where supported.</small></span>
     </label>
   </div>
 
@@ -291,8 +293,9 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          clip_accelerator: selectedRadio('clip_accelerator'),
+          accelerator: selectedRadio('accelerator'),
           clip_batch_size: Number(selectedRadio('clip_batch_size')),
+          score_batch_size: Number(selectedRadio('score_batch_size')),
           clip_fp16: selectedRadio('clip_fp16') === '1'
         })
       })

@@ -145,7 +145,6 @@ def get_siglip2_trt_session(max_batch_size: int = 64) -> tuple[Any, Any] | None:
             input_name=SIGLIP2_IMAGE_INPUT_NAME,
             input_shape_chw=(3, SIGLIP2_IMAGE_SIZE, SIGLIP2_IMAGE_SIZE),
             max_batch_size=max_bs,
-            fp16=True,
         )
         if session_info is None:
             return None

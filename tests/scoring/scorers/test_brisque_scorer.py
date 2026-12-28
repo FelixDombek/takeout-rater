@@ -232,3 +232,52 @@ def test_score_one(tmp_path: Path) -> None:
         result = scorer.score_one(p)
     assert "brisque_quality" in result
     assert 0.0 <= result["brisque_quality"] <= 100.0
+
+
+def test_score_batch_uses_batched_reduction_none_and_falls_back_on_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Equal-shape images are batched in one piq.brisque(..., reduction='none') call."""
+    import torch
+    from PIL import Image
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    paths = []
+    for i in range(3):
+        p = tmp_path / f"same_{i}.jpg"
+        Image.new("RGB", (48, 32), color=(i * 70, 80, 120)).save(p, "JPEG")
+        paths.append(p)
+
+    calls: list[tuple[int, str | None]] = []
+
+    def _fake_brisque(x: torch.Tensor, **kwargs: object) -> torch.Tensor:
+        calls.append(
+            (
+                x.shape[0],
+                kwargs.get("reduction") if isinstance(kwargs.get("reduction"), str) else None,
+            )
+        )
+        return torch.tensor([10.0, 25.0, 40.0][: x.shape[0]], device=x.device)
+
+    scorer = _make_mock_scorer()
+    with patch("piq.brisque", side_effect=_fake_brisque):
+        results = scorer.score_batch(paths)
+
+    assert calls == [(3, "none")]
+    assert [r["brisque_quality"] for r in results] == pytest.approx([90.0, 75.0, 60.0])
+
+    # When one image in a batch triggers AssertionError, fallback still scores the valid neighbours.
+    def _flaky_brisque(x: torch.Tensor, **kwargs: object) -> torch.Tensor:
+        if x.shape[0] > 1:
+            raise AssertionError("uniform image in batch")
+        if float(x[0, 0, 0, 0]) < 0.05:
+            raise AssertionError("uniform image")
+        return torch.tensor(20.0, device=x.device)
+
+    with patch("piq.brisque", side_effect=_flaky_brisque):
+        fallback = scorer.score_batch(paths)
+
+    assert fallback[0]["brisque_quality"] == pytest.approx(0.0)
+    assert fallback[1]["brisque_quality"] == pytest.approx(80.0)
+    assert fallback[2]["brisque_quality"] == pytest.approx(80.0)

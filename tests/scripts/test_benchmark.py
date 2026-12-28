@@ -94,8 +94,8 @@ def test_run_benchmark_end_to_end_small_fast(
     assert [r["batch_size"] for r in data["imports"]] == [4, 8]
     assert all(r["images"] == 6 and r["error"] is None for r in data["imports"])
 
-    # SimpleScorer has 3 variants (blur, luminosity, noise).
-    assert len(data["scorers"]) == 3
+    # SimpleScorer has 1 unified variant ('default') computing all 4 metrics.
+    assert len(data["scorers"]) == 1
     assert all(r["status"] == "ok" and r["images"] == 6 for r in data["scorers"])
     assert len(data["shared_passes"]) == 1
     assert data["shared_passes"][0]["images"] == 6

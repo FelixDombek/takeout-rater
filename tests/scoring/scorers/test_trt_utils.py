@@ -12,9 +12,25 @@ from PIL import Image
 from takeout_rater.scoring.scorers import trt_utils
 
 
-def test_scorer_accelerator_respects_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_scorer_accelerator_respects_env_and_setup_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(trt_utils, "is_tensorrt_available", lambda: True)
     monkeypatch.delenv("TAKEOUT_RATER_SCORER_ACCELERATOR", raising=False)
+    monkeypatch.setattr(
+        "takeout_rater.config.get_performance_settings",
+        lambda: {"accelerator": "tensorrt"},
+    )
+    assert trt_utils.scorer_accelerator() == "tensorrt"
+
+    monkeypatch.setattr(
+        "takeout_rater.config.get_performance_settings",
+        lambda: {"accelerator": "cuda"},
+    )
+    assert trt_utils.scorer_accelerator() == "torch"
+
+    # Env var overrides the saved Setup setting.
+    monkeypatch.setenv("TAKEOUT_RATER_SCORER_ACCELERATOR", "tensorrt")
     assert trt_utils.scorer_accelerator() == "tensorrt"
 
     monkeypatch.setenv("TAKEOUT_RATER_SCORER_ACCELERATOR", "torch")

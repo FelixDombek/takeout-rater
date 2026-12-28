@@ -208,7 +208,7 @@ class CafeStyleScorer(BaseScorer):
             return
 
         from takeout_rater.config import get_model_cache_dir
-        from takeout_rater.scoring.scorers.trt_utils import load_hf_classifier_trt
+        from takeout_rater.scoring.scorers.trt_utils import load_hf_classifier_trt, use_fp16
 
         trt = load_hf_classifier_trt(
             _HF_MODEL,
@@ -225,7 +225,7 @@ class CafeStyleScorer(BaseScorer):
         use_cuda = torch.cuda.is_available()
         device = 0 if use_cuda else -1
         kwargs: dict[str, Any] = {"model": _HF_MODEL, "device": device, "top_k": _TOP_K}
-        if use_cuda:
+        if use_cuda and use_fp16():
             kwargs["dtype"] = torch.float16
         try:
             self._pipeline = pipeline("image-classification", **kwargs)

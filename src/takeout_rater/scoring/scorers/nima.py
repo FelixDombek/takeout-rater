@@ -347,8 +347,10 @@ class NIMAScorer(BaseScorer):
         def _infer(
             tensors: list[Any], failed: set[int], chunk: list[Path]
         ) -> list[dict[str, float]]:
+            from takeout_rater.scoring.scorers.trt_utils import use_fp16
+
             sub_scores = [_MIN_SCORE] * len(chunk)
-            use_amp = torch.cuda.is_available()
+            use_amp = torch.cuda.is_available() and use_fp16()
 
             # Batch images of equal size together (thumbnails differ in
             # aspect ratio, so one stack over the whole chunk would fail).
