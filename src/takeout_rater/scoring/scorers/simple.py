@@ -96,27 +96,19 @@ class SimpleScorer(BaseScorer):
             scorer_id="simple",
             display_name="Simple",
             description=(
-                "Four fast, Pillow-only image checks computed in one pass with no model download: "
-                "blur/sharpness (how in-focus the image is), luminosity (brightness), "
-                "contrast (tonal range), and noise level (graininess from low-light or high-ISO shots)."
+                "Four fast checks that need no model download: how in-focus the image is "
+                "(variance of an edge filter), how bright it is (mean greyscale "
+                "intensity), how wide its tonal range is (standard deviation of greyscale "
+                "intensity), and how grainy it is (difference between the image and a "
+                "slightly blurred copy, as RMS)."
             ),
-            technical_description=(
-                "Single-pass greyscale Pillow metrics (multi-threaded): "
-                "(1) Blur/Sharpness — variance of FIND_EDGES filter output; "
-                "(2) Luminosity — mean greyscale intensity; "
-                "(3) Contrast — greyscale standard deviation; "
-                "(4) Noise Level — RMS of Gaussian blur-difference (radius 1). "
-                "All metrics are normalised to 0–100."
-            ),
+            scale="0–100",
             version="1",
             variants=(
                 VariantSpec(
                     variant_id="default",
                     display_name="Default",
-                    description=(
-                        "Computes blur/sharpness, luminosity, contrast, and noise level "
-                        "together from a single greyscale pass."
-                    ),
+                    description="Computes all four checks together (one greyscale pass per photo).",
                     primary_metric_key="sharpness",
                     metrics=(
                         MetricSpec(

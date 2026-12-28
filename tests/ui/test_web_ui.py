@@ -391,6 +391,33 @@ def test_browse_page_has_clusters_nav_link(client: TestClient) -> None:
     assert "/clusterings" in resp.text
 
 
+# ── Scores tab ────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("partial", ["0", "1"])
+def test_scores_tab_label_and_description_tooltip(tmp_path: Path, partial: str) -> None:
+    from html import escape
+
+    from takeout_rater.db.queries import upsert_asset_scores
+    from takeout_rater.scoring.scorers.registry import list_specs
+
+    conn = _make_db()
+    asset_id = _add_asset(conn, "Photos/img.jpg")
+    upsert_asset_scores(conn, "aesthetic", "laion_v2", [(asset_id, "aesthetic", 6.5)])
+    upsert_asset_scores(conn, "brisque", "default", [(asset_id, "brisque_quality", 80.0)])
+    upsert_asset_scores(conn, "gone_scorer", "v1", [(asset_id, "m", 1.0)])
+    client = TestClient(create_app(tmp_path, conn, db_root=tmp_path))
+
+    html = client.get(f"/assets/{asset_id}?partial={partial}").text
+
+    specs = {s.scorer_id: s for s in list_specs()}
+    title = escape(f"{specs['aesthetic'].description}\nScale: 0–10")
+    assert f'title="{title}">aesthetic: <span class="lb-muted">laion_v2</span> – aesthetic' in html
+    assert ">brisque – brisque_quality<" in html
+    # A scorer that is no longer registered still shows its scores, without a tooltip.
+    assert '<td>gone_scorer: <span class="lb-muted">v1</span> – m</td>' in html
+
+
 # ── score range filter ────────────────────────────────────────────────────────
 
 

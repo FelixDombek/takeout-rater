@@ -80,24 +80,19 @@ class PersonalTasteScorer(LibraryScorer):
             display_name="Personal taste",
             description=(
                 "Learns what your Google Photos favourites have in common and ranks every "
-                "photo by how much it resembles them. Great for finding photos you would "
-                "like but never starred. Needs at least 10 favourites; uses the search "
-                "embeddings, so it needs no download and runs in seconds. Re-run after "
-                "indexing new photos."
+                "photo by how much it resembles them (class-balanced ridge regression on "
+                "the image embeddings, tuned by cross-validated ROC AUC; cf. arXiv "
+                "2612.19151). Great for finding photos you would like but never starred. "
+                "Needs at least 10 favourites; uses the search embeddings, so it needs no "
+                "download and runs in seconds. Re-run after indexing new photos."
             ),
-            technical_description=(
-                "Class-balanced ridge regression (favourite vs. not) on frozen, "
-                "L2-normalised image embeddings; score = projection onto the single "
-                "learned direction (cf. arXiv 2612.19151, 'Is One Direction Enough?'). "
-                "Ridge strength chosen by 5-fold cross-validated ROC AUC with folds made "
-                "of contiguous asset-id runs to limit burst leakage."
-            ),
+            scale="0–1 (percentile), plus a raw score from about −5 to 5",
             version="1",
             variants=(
                 VariantSpec(
                     variant_id="clip_l14",
                     display_name="CLIP ViT-L/14",
-                    description="Uses the CLIP embeddings computed during indexing.",
+                    description="Uses the embeddings computed during indexing (CLIP ViT-L/14).",
                     primary_metric_key="taste",
                     metrics=_METRICS,
                 ),
@@ -105,8 +100,8 @@ class PersonalTasteScorer(LibraryScorer):
                     variant_id="siglip2",
                     display_name="SigLIP 2",
                     description=(
-                        "Uses SigLIP 2 search embeddings (run the SigLIP 2 embedding pass "
-                        "on the Search page first)."
+                        "Uses the newer search embeddings (SigLIP 2). Run the SigLIP 2 "
+                        "embedding pass on the Search page first."
                     ),
                     primary_metric_key="taste",
                     metrics=_METRICS,

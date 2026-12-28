@@ -35,7 +35,10 @@ class MyScorer(BaseScorer):
         return ScorerSpec(
             scorer_id="my_scorer",  # stable, lowercase, underscore-separated
             display_name="My Scorer",
-            description="What this scorer measures and how.",
+            # Plain language first, technical terms in parentheses. Shown on the
+            # Scoring page and as a tooltip in the lightbox Scores tab.
+            description="What this scorer measures (algorithm or model name).",
+            scale="0–100",  # own line in the UI; add license="..." if users should know it
             variants=(
                 VariantSpec(
                     variant_id="default",

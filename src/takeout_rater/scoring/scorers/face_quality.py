@@ -216,29 +216,25 @@ class FaceQualityScorer(BaseScorer):
             scorer_id="face_quality",
             display_name="Face Quality",
             description=(
-                "Rates each person in a photo (eyes open, smiling, facing the camera, "
-                "sharpness, fully in frame) and estimates per-face age and gender for "
-                "the photo's Faces tab. Group shots are also judged by their worst face "
-                "so one blink sinks the frame — handy for picking the best shot of a burst."
+                "Rates the people in each photo: are the eyes open (eye aspect ratio from "
+                "facial landmarks), are they smiling (FER+ happiness probability), facing "
+                "the camera (head yaw and pitch), in focus (Laplacian variance of the "
+                "face crop), and fully in the frame (share of landmarks inside the "
+                "image), plus per-face age and gender estimates (genderage) for the "
+                "Faces tab. Group shots are judged by their worst face too, so one blink "
+                "sinks the frame, which is handy for picking the best shot of a burst. "
+                "Faces are found with InsightFace (buffalo_l); tiny background faces and "
+                "uncertain detections are ignored."
             ),
-            technical_description=(
-                "InsightFace buffalo_l SCRFD detection + 2d106det landmarks (eye aspect "
-                "ratio) + 1k3d68 (head yaw/pitch) + genderage (age/gender estimates); "
-                "FER+ (emotion-ferplus-8) happiness probability for smiles; "
-                "contrast-normalised Laplacian variance on a ≤48 px aligned face crop "
-                "for sharpness; in-frame landmark fraction and detection score for "
-                "cut-off/occlusion. Per-face attributes are stored in face_attributes; "
-                "photo-level metrics ignore faces < 35 % of the largest face's height "
-                "or with detection score < 0.6."
-            ),
+            scale="0–1, plus the number of faces",
             version="2",
             variants=(
                 VariantSpec(
                     variant_id="buffalo_l",
                     display_name="InsightFace buffalo_l + FER+",
                     description=(
-                        "InsightFace detection, landmarks, and gender/age estimation with "
-                        "the FER+ expression model."
+                        "Finds faces, facial landmarks, and age/gender estimates with one model "
+                        "(InsightFace buffalo_l) and reads smiles with another (FER+)."
                     ),
                     primary_metric_key="face_count",
                     metrics=_METRICS,
