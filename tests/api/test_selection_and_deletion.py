@@ -50,12 +50,15 @@ def _ids_by_name(conn: sqlite3.Connection) -> dict[str, int]:
 # ---------------------------------------------------------------------------
 
 
-def test_migration_v24_to_v25_creates_deletion_candidates_with_cascade(tmp_path: Path) -> None:
+def test_migration_v24_to_current_creates_deletion_candidates_and_favorite_override(
+    tmp_path: Path,
+) -> None:
     db_path = tmp_path / "legacy.sqlite"
     conn = open_db(db_path)
     migrate(conn)
-    # Simulate a pre-v25 database without deletion_candidates.
+    # Simulate a pre-v25 database without deletion_candidates or asset_favorite_overrides.
     conn.execute("DROP TABLE deletion_candidates")
+    conn.execute("DROP TABLE asset_favorite_overrides")
     conn.execute("PRAGMA user_version = 24")
     conn.commit()
 
@@ -65,6 +68,7 @@ def test_migration_v24_to_v25_creates_deletion_candidates_with_cascade(tmp_path:
         r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
     }
     assert "deletion_candidates" in tables
+    assert "asset_favorite_overrides" in tables
 
     # Insert an asset and a candidate, then verify ON DELETE CASCADE.
     conn.execute(
@@ -196,6 +200,10 @@ def test_deletion_candidates_crud_and_library_status(tmp_path: Path) -> None:
     listing = client.get("/api/deletion-candidates").json()
     assert listing["count"] == 2
     assert {it["asset_id"] for it in listing["items"]} == {ids["img0.jpg"], ids["img1.jpg"]}
+
+    ids_only = client.get("/api/deletion-candidates?ids_only=1").json()
+    assert ids_only["count"] == 2
+    assert set(ids_only["asset_ids"]) == {ids["img0.jpg"], ids["img1.jpg"]}
 
     # Remove one candidate.
     r_rm = client.delete(f"/api/deletion-candidates/{ids['img0.jpg']}")
@@ -450,10 +458,84 @@ def test_ui_includes_selection_mode_and_deletion_queue(tmp_path: Path) -> None:
     assert "selection-mode.css" in r_assets.text
     assert "selection-mode.js" in r_assets.text
     assert 'id="nav-delete-pill"' in r_assets.text
+    assert 'data-page-size="' in r_assets.text
 
     r_jobs = client.get("/jobs")
     assert r_jobs.status_code == 200
     assert 'id="card-delete"' in r_jobs.text
     assert 'id="delete-queue-list"' in r_jobs.text
     assert 'id="delete-physical"' in r_jobs.text
+    conn.close()
+
+
+def test_browse_range_ids_returns_ordered_slice_with_filters(tmp_path: Path) -> None:
+    photos, db_root, conn = _indexed_library(tmp_path, count=6)
+    # Give deterministic taken_at timestamps so ordering is strictly predictable.
+    rows = conn.execute("SELECT id, filename FROM assets ORDER BY filename").fetchall()
+    ordered_ids: list[int] = []
+    for idx, (aid, _fname) in enumerate(rows):
+        conn.execute("UPDATE assets SET taken_at = ? WHERE id = ?", (1_700_000_000 + idx * 10, aid))
+        ordered_ids.append(int(aid))
+    conn.commit()
+    # Default browse order is taken_at DESC, id DESC.
+    desc_ids = list(reversed(ordered_ids))
+
+    app = create_app(photos, conn, db_root=db_root)
+    client = TestClient(app)
+
+    # Inclusive slice [1..4]
+    r_slice = client.get("/assets?range_start=1&range_end=4")
+    assert r_slice.status_code == 200
+    assert r_slice.json() == {"asset_ids": desc_ids[1:5]}
+
+    # Reversed bounds (Shift-clicking upwards) return the same slice.
+    r_rev = client.get("/assets?range_start=4&range_end=1")
+    assert r_rev.status_code == 200
+    assert r_rev.json() == {"asset_ids": desc_ids[1:5]}
+
+    # Respects active browse filters (e.g. favorited=1).
+    fav_ids = [desc_ids[0], desc_ids[2], desc_ids[4]]
+    client.post("/api/selection/favorite", json={"asset_ids": fav_ids, "favorited": True})
+    r_fav = client.get("/assets?favorited=1&range_start=0&range_end=1")
+    assert r_fav.status_code == 200
+    assert r_fav.json() == {"asset_ids": [desc_ids[0], desc_ids[2]]}
+    conn.close()
+
+
+def test_user_favorite_override_survives_reindex_with_sidecar(tmp_path: Path) -> None:
+    photos = tmp_path / "photos"
+    album = photos / "AlbumA"
+    _write_photo(album / "fav_me.jpg", 1)
+    _write_photo(album / "unfav_me.jpg", 2)
+    (album / "fav_me.jpg.supplemental-metadata.json").write_text(
+        '{"title": "fav_me.jpg", "favorited": false}', encoding="utf-8"
+    )
+    (album / "unfav_me.jpg.supplemental-metadata.json").write_text(
+        '{"title": "unfav_me.jpg", "favorited": true}', encoding="utf-8"
+    )
+
+    db_root = tmp_path / "state"
+    conn = open_library_db(db_root)
+    run_index(photos, conn, db_root=db_root)
+    ids = _ids_by_name(conn)
+
+    # Initial sidecar values applied.
+    initial = dict(conn.execute("SELECT id, favorited FROM assets").fetchall())
+    assert initial[ids["fav_me.jpg"]] == 0
+    assert initial[ids["unfav_me.jpg"]] == 1
+
+    app = create_app(photos, conn, db_root=db_root)
+    client = TestClient(app)
+    client.post(
+        "/api/selection/favorite", json={"asset_ids": [ids["fav_me.jpg"]], "favorited": True}
+    )
+    client.post(
+        "/api/selection/favorite", json={"asset_ids": [ids["unfav_me.jpg"]], "favorited": False}
+    )
+
+    # Re-indexing must preserve both user favorite edits despite disagreeing sidecars.
+    run_index(photos, conn, db_root=db_root)
+    after = dict(conn.execute("SELECT id, favorited FROM assets").fetchall())
+    assert after[ids["fav_me.jpg"]] == 1
+    assert after[ids["unfav_me.jpg"]] == 0
     conn.close()

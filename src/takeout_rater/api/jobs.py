@@ -1707,7 +1707,16 @@ def start_rescan_job(body: _RescanStartBody, request: Request) -> JSONResponse:
                 )
                 safe_updates = {k: v for k, v in updates.items() if k in _ALLOWED_ASSET_COLS}
 
-                set_clause = ", ".join(f"{k} = ?" for k in safe_updates)
+                set_clause = ", ".join(
+                    (
+                        "favorited = COALESCE("
+                        "(SELECT favorited FROM asset_favorite_overrides"
+                        " WHERE asset_id = assets.id), ?)"
+                    )
+                    if k == "favorited"
+                    else f"{k} = ?"
+                    for k in safe_updates
+                )
                 worker_conn.execute(
                     f"UPDATE assets SET {set_clause} WHERE id = ?",  # noqa: S608
                     [*safe_updates.values(), asset_id],

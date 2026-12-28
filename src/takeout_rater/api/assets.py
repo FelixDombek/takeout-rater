@@ -590,6 +590,8 @@ def browse_assets(
     cursor_dir: str | None = None,
     cursor_key: str | None = None,
     cursor_id: int | None = None,
+    range_start: int | None = None,
+    range_end: int | None = None,
     conn: sqlite3.Connection = Depends(_get_conn),  # noqa: B008
 ) -> Response:
     """Render the browse page with paginated asset thumbnails.
@@ -633,11 +635,19 @@ def browse_assets(
     excluded_folders = list_excluded_folders(conn)
     files = _file_filter(name_regex, name_not, excluded_folders)
     page = max(1, page)
-    offset = (page - 1) * _PAGE_SIZE
-    is_partial = partial == "1"
-    # Fetch one extra row so infinite-scroll requests know whether another
-    # page follows without running a COUNT over the whole library each time.
-    fetch_limit = _PAGE_SIZE + 1
+    is_range = range_start is not None and range_end is not None
+    is_partial = partial == "1" and not is_range
+    if is_range:
+        assert range_start is not None and range_end is not None
+        lo = max(0, min(range_start, range_end))
+        hi = max(0, max(range_start, range_end))
+        offset = lo
+        fetch_limit = hi - lo + 1
+    else:
+        offset = (page - 1) * _PAGE_SIZE
+        # Fetch one extra row so infinite-scroll requests know whether another
+        # page follows without running a COUNT over the whole library each time.
+        fetch_limit = _PAGE_SIZE + 1
     count_total: Callable[[], int]
     fav_filter: bool | None = True if favorited == "1" else None
     dedup_enabled = dedupe != "0"
@@ -766,6 +776,9 @@ def browse_assets(
             files=files,
         )
         count_total = partial_fn(count_assets, conn, favorited=fav_filter, place=place, files=files)
+
+    if is_range:
+        return JSONResponse({"asset_ids": [a.id for a in assets]})
 
     if cursor is not None and cursor.direction == "before" and not use_multi_sort:
         # "before" pages end where the requested page's successor starts, so a

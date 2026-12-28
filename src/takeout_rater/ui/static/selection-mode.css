@@ -10,6 +10,18 @@
   outline-offset: -1px;
 }
 
+.sel-card.sel-queued-delete {
+  box-shadow: 0 0 0 3px #dc2626 !important;
+  outline: 2px solid #dc2626;
+  outline-offset: -1px;
+}
+
+.sel-card.sel-queued-delete.sel-selected {
+  box-shadow: 0 0 0 3px #2563eb, 0 0 0 6px #dc2626 !important;
+  outline: 2px solid #2563eb;
+  outline-offset: -1px;
+}
+
 .sel-check {
   position: absolute;
   top: 6px;

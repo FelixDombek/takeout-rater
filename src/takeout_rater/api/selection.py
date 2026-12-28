@@ -28,6 +28,7 @@ from takeout_rater.db.queries import (
     create_manual_album,
     get_album,
     list_albums,
+    list_deletion_candidate_ids,
     list_deletion_candidates,
     remove_deletion_candidates,
     set_assets_favorited,
@@ -120,9 +121,13 @@ def api_add_to_album(
 
 @router.get("/api/deletion-candidates")
 def api_list_deletion_candidates(
+    ids_only: bool = False,
     conn: sqlite3.Connection = Depends(_get_conn),  # noqa: B008
 ) -> JSONResponse:
-    """Return all currently queued deletion candidates."""
+    """Return all currently queued deletion candidates (or only their IDs)."""
+    if ids_only:
+        ids = list_deletion_candidate_ids(conn)
+        return JSONResponse({"count": len(ids), "asset_ids": ids})
     items = list_deletion_candidates(conn)
     return JSONResponse({"count": len(items), "items": items})
 

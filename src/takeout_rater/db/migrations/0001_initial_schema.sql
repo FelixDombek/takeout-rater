@@ -354,4 +354,11 @@ CREATE TABLE IF NOT EXISTS deletion_candidates (
 CREATE INDEX IF NOT EXISTS idx_deletion_candidates_added_at
     ON deletion_candidates (added_at DESC, asset_id DESC);
 
-PRAGMA user_version = 25;
+-- User favorite/unfavorite overrides preserved across sidecar re-imports (schema v26)
+CREATE TABLE IF NOT EXISTS asset_favorite_overrides (
+    asset_id    INTEGER PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+    favorited   INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL
+);
+
+PRAGMA user_version = 26;

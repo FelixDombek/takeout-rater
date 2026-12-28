@@ -20,7 +20,12 @@
 
   var CARD_SELECTOR = '[data-lb-id], .mlt-card[href^="/assets/"]';
   var selectedIds = new Set();
+  var queuedDeleteIds = new Set();
+  var queuedDeleteLoadedCount = -1;
   var lastAnchorId = null;
+  var lastAnchorPos = null;
+  var selectionGeneration = 0;
+  var pendingRangeFetches = 0;
   var toolbarEl = null;
   var countEl = null;
   var modalEl = null;
@@ -70,11 +75,38 @@
     if (aid === null) return;
     var isSel = selectedIds.has(aid);
     card.classList.toggle('sel-selected', isSel);
+    card.classList.toggle('sel-queued-delete', queuedDeleteIds.has(aid));
     var btn = card.querySelector(':scope > .sel-check');
     if (btn) {
       btn.setAttribute('aria-pressed', isSel ? 'true' : 'false');
       btn.textContent = isSel ? '\u2713' : '';
     }
+  }
+
+  function refreshQueuedDeleteIds(expectedCount) {
+    var n = parseInt(expectedCount, 10) || 0;
+    if (n <= 0) {
+      queuedDeleteIds.clear();
+      queuedDeleteLoadedCount = 0;
+      syncAllVisuals();
+      return;
+    }
+    if (n === queuedDeleteLoadedCount && queuedDeleteIds.size === n) return;
+    fetch('/api/deletion-candidates?ids_only=1')
+      .then(function (r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.json();
+      })
+      .then(function (data) {
+        queuedDeleteIds.clear();
+        (data.asset_ids || []).forEach(function (id) {
+          var num = parseInt(id, 10);
+          if (Number.isFinite(num) && num > 0) queuedDeleteIds.add(num);
+        });
+        queuedDeleteLoadedCount = queuedDeleteIds.size;
+        syncAllVisuals();
+      })
+      .catch(function () { /* ignore */ });
   }
 
   function syncAllVisuals() {
@@ -83,19 +115,105 @@
     document.querySelectorAll('.sel-card').forEach(syncCardVisual);
     if (toolbarEl && countEl) {
       toolbarEl.classList.toggle('visible', active);
-      countEl.textContent = selectedIds.size + ' selected';
+      countEl.textContent =
+        selectedIds.size + ' selected' + (pendingRangeFetches > 0 ? ' (loading range\u2026)' : '');
+      setToolbarBusy(pendingRangeFetches > 0);
     }
   }
 
   function clearSelection() {
+    selectionGeneration++;
+    pendingRangeFetches = 0;
     selectedIds.clear();
     lastAnchorId = null;
+    lastAnchorPos = null;
     syncAllVisuals();
+  }
+
+  function virtualPosForCard(card) {
+    if (!card || !card.closest) return null;
+    var grid = card.closest('#photo-grid[data-page-size]');
+    if (!grid) return null;
+    var pageSize = parseInt(grid.dataset.pageSize, 10);
+    if (!Number.isFinite(pageSize) || pageSize <= 0) return null;
+    var block = card.closest('.page-block[data-page-anchor]');
+    if (!block) return null;
+    var pageNum = parseInt(block.dataset.pageAnchor, 10);
+    if (!Number.isFinite(pageNum) || pageNum < 1) return null;
+    var pageCards = block.querySelectorAll('.sel-card');
+    var idxInPage = -1;
+    for (var i = 0; i < pageCards.length; i++) {
+      if (pageCards[i] === card) {
+        idxInPage = i;
+        break;
+      }
+    }
+    if (idxInPage === -1) return null;
+    return {
+      page: pageNum,
+      indexInPage: idxInPage,
+      globalIndex: (pageNum - 1) * pageSize + idxInPage,
+    };
+  }
+
+  function hasUnloadedPagesBetween(pageA, pageB) {
+    var grid = document.getElementById('photo-grid');
+    if (!grid) return false;
+    var lo = Math.min(pageA, pageB);
+    var hi = Math.max(pageA, pageB);
+    for (var p = lo; p <= hi; p++) {
+      var block = grid.querySelector('.page-block[data-page-anchor="' + p + '"]');
+      if (!block || block.classList.contains('page-placeholder')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function fetchVirtualRange(loIdx, hiIdx) {
+    var gen = selectionGeneration;
+    var url = new URL(global.location.href);
+    url.searchParams.delete('page');
+    url.searchParams.delete('partial');
+    url.searchParams.delete('cursor_dir');
+    url.searchParams.delete('cursor_key');
+    url.searchParams.delete('cursor_id');
+    url.searchParams.set('range_start', String(loIdx));
+    url.searchParams.set('range_end', String(hiIdx));
+
+    pendingRangeFetches++;
+    syncAllVisuals();
+
+    fetch(url.toString())
+      .then(function (r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.json();
+      })
+      .then(function (data) {
+        if (gen !== selectionGeneration) return;
+        (data.asset_ids || []).forEach(function (id) {
+          var num = parseInt(id, 10);
+          if (Number.isFinite(num) && num > 0) selectedIds.add(num);
+        });
+      })
+      .catch(function (err) {
+        if (gen !== selectionGeneration) return;
+        if (typeof global.showError === 'function') {
+          global.showError('Failed to select range: ' + err.message);
+        }
+      })
+      .finally(function () {
+        if (gen !== selectionGeneration) return;
+        pendingRangeFetches = Math.max(0, pendingRangeFetches - 1);
+        syncAllVisuals();
+      });
   }
 
   function handleCheckboxClick(e, card, aid) {
     e.preventDefault();
     e.stopPropagation();
+
+    var targetPos = virtualPosForCard(card);
 
     if (e.shiftKey && lastAnchorId !== null) {
       var cards = Array.from(document.querySelectorAll('.sel-card'));
@@ -106,6 +224,26 @@
         if (cid === lastAnchorId && idxAnchor === -1) idxAnchor = i;
         if (cards[i] === card) idxTarget = i;
       }
+
+      // In virtualized grids (#photo-grid), scrolling far unloads earlier page
+      // blocks (or skips intermediate pages entirely). Ask the server for all
+      // asset IDs in [lo..hi] under the exact active filters & sort order.
+      var needsServerRange =
+        lastAnchorPos !== null &&
+        targetPos !== null &&
+        (idxAnchor === -1 || hasUnloadedPagesBetween(lastAnchorPos.page, targetPos.page));
+
+      if (needsServerRange) {
+        var loIdx = Math.min(lastAnchorPos.globalIndex, targetPos.globalIndex);
+        var hiIdx = Math.max(lastAnchorPos.globalIndex, targetPos.globalIndex);
+        selectedIds.add(lastAnchorId);
+        selectedIds.add(aid);
+        lastAnchorId = aid;
+        lastAnchorPos = targetPos;
+        fetchVirtualRange(loIdx, hiIdx);
+        return;
+      }
+
       if (idxAnchor !== -1 && idxTarget !== -1) {
         var lo = Math.min(idxAnchor, idxTarget);
         var hi = Math.max(idxAnchor, idxTarget);
@@ -114,6 +252,7 @@
           if (rid !== null) selectedIds.add(rid);
         }
         lastAnchorId = aid;
+        lastAnchorPos = targetPos;
         syncAllVisuals();
         return;
       }
@@ -125,6 +264,7 @@
       selectedIds.add(aid);
     }
     lastAnchorId = aid;
+    lastAnchorPos = targetPos;
     syncAllVisuals();
   }
 
@@ -164,7 +304,7 @@
 
   function setToolbarBusy(busy) {
     if (!toolbarEl) return;
-    toolbarEl.querySelectorAll('button').forEach(function (b) {
+    toolbarEl.querySelectorAll('button:not(.sel-btn-ghost)').forEach(function (b) {
       b.disabled = busy;
     });
   }
@@ -241,6 +381,8 @@
         return r.json();
       })
       .then(function (data) {
+        ids.forEach(function (id) { queuedDeleteIds.add(id); });
+        queuedDeleteLoadedCount = data.count;
         if (typeof global.updateDeletionCandidatesBadge === 'function') {
           global.updateDeletionCandidatesBadge(data.count);
         }
@@ -432,6 +574,9 @@
   function init() {
     buildToolbar();
     scanRoot(document.body);
+    if (typeof global._deletionCandidatesCount === 'number') {
+      refreshQueuedDeleteIds(global._deletionCandidatesCount);
+    }
 
     var observer = new MutationObserver(function (mutations) {
       mutations.forEach(function (m) {
@@ -459,6 +604,7 @@
   global.SelectionMode = {
     clear: clearSelection,
     getSelectedIds: function () { return Array.from(selectedIds); },
+    onDeletionQueueCount: refreshQueuedDeleteIds,
   };
 
   if (document.readyState === 'loading') {

@@ -1216,7 +1216,17 @@ def run_index(
         insert_cols = [k for k in asset if k != "id"]
         columns = ", ".join(insert_cols)
         placeholders = ", ".join("?" for _ in insert_cols)
-        update_pairs = ", ".join(f"{k} = excluded.{k}" for k in insert_cols if k != "relpath")
+        update_pairs = ", ".join(
+            (
+                "favorited = COALESCE("
+                "(SELECT favorited FROM asset_favorite_overrides WHERE asset_id = assets.id),"
+                " excluded.favorited)"
+            )
+            if k == "favorited"
+            else f"{k} = excluded.{k}"
+            for k in insert_cols
+            if k != "relpath"
+        )
         sql = (
             f"INSERT INTO assets ({columns}) VALUES ({placeholders})"  # noqa: S608
             f" ON CONFLICT(relpath) DO UPDATE SET {update_pairs}"

@@ -176,8 +176,19 @@ def upsert_asset(conn: sqlite3.Connection, asset: dict[str, Any]) -> int:
     insert_cols = [k for k in asset if k != "id"]
     columns = ", ".join(insert_cols)
     placeholders = ", ".join("?" for _ in insert_cols)
-    # On conflict, update all columns except relpath (the conflict key) and id
-    update_pairs = ", ".join(f"{k} = excluded.{k}" for k in insert_cols if k != "relpath")
+    # On conflict, update all columns except relpath (the conflict key) and id.
+    # Preserve explicit user favorite/unfavorite edits against sidecar re-imports.
+    update_pairs = ", ".join(
+        (
+            "favorited = COALESCE("
+            "(SELECT favorited FROM asset_favorite_overrides WHERE asset_id = assets.id),"
+            " excluded.favorited)"
+        )
+        if k == "favorited"
+        else f"{k} = excluded.{k}"
+        for k in insert_cols
+        if k != "relpath"
+    )
     sql = (
         f"INSERT INTO assets ({columns}) VALUES ({placeholders})"  # noqa: S608
         f" ON CONFLICT(relpath) DO UPDATE SET {update_pairs}"
@@ -4084,13 +4095,31 @@ def set_assets_favorited(conn: sqlite3.Connection, asset_ids: list[int], favorit
     if not unique_ids:
         return 0
     val = 1 if favorited else 0
+    now = int(time.time())
     updated = 0
     for start in range(0, len(unique_ids), 900):
         chunk = unique_ids[start : start + 900]
         marks = ",".join("?" * len(chunk))
+        existing = [
+            int(r[0])
+            for r in conn.execute(
+                f"SELECT id FROM assets WHERE id IN ({marks})",  # noqa: S608
+                chunk,
+            ).fetchall()
+        ]
+        if not existing:
+            continue
+        emarks = ",".join("?" * len(existing))
         cur = conn.execute(
-            f"UPDATE assets SET favorited = ? WHERE id IN ({marks})",  # noqa: S608
-            [val, *chunk],
+            f"UPDATE assets SET favorited = ? WHERE id IN ({emarks})",  # noqa: S608
+            [val, *existing],
+        )
+        conn.executemany(
+            "INSERT INTO asset_favorite_overrides (asset_id, favorited, updated_at)"
+            " VALUES (?, ?, ?)"
+            " ON CONFLICT(asset_id) DO UPDATE SET"
+            "   favorited = excluded.favorited, updated_at = excluded.updated_at",
+            [(aid, val, now) for aid in existing],
         )
         updated += cur.rowcount
     conn.commit()
@@ -4199,6 +4228,14 @@ def count_deletion_candidates(conn: sqlite3.Connection) -> int:
         "SELECT COUNT(*) FROM deletion_candidates dc JOIN assets a ON a.id = dc.asset_id"
     ).fetchone()
     return int(row[0]) if row else 0
+
+
+def list_deletion_candidate_ids(conn: sqlite3.Connection) -> list[int]:
+    """Return asset IDs currently queued in ``deletion_candidates``."""
+    rows = conn.execute(
+        "SELECT dc.asset_id FROM deletion_candidates dc JOIN assets a ON a.id = dc.asset_id"
+    ).fetchall()
+    return [int(r[0]) for r in rows]
 
 
 def list_deletion_candidates(conn: sqlite3.Connection) -> list[dict[str, Any]]:
