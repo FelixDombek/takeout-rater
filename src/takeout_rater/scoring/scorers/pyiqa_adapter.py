@@ -304,6 +304,9 @@ class PyIQAScorer(BaseScorer):
             tensors: list[Any], failed: set[int], chunk: list[Path]
         ) -> list[dict[str, float]]:
             sub_scores = [0.0] * len(chunk)
+            # NIQE is statistical math that requires float32; neural metrics (MUSIQ, TOPIQ)
+            # benefit from FP16 autocast on CUDA.
+            use_amp = torch.cuda.is_available() and self.variant_id != "niqe"
 
             # Batch images of equal size together (thumbnails differ in
             # aspect ratio, so one stack over the whole chunk would fail).
@@ -311,11 +314,15 @@ class PyIQAScorer(BaseScorer):
                 check_scoring_cancelled()
                 try:
                     batch = torch.stack([tensors[i] for i in group])
-                    raw_out = self._metric(batch)
+                    with (
+                        torch.inference_mode(),
+                        torch.autocast(device_type="cuda", dtype=torch.float16, enabled=use_amp),
+                    ):
+                        raw_out = self._metric(batch)
                     # pyiqa metrics return (N,) or (N, 1); fall back if scalar.
                     if raw_out.dim() == 0:
                         raise RuntimeError("scalar output — fall back to per-image")
-                    values: list[float] = raw_out.reshape(-1).tolist()
+                    values: list[float] = raw_out.float().reshape(-1).tolist()
                     if len(values) != len(group):
                         raise RuntimeError("unexpected output shape — fall back to per-image")
                     for j, idx in enumerate(group):
@@ -325,7 +332,13 @@ class PyIQAScorer(BaseScorer):
                     for idx in group:
                         check_scoring_cancelled()
                         try:
-                            raw = float(self._metric(tensors[idx].unsqueeze(0)).item())
+                            with (
+                                torch.inference_mode(),
+                                torch.autocast(
+                                    device_type="cuda", dtype=torch.float16, enabled=use_amp
+                                ),
+                            ):
+                                raw = float(self._metric(tensors[idx].unsqueeze(0)).float().item())
                             sub_scores[idx] = _to_higher_is_better(self.variant_id, raw)
                         except (OSError, ValueError, RuntimeError):
                             pass

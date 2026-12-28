@@ -576,7 +576,10 @@ def test_jobs_page_returns_200_with_db(client_with_db: TestClient) -> None:
     resp = client_with_db.get("/jobs")
     assert resp.status_code == 200
     assert "text/html" in resp.headers["content-type"]
-    assert "nav-job-running" in resp.text
+    assert "/static/base.css" in resp.text
+    css_resp = client_with_db.get("/static/base.css")
+    assert css_resp.status_code == 200
+    assert "nav-job-running" in css_resp.text
 
 
 def test_jobs_status_includes_embedding_map_progress(tmp_path: Path) -> None:

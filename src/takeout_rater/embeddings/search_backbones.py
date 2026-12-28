@@ -159,6 +159,29 @@ def encode_images(key: str, images: list[Any]) -> np.ndarray:
     """
     import torch
 
+    if key == SIGLIP2_MODEL_KEY and images:
+        from takeout_rater.scoring.scorers.siglip2_backbone import (
+            SIGLIP2_IMAGE_INPUT_NAME,
+            SIGLIP2_IMAGE_OUTPUT_NAME,
+            get_siglip2_trt_session,
+        )
+        from takeout_rater.scoring.scorers.trt_utils import run_trt_session
+
+        trt_bundle = get_siglip2_trt_session(max_batch_size=max(64, len(images)))
+        if trt_bundle is not None:
+            session, preprocess = trt_bundle
+            batch_t = torch.stack([preprocess(img) for img in images]).float()
+            if torch.cuda.is_available():
+                batch_t = batch_t.pin_memory().to("cuda", non_blocking=True)
+            out = np.asarray(
+                run_trt_session(
+                    session, SIGLIP2_IMAGE_INPUT_NAME, SIGLIP2_IMAGE_OUTPUT_NAME, batch_t
+                ),
+                dtype=np.float32,
+            )
+            norms = np.linalg.norm(out, axis=-1, keepdims=True)
+            return out / np.maximum(norms, 1e-12)
+
     model, preprocess, _tokenizer, device = get_backbone(key).loader()
     batch = torch.stack([preprocess(img) for img in images]).to(device)
     dtype = _model_dtype(model)
