@@ -42,6 +42,10 @@ _SCORE_BATCH_SIZE: int = 32
 #: Batches decoded ahead on a background thread while the GPU runs BRISQUE.
 _PREFETCH_BATCHES: int = 1
 
+#: Minimum width/height (px) required by ``piq.brisque`` (its 2× downscale uses
+#: 4-px bicubic reflect padding, so sides < 8 px raise IndexError/AssertionError).
+_MIN_SIDE_PX: int = 8
+
 
 def _invert_raw(raw: float) -> float:
     raw_clamped = max(0.0, min(_RAW_MAX, raw))
@@ -165,7 +169,18 @@ class BRISQUEScorer(BaseScorer):
                     # piq._ggd_parameters).  Short-circuit them here so they score
                     # 0.0 without forcing the rest of the 32-image GPU batch to
                     # fall back to per-image execution.
-                    if float((tensor.amax() - tensor.amin()).item()) < 1e-6:
+                    if min(tensor.shape[1], tensor.shape[2]) < _MIN_SIDE_PX:
+                        _logger.debug(
+                            "Scorer %r skipping tiny image %s (%dx%d < %d px, score=0.0)",
+                            self.spec().scorer_id,
+                            path,
+                            tensor.shape[2],
+                            tensor.shape[1],
+                            _MIN_SIDE_PX,
+                        )
+                        failed.add(i)
+                        tensors.append(None)
+                    elif float((tensor.amax() - tensor.amin()).item()) < 1e-6:
                         _logger.debug(
                             "Scorer %r skipping constant-colour image %s (score=0.0)",
                             self.spec().scorer_id,
@@ -204,7 +219,7 @@ class BRISQUEScorer(BaseScorer):
                     values: list[float] = raw_out.float().reshape(-1).tolist()
                     for j, idx in enumerate(group):
                         sub_scores[idx] = _invert_raw(float(values[j]))
-                except (OSError, ValueError, RuntimeError, AssertionError):
+                except (OSError, ValueError, RuntimeError, AssertionError, IndexError):
                     for idx in group:
                         check_scoring_cancelled()
                         try:
@@ -212,7 +227,13 @@ class BRISQUEScorer(BaseScorer):
                             with torch.inference_mode():
                                 raw = float(piq.brisque(single, data_range=1.0).item())
                             sub_scores[idx] = _invert_raw(raw)
-                        except (OSError, ValueError, RuntimeError, AssertionError) as exc:
+                        except (
+                            OSError,
+                            ValueError,
+                            RuntimeError,
+                            AssertionError,
+                            IndexError,
+                        ) as exc:
                             _logger.warning(
                                 "Scorer %r failed on %s: %s",
                                 self.spec().scorer_id,

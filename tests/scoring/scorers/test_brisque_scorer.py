@@ -315,3 +315,30 @@ def test_score_batch_constant_image_skips_piq_without_spoiling_batch(
     assert seen_batch_sizes == [2]
     assert [r["brisque_quality"] for r in results] == pytest.approx([85.0, 0.0, 65.0])
     assert caplog.records == []
+
+
+def test_score_batch_skips_tiny_or_skinny_images_and_catches_index_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Images with a side < 8 px (which trigger piq reflect_padding IndexError) score 0.0."""
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    skinny3 = tmp_path / "skinny3.png"
+    skinny6 = tmp_path / "skinny6.png"
+    valid = tmp_path / "valid.png"
+    _save_non_uniform_image(skinny3, (3, 64), (40, 80, 120))
+    _save_non_uniform_image(skinny6, (64, 6), (40, 80, 120))
+    _save_non_uniform_image(valid, (48, 32), (80, 90, 100))
+
+    scorer = _make_mock_scorer()
+    with patch("piq.brisque", return_value=torch.tensor([20.0])):
+        results = scorer.score_batch([skinny3, valid, skinny6])
+
+    assert [r["brisque_quality"] for r in results] == pytest.approx([0.0, 80.0, 0.0])
+
+    # Unexpected IndexError from piq is also caught gracefully.
+    with patch("piq.brisque", side_effect=IndexError("index 3 is out of bounds")):
+        err_res = scorer.score_batch([valid])
+    assert err_res[0]["brisque_quality"] == pytest.approx(0.0)
