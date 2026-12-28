@@ -97,7 +97,10 @@ class PersonalTasteScorer(LibraryScorer):
                 VariantSpec(
                     variant_id="clip_l14",
                     display_name="CLIP ViT-L/14",
-                    description="Uses the CLIP embeddings computed during indexing.",
+                    description=(
+                        "Reuses the stored CLIP embeddings from indexing (no new model "
+                        "download) for a fast comparison against your favourites."
+                    ),
                     primary_metric_key="taste",
                     metrics=_METRICS,
                 ),
@@ -105,8 +108,8 @@ class PersonalTasteScorer(LibraryScorer):
                     variant_id="siglip2",
                     display_name="SigLIP 2",
                     description=(
-                        "Uses SigLIP 2 search embeddings (run the SigLIP 2 embedding pass "
-                        "on the Search page first)."
+                        "Reuses the stored SigLIP 2 embeddings from indexing/rescan "
+                        "(no new model download) for a fast comparison against your favourites."
                     ),
                     primary_metric_key="taste",
                     metrics=_METRICS,

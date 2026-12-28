@@ -156,15 +156,18 @@ class AestheticScorer(BaseScorer):
             display_name="Aesthetic Score",
             description=(
                 "Predicts how aesthetically pleasing a photo looks to human viewers, "
-                "using a neural network trained on crowd-sourced ratings from the AVA photo "
-                "competition. Higher scores indicate compositions, lighting, and colour "
-                "balance that people tend to rate highly. Requires ~900 MB CLIP model download."
+                "using a lightweight MLP head trained on crowd-sourced ratings from the "
+                "AVA photo competition. Higher scores indicate compositions, lighting, "
+                "and colour balance that people tend to rate highly. Reuses the stored "
+                "CLIP embeddings from indexing (no CLIP model download needed; only a "
+                "tiny ~4 MB head) for fast scoring."
             ),
             technical_description=(
                 "Predicts the aesthetic quality of an image using the LAION Aesthetic "
-                "Predictor v2. The model uses CLIP ViT-L/14 embeddings and a small MLP "
-                "trained on LAION, SAC, and AVA datasets. Scores range from 0 (poor) "
-                "to 10 (excellent)."
+                "Predictor v2. Runs a small 5-layer MLP (~4 MB) directly on the stored "
+                "CLIP ViT-L/14 embeddings from indexing (no vision forward pass needed). "
+                "Trained on LAION, SAC, and AVA datasets; scores range from 0 (poor) to "
+                "10 (excellent)."
             ),
             version="2",
             variants=(
@@ -172,8 +175,9 @@ class AestheticScorer(BaseScorer):
                     variant_id="laion_v2",
                     display_name="LAION Aesthetic v2",
                     description=(
-                        "MLP trained on LAION, SAC, and AVA datasets using CLIP "
-                        "ViT-L/14 embeddings (sac+logos+ava1-l14-linearMSE)."
+                        "MLP head trained on LAION, SAC, and AVA datasets "
+                        "(sac+logos+ava1-l14-linearMSE). Reuses stored CLIP ViT-L/14 "
+                        "embeddings from indexing for fast scoring."
                     ),
                     metrics=(
                         MetricSpec(

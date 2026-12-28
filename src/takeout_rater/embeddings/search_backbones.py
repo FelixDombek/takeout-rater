@@ -90,8 +90,8 @@ BACKBONES: dict[str, SearchBackbone] = {
         key=SIGLIP2_MODEL_KEY,
         label="SigLIP 2 (So400m/16, 256 px)",
         description=(
-            "Much better text-to-image matching than CLIP, and understands queries "
-            "in many languages. Needs a one-off embedding pass (about 4.5 GB download)."
+            "Computed during indexing and rescan. Much better text-to-image matching "
+            "than CLIP, and understands queries in many languages."
         ),
         dim=1152,
         loader=_load_siglip2,
@@ -101,7 +101,7 @@ BACKBONES: dict[str, SearchBackbone] = {
     CLIP_L14_MODEL_KEY: SearchBackbone(
         key=CLIP_L14_MODEL_KEY,
         label="CLIP ViT-L/14 (OpenAI)",
-        description="Computed during indexing. English queries only.",
+        description="Computed during indexing and rescan. English queries only.",
         dim=768,
         loader=_load_clip,
         available=_clip_available,

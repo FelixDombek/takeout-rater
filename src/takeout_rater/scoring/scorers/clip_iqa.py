@@ -110,15 +110,17 @@ class CLIPIQAScorer(BaseScorer):
             scorer_id="clip_iqa",
             display_name="CLIP-IQA Quality",
             description=(
-                "Uses a language-vision model (CLIP) to estimate photo quality without any "
-                "task-specific training. It compares the image against the text descriptions "
-                "'Good photo.' and 'Bad photo.' and reports how strongly the image resembles "
-                "the good one. Requires the aesthetic scorer's CLIP model (~900 MB)."
+                "Uses CLIP or SigLIP 2 to estimate photo quality without any "
+                "task-specific training. It compares each photo against the text prompts "
+                "'Good photo.' and 'Bad photo.' and reports how strongly it matches the "
+                "good one. No new model is downloaded — it reuses the stored embeddings "
+                "from indexing for a very fast comparison."
             ),
             technical_description=(
-                "Estimates perceptual image quality using zero-shot CLIP text–image "
-                "similarity. The score is the softmax probability that the image "
-                "matches 'Good photo.' over 'Bad photo.' using CLIP ViT-L/14."
+                "Estimates perceptual image quality via zero-shot text–image cosine "
+                "similarity (softmax probability of 'Good photo.' over 'Bad photo.'). "
+                "Reuses the stored CLIP ViT-L/14 or SigLIP 2 So400m/16 embeddings from "
+                "indexing with no new model download."
             ),
             version="3",
             variants=(
@@ -126,8 +128,8 @@ class CLIPIQAScorer(BaseScorer):
                     variant_id=_VARIANT_CLIP,
                     display_name="CLIP ViT-L/14 (OpenAI)",
                     description=(
-                        "CLIP ViT-L/14 pre-trained on OpenAI's WIT dataset. "
-                        "Shared backbone with the aesthetic scorer."
+                        "Reuses the stored CLIP ViT-L/14 embeddings from indexing "
+                        "(no new model download) for a fast zero-shot quality comparison."
                     ),
                     metrics=(
                         MetricSpec(
@@ -135,7 +137,7 @@ class CLIPIQAScorer(BaseScorer):
                             display_name="CLIP Quality",
                             description=(
                                 "Zero-shot perceptual quality score (0–1, higher is better). "
-                                "Derived from CLIP ViT-L/14 text–image cosine similarity."
+                                "Derived from stored CLIP ViT-L/14 embeddings."
                             ),
                             min_value=0.0,
                             max_value=1.0,
@@ -147,8 +149,9 @@ class CLIPIQAScorer(BaseScorer):
                     variant_id=_VARIANT_SIGLIP2,
                     display_name="SigLIP 2 So400m/16 (full-frame)",
                     description=(
-                        "SigLIP 2 So400m/16 (256 px squash-resized, no center-crop). "
-                        "Reuses stored SigLIP 2 embeddings when already computed."
+                        "Reuses the stored full-frame SigLIP 2 So400m/16 embeddings from "
+                        "indexing (no new model download, no center-crop) for a fast "
+                        "zero-shot quality comparison."
                     ),
                     metrics=(
                         MetricSpec(
@@ -156,7 +159,7 @@ class CLIPIQAScorer(BaseScorer):
                             display_name="SigLIP 2 Quality",
                             description=(
                                 "Zero-shot perceptual quality score (0–1, higher is better). "
-                                "Derived from full-frame SigLIP 2 text–image cosine similarity."
+                                "Derived from stored full-frame SigLIP 2 embeddings."
                             ),
                             min_value=0.0,
                             max_value=1.0,
