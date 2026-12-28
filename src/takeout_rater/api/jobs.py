@@ -714,15 +714,19 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
         # Score rows are re-creatable, so skip the per-commit fsync.
         enable_bulk_writes(worker_conn)
         thumbs_dir = _configured_thumbs_dir(request.app)
-        try:
-            score_batch_size = max(
-                1,
-                int(
-                    os.environ.get("TAKEOUT_RATER_SCORE_BATCH_SIZE", str(DEFAULT_SCORE_BATCH_SIZE))
-                ),
-            )
-        except ValueError:
-            score_batch_size = DEFAULT_SCORE_BATCH_SIZE
+        from takeout_rater.config import get_performance_settings
+
+        configured_score_bs = int(
+            get_performance_settings().get("score_batch_size", DEFAULT_SCORE_BATCH_SIZE)  # type: ignore[arg-type]
+        )
+        env_score_bs = os.environ.get("TAKEOUT_RATER_SCORE_BATCH_SIZE", "").strip()
+        if env_score_bs:
+            try:
+                score_batch_size = max(1, int(env_score_bs))
+            except ValueError:
+                score_batch_size = configured_score_bs
+        else:
+            score_batch_size = configured_score_bs
         score_job_started = time.perf_counter()
         progress.diagnostics = {
             "score_variants_total": 0,
@@ -795,46 +799,108 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
                 item for item in scorer_variants if issubclass(cls_by_id[item[0]], LibraryScorer)
             ]
             image_items = [item for item in scorer_variants if item not in library_items]
-            groups = plan_scorer_groups(image_items, _cost, default_group_budget_mb()) + [
-                [item] for item in library_items
-            ]
-            progress.diagnostics["score_passes_total"] = len(groups)
-            completed = 0
-            for g_idx, group in enumerate(groups):
-                if progress.cancel_event.is_set():
-                    break
+            planned_image_groups = plan_scorer_groups(image_items, _cost, default_group_budget_mb())
+            cpu_groups = [g for g in planned_image_groups if all(_cost(item)[0] == 0 for item in g)]
+            gpu_groups = [g for g in planned_image_groups if any(_cost(item)[0] > 0 for item in g)]
+            library_groups = [[item] for item in library_items]
+            total_passes = len(cpu_groups) + len(gpu_groups) + len(library_groups)
+            main_passes_total = (
+                len(gpu_groups) + len(library_groups)
+                if (cpu_groups and gpu_groups)
+                else total_passes
+            )
+            cpu_passes_total = len(cpu_groups)
+            progress.diagnostics["score_passes_total"] = total_passes
+
+            state_lock = threading.Lock()
+            completed_variants = 0
+            completed_passes = 0
+            active_main_sids: list[str] = []
+            active_cpu_sids: list[str] = []
+            active_cpu_label = ""
+            cpu_errors: list[BaseException] = []
+
+            def _sync_active_scorers() -> None:
+                progress.current_scorer_ids = list(
+                    dict.fromkeys([*active_main_sids, *active_cpu_sids])
+                )
+
+            def _run_group(
+                conn: sqlite3.Connection,
+                group: list[tuple[str, str, str]],
+                *,
+                is_bg_cpu: bool,
+                pass_index: int,
+            ) -> None:
+                nonlocal completed_variants, completed_passes, active_main_sids
+                nonlocal active_cpu_sids, active_cpu_label
+
                 names = ", ".join(name for _sid, _vid, name in group)
-                _pass_label = (
-                    f"pass {g_idx + 1}/{len(groups)}: {names}" if len(groups) > 1 else names
-                )
-                progress.current_scorer_id = group[0][0]
-                progress.current_variant_id = group[0][1] or ""
-                progress.current_scorer_ids = list(dict.fromkeys(sid for sid, _v, _n in group))
-                progress.message = f"Scoring {_pass_label}…"
-                progress.processed = 0
-                progress.total = 0
-                progress.phase_started_at = time.time()
-                progress.diagnostics.update(
-                    {
-                        "score_variants_completed": completed,
-                        "score_passes_completed": g_idx,
-                        "score_job_seconds": time.perf_counter() - score_job_started,
-                    }
-                )
-
-                def _cb(scored: int, total: int, _label: str = _pass_label) -> None:
-                    progress.processed = scored
-                    progress.total = total
-                    if not progress.cancel_event.is_set():
-                        progress.message = f"Scoring {_label}… {scored}\u202f/\u202f{total}"
-
-                def _diag_cb(diagnostics: dict[str, object], _done: int = completed) -> None:
-                    progress.diagnostics.update(diagnostics)
-                    progress.diagnostics["score_variants_total"] = total_pairs
-                    progress.diagnostics["score_variants_completed"] = _done
-                    progress.diagnostics["score_job_seconds"] = (
-                        time.perf_counter() - score_job_started
+                group_sids = list(dict.fromkeys(sid for sid, _v, _n in group))
+                if is_bg_cpu:
+                    _cpu_lbl = (
+                        f"CPU Scoring pass {pass_index}/{cpu_passes_total}: {names}"
+                        if cpu_passes_total > 1
+                        else f"CPU Scoring pass {pass_index}: {names}"
                     )
+                    with state_lock:
+                        active_cpu_sids = group_sids
+                        active_cpu_label = _cpu_lbl
+                        progress.diagnostics["cpu_pass_scorer_ids"] = list(group_sids)
+                        progress.diagnostics["cpu_pass_label"] = _cpu_lbl
+                        progress.diagnostics["cpu_pass_processed"] = 0
+                        progress.diagnostics["cpu_pass_total"] = 0
+                        _sync_active_scorers()
+                else:
+                    _pass_label = (
+                        f"pass {pass_index}/{main_passes_total}: {names}"
+                        if main_passes_total > 1
+                        else names
+                    )
+                    with state_lock:
+                        active_main_sids = group_sids
+                        progress.current_scorer_id = group[0][0]
+                        progress.current_variant_id = group[0][1] or ""
+                        _sync_active_scorers()
+                        progress.message = f"Scoring {_pass_label}…"
+                        progress.processed = 0
+                        progress.total = 0
+                        progress.phase_started_at = time.time()
+                        progress.diagnostics.update(
+                            {
+                                "score_variants_completed": completed_variants,
+                                "score_passes_completed": completed_passes,
+                                "score_job_seconds": time.perf_counter() - score_job_started,
+                            }
+                        )
+
+                def _cb(scored: int, total: int) -> None:
+                    if is_bg_cpu:
+                        with state_lock:
+                            progress.diagnostics["cpu_pass_processed"] = scored
+                            progress.diagnostics["cpu_pass_total"] = total
+                        return
+                    with state_lock:
+                        progress.processed = scored
+                        progress.total = total
+                        if not progress.cancel_event.is_set():
+                            _lbl = (
+                                f"pass {pass_index}/{main_passes_total}: {names}"
+                                if main_passes_total > 1
+                                else names
+                            )
+                            progress.message = f"Scoring {_lbl}… {scored}\u202f/\u202f{total}"
+
+                def _diag_cb(diagnostics: dict[str, object]) -> None:
+                    with state_lock:
+                        if not is_bg_cpu:
+                            progress.diagnostics.update(diagnostics)
+                        progress.diagnostics["score_variants_total"] = total_pairs
+                        progress.diagnostics["score_variants_completed"] = completed_variants
+                        progress.diagnostics["score_passes_completed"] = completed_passes
+                        progress.diagnostics["score_job_seconds"] = (
+                            time.perf_counter() - score_job_started
+                        )
 
                 scorers = []
                 try:
@@ -843,9 +909,9 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
                             break
                         scorers.append(cls_by_id[sid].create(variant_id=vid))
                     if progress.cancel_event.is_set():
-                        break
+                        return
                     run_scorer_group(
-                        worker_conn,
+                        conn,
                         scorers,
                         thumbs_dir,
                         batch_size=score_batch_size,
@@ -863,17 +929,84 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
                     if scorer_id:
                         raise
                     _log.info("Skipping %s: %s", names, exc)
-                    skipped = str(progress.diagnostics.get("score_skipped", ""))
-                    progress.diagnostics["score_skipped"] = (
-                        f"{skipped}, {names}" if skipped else names
-                    )
+                    with state_lock:
+                        skipped = str(progress.diagnostics.get("score_skipped", ""))
+                        progress.diagnostics["score_skipped"] = (
+                            f"{skipped}, {names}" if skipped else names
+                        )
                 finally:
                     # Release models (VRAM, thread pools) before the next pass.
                     _close_scorers(scorers)
-                completed += len(group)
-                progress.diagnostics["score_variants_completed"] = completed
-                progress.diagnostics["score_passes_completed"] = g_idx + 1
-                progress.diagnostics["score_job_seconds"] = time.perf_counter() - score_job_started
+                    with state_lock:
+                        if is_bg_cpu:
+                            active_cpu_sids = []
+                            active_cpu_label = ""
+                            progress.diagnostics["cpu_pass_scorer_ids"] = []
+                            progress.diagnostics["cpu_pass_label"] = ""
+                        else:
+                            active_main_sids = []
+                        _sync_active_scorers()
+
+                with state_lock:
+                    completed_variants += len(group)
+                    completed_passes += 1
+                    progress.diagnostics["score_variants_completed"] = completed_variants
+                    progress.diagnostics["score_passes_completed"] = completed_passes
+                    progress.diagnostics["score_job_seconds"] = (
+                        time.perf_counter() - score_job_started
+                    )
+
+            overlap_cpu_and_gpu = bool(cpu_groups and gpu_groups)
+            cpu_thread: threading.Thread | None = None
+            if overlap_cpu_and_gpu:
+
+                def _cpu_worker() -> None:
+                    cpu_conn = _open_worker_conn(request.app)
+                    enable_bulk_writes(cpu_conn)
+                    try:
+                        for c_idx, group in enumerate(cpu_groups, start=1):
+                            if progress.cancel_event.is_set():
+                                break
+                            _run_group(cpu_conn, group, is_bg_cpu=True, pass_index=c_idx)
+                    except BaseException as exc:  # noqa: BLE001
+                        cpu_errors.append(exc)
+                    finally:
+                        cpu_conn.close()
+
+                cpu_thread = threading.Thread(
+                    target=_cpu_worker, daemon=True, name="takeout-rater-scorer-cpu"
+                )
+                cpu_thread.start()
+                main_groups = gpu_groups
+            else:
+                main_groups = [*cpu_groups, *gpu_groups]
+
+            try:
+                for p_idx, group in enumerate(main_groups, start=1):
+                    if progress.cancel_event.is_set():
+                        break
+                    _run_group(worker_conn, group, is_bg_cpu=False, pass_index=p_idx)
+            finally:
+                if cpu_thread is not None:
+                    if cpu_thread.is_alive() and not progress.cancel_event.is_set():
+                        with state_lock:
+                            if active_cpu_label:
+                                progress.message = f"{active_cpu_label}…"
+                    cpu_thread.join()
+
+            if cpu_errors:
+                raise cpu_errors[0]
+
+            lib_start_idx = len(main_groups)
+            for l_idx, group in enumerate(library_groups, start=1):
+                if progress.cancel_event.is_set():
+                    break
+                _run_group(
+                    worker_conn,
+                    group,
+                    is_bg_cpu=False,
+                    pass_index=lib_start_idx + l_idx,
+                )
 
             progress.current_scorer_ids = []
             progress.current_scorer_id = ""
@@ -1817,7 +1950,7 @@ def start_embed_job(request: Request, body: _EmbedStartBody | None = None) -> JS
 class _DetectFacesStartBody(BaseModel):
     model_pack: str = "buffalo_l"  # "buffalo_l" | "buffalo_sc"
     det_thresh: float = 0.5
-    accelerator: str = "gpu"  # "gpu" | "tensorrt"
+    accelerator: str | None = None  # "gpu" | "tensorrt" | None (uses Setup setting)
 
 
 @router.post("/api/jobs/detect_faces/start")
@@ -1835,9 +1968,10 @@ def start_detect_faces_job(body: _DetectFacesStartBody, request: Request) -> JSO
         ~350 MB download) or ``"buffalo_sc"`` (smaller, faster).
     det_thresh : float
         Minimum detection confidence.  Default ``0.5``.
-    accelerator : str
-        ONNX Runtime GPU backend. ``"gpu"`` uses CUDA directly; ``"tensorrt"``
-        tries TensorRT first, with CUDA and CPU fallbacks.
+    accelerator : str | None
+        Optional ONNX Runtime GPU backend override (``"gpu"`` or
+        ``"tensorrt"``).  When omitted, uses the central ``performance.accelerator``
+        setting from the Setup page.
 
     Returns ``409`` if a detect_faces job is already running.
     """
@@ -1848,7 +1982,7 @@ def start_detect_faces_job(body: _DetectFacesStartBody, request: Request) -> JSO
         raise HTTPException(
             status_code=400, detail="model_pack must be 'buffalo_l' or 'buffalo_sc'."
         )
-    if body.accelerator not in ("gpu", "tensorrt"):
+    if body.accelerator is not None and body.accelerator not in ("gpu", "tensorrt"):
         raise HTTPException(status_code=400, detail="accelerator must be 'gpu' or 'tensorrt'.")
 
     existing = jobs.get("detect_faces")
@@ -1860,7 +1994,13 @@ def start_detect_faces_job(body: _DetectFacesStartBody, request: Request) -> JSO
 
     model_pack = body.model_pack
     det_thresh = body.det_thresh
-    accelerator = body.accelerator
+    if body.accelerator is not None:
+        accelerator = body.accelerator
+    else:
+        from takeout_rater.config import get_performance_settings
+
+        perf_accel = str(get_performance_settings().get("accelerator", "tensorrt"))
+        accelerator = "tensorrt" if perf_accel == "tensorrt" else "gpu"
     progress = JobProgress(job_type="detect_faces", running=True, message="Starting…")
     jobs["detect_faces"] = progress
 

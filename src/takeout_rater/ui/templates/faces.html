@@ -50,15 +50,6 @@
           <option value="buffalo_l">buffalo_l (best accuracy, ~350 MB)</option>
           <option value="buffalo_sc">buffalo_sc (smaller, faster)</option>
         </select>
-        <label><strong>Backend:</strong></label>
-        <div class="seg-tabs" role="tablist" aria-label="Face detection backend">
-          <button class="seg-tab active" id="face-accelerator-tensorrt" role="tab"
-                  aria-selected="true" data-face-accelerator="tensorrt"
-                  onclick="onFaceAcceleratorChange('tensorrt')">TensorRT</button>
-          <button class="seg-tab" id="face-accelerator-cuda" role="tab"
-                  aria-selected="false" data-face-accelerator="gpu"
-                  onclick="onFaceAcceleratorChange('gpu')">CUDA</button>
-        </div>
         <label for="face-det-thresh">Min confidence:</label>
         <input type="number" id="face-det-thresh" value="0.5" min="0.1" max="1.0" step="0.05" style="width:70px;">
       </div>
@@ -347,14 +338,6 @@
       .catch(function() { /* ignore */ });
   });
 
-  window.onFaceAcceleratorChange = function(accelerator) {
-    document.querySelectorAll('#card-detect_faces .seg-tab[data-face-accelerator]').forEach(function(btn) {
-      var isActive = btn.dataset.faceAccelerator === accelerator;
-      btn.classList.toggle('active', isActive);
-      btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
-    });
-  };
-
   window.onFaceClusteringMethodChange = function(method) {
     document.querySelectorAll('#card-cluster_faces .seg-tab[data-face-cluster-method]').forEach(function(btn) {
       var isActive = btn.dataset.faceClusterMethod === method;
@@ -375,11 +358,7 @@
     var body = {};
 
     if (jobType === 'detect_faces') {
-      var activeBackendBtn = document.querySelector(
-        '#card-detect_faces .seg-tab[data-face-accelerator].active'
-      );
       body.model_pack = document.getElementById('face-model').value;
-      body.accelerator = activeBackendBtn ? activeBackendBtn.dataset.faceAccelerator : 'tensorrt';
       body.det_thresh = parseFloat(document.getElementById('face-det-thresh').value) || 0.5;
     } else if (jobType === 'cluster_faces') {
       var activeFaceMethodBtn = document.querySelector(

@@ -32,7 +32,7 @@ _model: Any = None
 _preprocess: Any = None
 _tokenizer: Any = None
 _device: Any = None
-_trt_sessions: dict[int, tuple[Any, Any]] = {}
+_trt_sessions: dict[tuple[int, bool], tuple[Any, Any]] = {}
 
 
 def get_siglip2_model() -> tuple[Any, Any, Any, Any]:
@@ -82,22 +82,25 @@ def get_siglip2_trt_session(max_batch_size: int = 64) -> tuple[Any, Any] | None:
         create_trt_session,
         export_onnx_cached,
         scorer_accelerator,
+        use_fp16,
     )
 
     if scorer_accelerator() != "tensorrt":
         return None
 
     max_bs = max(1, int(max_batch_size))
-    if max_bs in _trt_sessions:
-        return _trt_sessions[max_bs]
+    fp16 = use_fp16()
+    cache_key = (max_bs, fp16)
+    if cache_key in _trt_sessions:
+        return _trt_sessions[cache_key]
 
     # Initialize the shared singleton outside ``_lock`` so we never reacquire
     # the non-reentrant lock inside ``get_siglip2_model()``.
     _model_obj, preprocess, _tokenizer_obj, _device_obj = get_siglip2_model()
 
     with _lock:
-        if max_bs in _trt_sessions:
-            return _trt_sessions[max_bs]
+        if cache_key in _trt_sessions:
+            return _trt_sessions[cache_key]
 
         cache_dir = get_model_cache_dir("onnxruntime-siglip2")
         onnx_path = cache_dir / "siglip2_so400m_256_image_encoder_opset18.onnx"
@@ -145,13 +148,13 @@ def get_siglip2_trt_session(max_batch_size: int = 64) -> tuple[Any, Any] | None:
             input_name=SIGLIP2_IMAGE_INPUT_NAME,
             input_shape_chw=(3, SIGLIP2_IMAGE_SIZE, SIGLIP2_IMAGE_SIZE),
             max_batch_size=max_bs,
-            fp16=True,
+            fp16=fp16,
         )
         if session_info is None:
             return None
         session, _active = session_info
-        _trt_sessions[max_bs] = (session, preprocess)
-        return _trt_sessions[max_bs]
+        _trt_sessions[cache_key] = (session, preprocess)
+        return _trt_sessions[cache_key]
 
 
 def clear_siglip2_trt_sessions() -> None:

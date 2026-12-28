@@ -303,10 +303,12 @@ class PyIQAScorer(BaseScorer):
         def _infer(
             tensors: list[Any], failed: set[int], chunk: list[Path]
         ) -> list[dict[str, float]]:
+            from takeout_rater.scoring.scorers.trt_utils import use_fp16
+
             sub_scores = [0.0] * len(chunk)
             # NIQE is statistical math that requires float32; neural metrics (MUSIQ, TOPIQ)
             # benefit from FP16 autocast on CUDA.
-            use_amp = torch.cuda.is_available() and self.variant_id != "niqe"
+            use_amp = torch.cuda.is_available() and self.variant_id != "niqe" and use_fp16()
 
             # Batch images of equal size together (thumbnails differ in
             # aspect ratio, so one stack over the whole chunk would fail).

@@ -145,10 +145,60 @@ def test_registered_scorers_have_sane_estimates() -> None:
     for cls in list_scorers():
         for v in cls.spec().variants:
             assert cls.gpu_memory_estimate_mb(v.variant_id) >= 0
-    assert SimpleScorer.gpu_memory_estimate_mb("blur") == 0
+    assert SimpleScorer.gpu_memory_estimate_mb("default") == 0
 
 
 # ── run_scorer_group ─────────────────────────────────────────────────────────
+
+
+class _MeanRedScorer(BaseScorer):
+    """Minimal second scorer reading via shared_decode.open_rgb."""
+
+    @classmethod
+    def spec(cls) -> ScorerSpec:
+        return ScorerSpec(
+            scorer_id="mean_red",
+            display_name="Mean Red",
+            variants=(
+                VariantSpec(
+                    variant_id="default",
+                    display_name="Default",
+                    metrics=(MetricSpec(key="red", display_name="Red"),),
+                ),
+            ),
+            default_variant_id="default",
+        )
+
+    @classmethod
+    def is_available(cls) -> bool:
+        return True
+
+    def score_batch(self, image_paths, *, variant_id=None):  # type: ignore[no-untyped-def]
+        from PIL import ImageStat
+
+        return [
+            {"red": float(ImageStat.Stat(shared_decode.open_rgb(p)).mean[0])} for p in image_paths
+        ]
+
+
+def test_shared_images_overlapping_scopes_are_isolated() -> None:
+    from PIL import Image
+
+    path_a = Path("/a.jpg")
+    path_b = Path("/b.jpg")
+    img_a = Image.new("RGB", (4, 4), (10, 20, 30))
+    img_b = Image.new("RGB", (4, 4), (200, 100, 50))
+    ctx_a = shared_decode.shared_images({str(path_a): img_a})
+    ctx_b = shared_decode.shared_images({str(path_b): img_b})
+    ctx_a.__enter__()
+    ctx_b.__enter__()
+    try:
+        # Exit A before B (overlapping lifetimes from concurrent threads).
+        ctx_a.__exit__(None, None, None)
+        got_b = shared_decode.open_rgb(path_b)
+        assert got_b.tobytes() == img_b.tobytes()
+    finally:
+        ctx_b.__exit__(None, None, None)
 
 
 def test_group_decodes_each_thumbnail_once_and_matches_single_runs(
@@ -160,8 +210,8 @@ def test_group_decodes_each_thumbnail_once_and_matches_single_runs(
     ids = _add_assets(conn_single, thumbs, 5)
     assert _add_assets(conn_group, thumbs, 5, thumbs=False) == ids
 
-    for vid in ("blur", "luminosity", "noise"):
-        run_scorer(conn_single, SimpleScorer.create(variant_id=vid), thumbs)
+    run_scorer(conn_single, SimpleScorer.create(), thumbs)
+    run_scorer(conn_single, _MeanRedScorer.create(), thumbs)
 
     decoded: list[str] = []
     real_decode = shared_decode.decode_rgb
@@ -171,23 +221,23 @@ def test_group_decodes_each_thumbnail_once_and_matches_single_runs(
         return real_decode(path)
 
     monkeypatch.setattr(shared_decode, "decode_rgb", _counting_decode)
-    scorers = [SimpleScorer.create(variant_id=v) for v in ("blur", "luminosity", "noise")]
+    scorers = [SimpleScorer.create(), _MeanRedScorer.create()]
     progress: list[tuple[int, int]] = []
     counts = run_scorer_group(
         conn_group, scorers, thumbs, batch_size=2, on_progress=lambda d, t: progress.append((d, t))
     )
 
-    assert counts == {("simple", "blur"): 5, ("simple", "luminosity"): 5, ("simple", "noise"): 5}
+    assert counts == {("simple", "default"): 5, ("mean_red", "default"): 5}
     assert sorted(decoded) == sorted({n for n in decoded})  # each thumbnail once
     assert len(decoded) == 5
     assert progress[-1] == (5, 5)
     for aid in ids:
         single = {
-            (r["variant_id"], r["metric_key"]): r["value"]
+            (r["scorer_id"], r["variant_id"], r["metric_key"]): r["value"]
             for r in get_asset_scores(conn_single, aid)
         }
         group = {
-            (r["variant_id"], r["metric_key"]): r["value"]
+            (r["scorer_id"], r["variant_id"], r["metric_key"]): r["value"]
             for r in get_asset_scores(conn_group, aid)
         }
         assert group == single
@@ -197,21 +247,17 @@ def test_group_skips_already_scored_per_scorer(tmp_path: Path) -> None:
     thumbs = tmp_path / "thumbs"
     conn = _conn()
     _add_assets(conn, thumbs, 3)
-    run_scorer(conn, SimpleScorer.create(variant_id="blur"), thumbs)
-    counts = run_scorer_group(
-        conn, [SimpleScorer.create(variant_id=v) for v in ("blur", "noise")], thumbs
-    )
-    assert counts == {("simple", "blur"): 0, ("simple", "noise"): 3}
+    run_scorer(conn, SimpleScorer.create(), thumbs)
+    counts = run_scorer_group(conn, [SimpleScorer.create(), _MeanRedScorer.create()], thumbs)
+    assert counts == {("simple", "default"): 0, ("mean_red", "default"): 3}
 
 
 def test_group_respects_cancel(tmp_path: Path) -> None:
     thumbs = tmp_path / "thumbs"
     conn = _conn()
     _add_assets(conn, thumbs, 4)
-    counts = run_scorer_group(
-        conn, [SimpleScorer.create(variant_id="blur")], thumbs, cancel_check=lambda: True
-    )
-    assert counts == {("simple", "blur"): 0}
+    counts = run_scorer_group(conn, [SimpleScorer.create()], thumbs, cancel_check=lambda: True)
+    assert counts == {("simple", "default"): 0}
 
 
 # ── stored CLIP embeddings ───────────────────────────────────────────────────

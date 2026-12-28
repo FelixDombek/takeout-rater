@@ -12,9 +12,25 @@ from PIL import Image
 from takeout_rater.scoring.scorers import trt_utils
 
 
-def test_scorer_accelerator_respects_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_scorer_accelerator_respects_env_and_setup_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(trt_utils, "is_tensorrt_available", lambda: True)
     monkeypatch.delenv("TAKEOUT_RATER_SCORER_ACCELERATOR", raising=False)
+    monkeypatch.setattr(
+        "takeout_rater.config.get_performance_settings",
+        lambda: {"accelerator": "tensorrt"},
+    )
+    assert trt_utils.scorer_accelerator() == "tensorrt"
+
+    monkeypatch.setattr(
+        "takeout_rater.config.get_performance_settings",
+        lambda: {"accelerator": "cuda"},
+    )
+    assert trt_utils.scorer_accelerator() == "torch"
+
+    # Env var overrides the saved Setup setting.
+    monkeypatch.setenv("TAKEOUT_RATER_SCORER_ACCELERATOR", "tensorrt")
     assert trt_utils.scorer_accelerator() == "tensorrt"
 
     monkeypatch.setenv("TAKEOUT_RATER_SCORER_ACCELERATOR", "torch")
@@ -249,14 +265,22 @@ def test_siglip2_trt_session_does_not_deadlock_when_singleton_uninitialized(
     (onnx_dir / "siglip2_so400m_256_image_encoder_opset18.onnx").write_bytes(b"fake-onnx")
     monkeypatch.setattr("takeout_rater.config.get_model_cache_dir", lambda _sub: onnx_dir)
 
-    fake_session = object()
-    monkeypatch.setattr(
-        trt_utils,
-        "create_trt_session",
-        lambda *_a, **_kw: (fake_session, ["TensorrtExecutionProvider"]),
-    )
+    seen_fp16: list[bool | None] = []
 
-    res = siglip2_backbone.get_siglip2_trt_session(max_batch_size=16)
-    assert res is not None
-    assert res[0] is fake_session
+    def _fake_create_trt(*_a: Any, **kw: Any) -> tuple[object, list[str]]:
+        seen_fp16.append(kw.get("fp16"))
+        return (object(), ["TensorrtExecutionProvider"])
+
+    monkeypatch.setattr(trt_utils, "create_trt_session", _fake_create_trt)
+    monkeypatch.setattr(trt_utils, "use_fp16", lambda: True)
+    res_fp16 = siglip2_backbone.get_siglip2_trt_session(max_batch_size=16)
+    assert res_fp16 is not None
+
+    # Toggling FP16 off in Setup must create a separate FP32 session rather than
+    # returning the cached FP16 session.
+    monkeypatch.setattr(trt_utils, "use_fp16", lambda: False)
+    res_fp32 = siglip2_backbone.get_siglip2_trt_session(max_batch_size=16)
+    assert res_fp32 is not None
+    assert res_fp32[0] is not res_fp16[0]
+    assert seen_fp16 == [True, False]
     siglip2_backbone.clear_siglip2_trt_sessions()

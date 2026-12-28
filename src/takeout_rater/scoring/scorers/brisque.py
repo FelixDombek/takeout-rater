@@ -17,13 +17,16 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from typing import Any
 
 from takeout_rater.scoring.scorers.base import (
     BaseScorer,
     MetricSpec,
     ScorerSpec,
     VariantSpec,
+    _run_pipelined_batches,
     check_scoring_cancelled,
+    group_indices_by_shape,
 )
 from takeout_rater.scoring.shared_decode import open_rgb
 
@@ -32,6 +35,17 @@ _logger = logging.getLogger(__name__)
 #: Raw BRISQUE scores are in [0, 100] where 0 is best.
 #: We clamp at this upper bound before inverting.
 _RAW_MAX: float = 100.0
+
+#: Number of images processed per batched ``piq.brisque`` call.
+_SCORE_BATCH_SIZE: int = 32
+
+#: Batches decoded ahead on a background thread while the GPU runs BRISQUE.
+_PREFETCH_BATCHES: int = 1
+
+
+def _invert_raw(raw: float) -> float:
+    raw_clamped = max(0.0, min(_RAW_MAX, raw))
+    return _RAW_MAX - raw_clamped
 
 
 class BRISQUEScorer(BaseScorer):
@@ -86,7 +100,7 @@ class BRISQUEScorer(BaseScorer):
 
     @classmethod
     def gpu_memory_estimate_mb(cls, variant_id: str | None = None) -> int:
-        return 0  # CPU only (piq on CPU tensors)
+        return 150  # batched piq.brisque on CUDA tensors (small activation footprint)
 
     @classmethod
     def is_available(cls) -> bool:
@@ -105,18 +119,16 @@ class BRISQUEScorer(BaseScorer):
         *,
         variant_id: str | None = None,
     ) -> list[dict[str, float]]:
-        """Score a batch of images with BRISQUE.
+        """Score a batch of images with BRISQUE (batched on CUDA when available).
 
-        Each image is opened via Pillow, converted to a torch tensor, and
-        passed through ``piq.brisque``.  The raw BRISQUE score (lower = better)
-        is inverted so that the stored metric is higher-is-better.
-
-        If a file cannot be opened or the BRISQUE computation fails, the score
-        defaults to ``0.0`` (worst quality) rather than raising an exception.
-        The failure is logged at WARNING level with the scorer name and asset
-        path to help diagnose edge-case images (e.g. fully uniform images that
-        cause an ``AssertionError`` inside ``piq._aggd_parameters`` when no
-        pairwise MSCN products are negative).
+        Images are grouped by equal shape within chunks of
+        :data:`_SCORE_BATCH_SIZE` and passed through
+        ``piq.brisque(..., reduction="none")`` in float32 on GPU (or CPU when
+        CUDA is unavailable).  CPU decoding and tensor conversion are pipelined
+        ahead of inference.  If a batched call fails (e.g. a single uniform
+        image triggering ``AssertionError`` inside ``piq._aggd_parameters``) or
+        returns a scalar, the affected group falls back to per-image scoring so
+        valid neighbours still receive accurate scores.
 
         Args:
             image_paths: Absolute paths to image files.
@@ -126,28 +138,89 @@ class BRISQUEScorer(BaseScorer):
             List (same length as *image_paths*) of dicts with key
             ``"brisque_quality"`` → float in ``[0.0, 100.0]``.
         """
+        if not image_paths:
+            return []
+
         import piq
         import torch
         from torchvision.transforms.functional import to_tensor
 
-        results: list[dict[str, float]] = []
-        for path in image_paths:
-            check_scoring_cancelled()
-            try:
-                img = open_rgb(path)
-                # piq.brisque expects a float32 tensor in [0, 1] with shape (1, C, H, W)
-                tensor: torch.Tensor = to_tensor(img).unsqueeze(0)
-                raw: float = float(piq.brisque(tensor, data_range=1.0).item())
-                # Clamp and invert: 0 raw → 100 quality; 100 raw → 0 quality
-                raw_clamped = max(0.0, min(_RAW_MAX, raw))
-                quality = _RAW_MAX - raw_clamped
-            except (OSError, ValueError, RuntimeError, AssertionError) as exc:  # noqa: BLE001
-                _logger.warning(
-                    "Scorer %r failed on %s: %s",
-                    self.spec().scorer_id,
-                    path,
-                    exc,
-                )
-                quality = 0.0
-            results.append({"brisque_quality": quality})
-        return results
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        non_blocking = device.type == "cuda"
+        chunks = [
+            image_paths[start : start + _SCORE_BATCH_SIZE]
+            for start in range(0, len(image_paths), _SCORE_BATCH_SIZE)
+        ]
+
+        def _preprocess(chunk: list[Path]) -> tuple[list[Any], set[int]]:
+            tensors: list[Any] = []
+            failed: set[int] = set()
+            for i, path in enumerate(chunk):
+                check_scoring_cancelled()
+                try:
+                    img = open_rgb(path)
+                    tensor = to_tensor(img)
+                    # BRISQUE requires non-zero pixel variance (e.g. all-black or
+                    # solid-colour images always trigger an AssertionError inside
+                    # piq._ggd_parameters).  Short-circuit them here so they score
+                    # 0.0 without forcing the rest of the 32-image GPU batch to
+                    # fall back to per-image execution.
+                    if float((tensor.amax() - tensor.amin()).item()) < 1e-6:
+                        _logger.debug(
+                            "Scorer %r skipping constant-colour image %s (score=0.0)",
+                            self.spec().scorer_id,
+                            path,
+                        )
+                        failed.add(i)
+                        tensors.append(None)
+                    else:
+                        tensors.append(tensor)
+                except (OSError, ValueError) as exc:
+                    _logger.warning(
+                        "Scorer %r failed on %s: %s",
+                        self.spec().scorer_id,
+                        path,
+                        exc,
+                    )
+                    failed.add(i)
+                    tensors.append(None)
+            return tensors, failed
+
+        def _infer(
+            tensors: list[Any], failed: set[int], chunk: list[Path]
+        ) -> list[dict[str, float]]:
+            sub_scores = [0.0] * len(chunk)
+
+            for group in group_indices_by_shape(tensors):
+                check_scoring_cancelled()
+                try:
+                    batch = torch.stack([tensors[i] for i in group]).to(
+                        device, non_blocking=non_blocking
+                    )
+                    with torch.inference_mode():
+                        raw_out = piq.brisque(batch, data_range=1.0, reduction="none")
+                    if raw_out.dim() == 0 or raw_out.numel() != len(group):
+                        raise RuntimeError("unexpected batched BRISQUE shape — fall back per-image")
+                    values: list[float] = raw_out.float().reshape(-1).tolist()
+                    for j, idx in enumerate(group):
+                        sub_scores[idx] = _invert_raw(float(values[j]))
+                except (OSError, ValueError, RuntimeError, AssertionError):
+                    for idx in group:
+                        check_scoring_cancelled()
+                        try:
+                            single = tensors[idx].unsqueeze(0).to(device, non_blocking=non_blocking)
+                            with torch.inference_mode():
+                                raw = float(piq.brisque(single, data_range=1.0).item())
+                            sub_scores[idx] = _invert_raw(raw)
+                        except (OSError, ValueError, RuntimeError, AssertionError) as exc:
+                            _logger.warning(
+                                "Scorer %r failed on %s: %s",
+                                self.spec().scorer_id,
+                                chunk[idx],
+                                exc,
+                            )
+                            sub_scores[idx] = 0.0
+
+            return [{"brisque_quality": s} for s in sub_scores]
+
+        return _run_pipelined_batches(chunks, _preprocess, _infer, prefetch=_PREFETCH_BATCHES)

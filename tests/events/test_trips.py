@@ -172,9 +172,10 @@ def test_migration_from_v14_adds_tables() -> None:
     conn = sqlite3.connect(":memory:")
     conn.executescript(
         "CREATE TABLE clustering_runs (id INTEGER PRIMARY KEY);"
-        # Every real v13+ library has asset_scores (migration 19 indexes it).
+        # Every real v13+ library has asset_scores and view_presets.
         " CREATE TABLE asset_scores (asset_id INTEGER, scorer_id TEXT, variant_id TEXT,"
-        " metric_key TEXT, value REAL);"
+        " metric_key TEXT, value REAL, scorer_version TEXT);"
+        " CREATE TABLE view_presets (sort_by TEXT);"
         " PRAGMA user_version = 13;"
     )
     migrate(conn)
