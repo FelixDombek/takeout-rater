@@ -1,5 +1,5 @@
 <script lang="ts">
-  import Combobox, { type ComboBoxOption } from '#lib/components/shared-components/Combobox.svelte';
+  import Combobox from '#lib/components/shared-components/Combobox.svelte';
   import SearchCameraSection from '#lib/components/shared-components/search-bar/SearchCameraSection.svelte';
   import SearchDateSection from '#lib/components/shared-components/search-bar/SearchDateSection.svelte';
   import SearchDisplaySection from '#lib/components/shared-components/search-bar/SearchDisplaySection.svelte';
@@ -17,21 +17,19 @@
   import { authManager } from '#lib/managers/auth-manager.svelte.ts';
   import { searchManager } from '#lib/managers/search-manager.svelte.ts';
   import FilterSection from '#lib/rater/FilterSection.svelte';
+  import ScoreFields from '#lib/rater/ScoreFields.svelte';
   import type { RaterMetric } from '#lib/rater/api.ts';
-  import { MAX_ORDERS, MAX_RANGES, bestFirst, emptyForm, type RatingsForm } from '#lib/rater/search.ts';
-  import { AssetOrder, type AlbumResponseDto } from '@immich/sdk';
-  import { Button, IconButton, Input, NumberInput, Text } from '@immich/ui';
+  import { emptyForm, type RatingsForm } from '#lib/rater/search.ts';
+  import type { AlbumResponseDto } from '@immich/sdk';
+  import { Button, Input } from '@immich/ui';
   import {
     mdiAccount,
     mdiCalendarBlank,
     mdiCamera,
-    mdiClose,
     mdiFileOutline,
     mdiImage,
     mdiImageAlbum,
     mdiMapMarker,
-    mdiPlus,
-    mdiSwapVertical,
     mdiTagMultiple,
     mdiTune,
   } from '@mdi/js';
@@ -45,8 +43,6 @@
 
   let { metrics, albums, form = $bindable() }: Props = $props();
 
-  const metricByKey = $derived(new Map(metrics.map((metric) => [metric.key, metric])));
-  const metricOptions = $derived(metrics.map(({ key, name }) => ({ id: key, label: name, value: key })));
   const albumOptions = $derived(
     albums.map(({ id, albumName }) => ({ id, label: albumName || $t('unnamed_album'), value: id })),
   );
@@ -55,8 +51,7 @@
   let peopleTitle = $state<string>();
   let tagsTitle = $state<string>();
 
-  const selected = (options: ComboBoxOption[], value: string | undefined) =>
-    options.find((option) => option.value === value);
+  const selected = (value: string | undefined) => albumOptions.find((option) => option.value === value);
 
   const displayTitle = $derived(
     [
@@ -76,124 +71,7 @@
   };
 </script>
 
-<div class="flex flex-col gap-2">
-  <Text fontWeight="medium">Scores</Text>
-  {#each form.ranges as range, index (range)}
-    {const metric = $derived(range.metric === undefined ? undefined : metricByKey.get(range.metric))}
-    <div class="rounded-xl bg-light-100 p-3 dark:bg-dark-700" data-testid="rater-range">
-      <div class="flex items-center gap-1">
-        <div class="min-w-0 flex-1">
-          <Combobox
-            label="Score to filter by"
-            hideLabel
-            defaultFirstOption
-            options={metricOptions}
-            selectedOption={selected(metricOptions, range.metric)}
-            placeholder="Choose a score"
-            onSelect={(option) => {
-              range.metric = option?.value;
-              range.gte = range.lte = undefined;
-            }}
-          />
-        </div>
-        <IconButton
-          size="small"
-          shape="round"
-          color="secondary"
-          variant="ghost"
-          icon={mdiClose}
-          aria-label="Remove score filter"
-          onclick={() => form.ranges.splice(index, 1)}
-        />
-      </div>
-      {#if metric}
-        <div class="mt-2 flex items-center gap-2 text-sm">
-          <NumberInput
-            size="small"
-            step="any"
-            placeholder={String(metric.min)}
-            aria-label="Lowest {metric.name}"
-            bind:value={range.gte}
-          />
-          <span>to</span>
-          <NumberInput
-            size="small"
-            step="any"
-            placeholder={String(metric.max)}
-            aria-label="Highest {metric.name}"
-            bind:value={range.lte}
-          />
-        </div>
-        {#if metric.description}
-          <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">{metric.description}</p>
-        {/if}
-      {/if}
-    </div>
-  {/each}
-  {#if form.ranges.length < MAX_RANGES}
-    <div>
-      <Button size="small" variant="ghost" leadingIcon={mdiPlus} onclick={() => void form.ranges.push({})}
-        >Add score filter</Button
-      >
-    </div>
-  {/if}
-
-  <Text class="mt-2" fontWeight="medium">Sort by</Text>
-  {#each form.orders as order, index (order)}
-    <div class="rounded-xl bg-light-100 p-3 dark:bg-dark-700" data-testid="rater-order">
-      <div class="flex items-center gap-1">
-        <div class="min-w-0 flex-1">
-          <Combobox
-            label="Score to sort by"
-            hideLabel
-            defaultFirstOption
-            options={metricOptions}
-            selectedOption={selected(metricOptions, order.metric)}
-            placeholder="Choose a score"
-            onSelect={(option) => {
-              order.metric = option?.value;
-              order.direction = bestFirst(option && metricByKey.get(option.value));
-            }}
-          />
-        </div>
-        <IconButton
-          size="small"
-          shape="round"
-          color="secondary"
-          variant="ghost"
-          icon={mdiClose}
-          aria-label="Remove sort level"
-          onclick={() => form.orders.splice(index, 1)}
-        />
-      </div>
-      {#if order.metric}
-        <Button
-          size="small"
-          variant="ghost"
-          color="secondary"
-          class="mt-1"
-          leadingIcon={mdiSwapVertical}
-          title="Reverse the order"
-          onclick={() => (order.direction = order.direction === AssetOrder.Desc ? AssetOrder.Asc : AssetOrder.Desc)}
-          >{order.direction === AssetOrder.Desc ? 'Highest first' : 'Lowest first'}</Button
-        >
-      {/if}
-    </div>
-  {:else}
-    <Text size="small" color="muted">Newest first</Text>
-  {/each}
-  {#if form.orders.length < MAX_ORDERS}
-    <div class="pb-3">
-      <Button
-        size="small"
-        variant="ghost"
-        leadingIcon={mdiPlus}
-        onclick={() => void form.orders.push({ direction: AssetOrder.Desc })}
-        >{form.orders.length > 0 ? 'Then sort by' : 'Sort by a score'}</Button
-      >
-    </div>
-  {/if}
-</div>
+<ScoreFields {metrics} ranges={form.ranges} orders={form.orders} />
 
 <FilterSection title={$t('people')} icon={mdiAccount} summary={peopleTitle}>
   <SearchPeopleSection bind:title={peopleTitle} parentPromise={undefined} />
@@ -216,13 +94,13 @@
 >
   <SearchDateSection />
 </FilterSection>
-<FilterSection title={$t('album')} icon={mdiImageAlbum} summary={selected(albumOptions, form.albumId)?.label}>
+<FilterSection title={$t('album')} icon={mdiImageAlbum} summary={selected(form.albumId)?.label}>
   <Combobox
     label={$t('album')}
     hideLabel
     defaultFirstOption
     options={albumOptions}
-    selectedOption={selected(albumOptions, form.albumId)}
+    selectedOption={selected(form.albumId)}
     placeholder={$t('search_albums')}
     onSelect={(option) => (form.albumId = option?.value)}
   />

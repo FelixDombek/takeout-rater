@@ -1,15 +1,25 @@
 import { Injectable } from '@nestjs/common';
-import { sql, type Kysely, type RawBuilder } from 'kysely';
+import { sql, type Kysely, type RawBuilder, type SelectQueryBuilder } from 'kysely';
 import { InjectKysely } from 'nestjs-kysely';
 import { columns } from 'src/database.js';
 import type { SearchFilter } from 'src/dtos/search.dto.js';
-import { AssetOrder } from 'src/enum.js';
+import { AssetOrder, VectorIndex } from 'src/enum.js';
 import type { RaterMetricsDto, RaterScoresDto, RaterSearchDto } from 'src/rater/rater.dto.js';
+import { probes } from 'src/repositories/database.repository.js';
+import { SearchRepository } from 'src/repositories/search.repository.js';
 import { DB } from 'src/schema/index.js';
-import { searchAssetBuilder } from 'src/utils/database.js';
+import { anyUuid, searchAssetBuilder, searchAssetBuilderLegacy } from 'src/utils/database.js';
+import { paginationHelper } from 'src/utils/pagination.js';
 
 type Metric = RaterMetricsDto['metrics'][number];
-type SearchOptions = Pick<RaterSearchDto, 'scores' | 'orderBy'> & { filter: SearchFilter };
+type ScoreOptions = Pick<RaterSearchDto, 'scores' | 'orderBy'>;
+type SearchOptions = ScoreOptions & { filter: SearchFilter };
+
+/**
+A text search gives every photo a rank instead of leaving some out, so sorting all of them by a score would lose the
+text. This many of the best matches are sorted instead.
+*/
+const SORTED_MATCHES = 500;
 
 /** Serialises creating the tables and adding metrics. Any number that Immich's own DatabaseLock does not use. */
 const LOCK_ID = 7_201_986;
@@ -91,15 +101,7 @@ export class RaterRepository {
 
   async search(userId: string, options: SearchOptions, { size, offset }: { size: number; offset: number }) {
     const ids = await this.getMetricIds();
-    let query = this.buildSearch(userId, options, ids).select(columns.searchAsset);
-    for (const [index, { direction }] of options.orderBy.entries()) {
-      const value = sql`${sql.ref(`order${index}.value`)}`;
-      query = query.orderBy(value, (order) => {
-        const ordered = direction === AssetOrder.Asc ? order.asc() : order.desc();
-        // the first score is never null, and saying "nulls last" would keep postgres from using the index
-        return index === 0 ? ordered : ordered.nullsLast();
-      });
-    }
+    let query = this.orderByScores(this.buildSearch(userId, options, ids).select(columns.searchAsset), options);
     if (options.orderBy.length === 0) {
       query = query.orderBy('asset.fileCreatedAt', 'desc');
     }
@@ -108,6 +110,63 @@ export class RaterRepository {
       .limit(size + 1)
       .offset(offset)
       .execute();
+  }
+
+  /**
+  Immich's search repository with the scores added to the two searches behind its search page. Going through this one,
+  Immich's search service checks permissions and encodes the text as it always does.
+  */
+  async extendSearch(repository: SearchRepository, options: ScoreOptions): Promise<SearchRepository> {
+    const ids = await this.getMetricIds();
+
+    const searchMetadata: SearchRepository['searchMetadata'] = async (
+      { page, size },
+      { orderDirection = 'desc', ...search },
+    ) => {
+      const query = this.joinScores(
+        searchAssetBuilderLegacy(this.db, search).select(columns.searchAsset),
+        options,
+        ids,
+      );
+      const items = await this.orderByScores(query, options)
+        .orderBy('asset.fileCreatedAt', orderDirection)
+        .orderBy('asset.id', orderDirection)
+        .limit(size + 1)
+        .offset((page - 1) * size)
+        .execute();
+      return paginationHelper(items, size);
+    };
+
+    const searchSmart: SearchRepository['searchSmart'] = ({ page, size }, search) =>
+      this.db.transaction().execute(async (tx) => {
+        await sql`set local vchordrq.probes = ${sql.lit(probes[VectorIndex.Clip])}`.execute(tx);
+        const offset = (page - 1) * size;
+        const matches = this.joinScores(searchAssetBuilderLegacy(tx, search), options, ids)
+          .innerJoin('smart_search', 'asset.id', 'smart_search.assetId')
+          .orderBy(sql`smart_search.embedding <=> ${search.embedding}`)
+          .orderBy('asset.id');
+
+        if (options.orderBy.length === 0) {
+          const items = await matches
+            .select(columns.searchAsset)
+            .limit(size + 1)
+            .offset(offset)
+            .execute();
+          return paginationHelper(items, size);
+        }
+
+        const best = await matches.clearSelect().select('asset.id').limit(SORTED_MATCHES).execute();
+        const query = this.joinScores(searchAssetBuilderLegacy(tx, search).select(columns.searchAsset), options, ids);
+        const items = await this.orderByScores(query, options)
+          .where('asset.id', '=', anyUuid(best.map(({ id }) => id)))
+          .orderBy('asset.id')
+          .limit(size + 1)
+          .offset(offset)
+          .execute();
+        return paginationHelper(items, size);
+      });
+
+    return Object.assign(Object.create(repository) as SearchRepository, { searchMetadata, searchSmart });
   }
 
   async count(userId: string, options: SearchOptions): Promise<number> {
@@ -119,13 +178,21 @@ export class RaterRepository {
     return total;
   }
 
-  private buildSearch(userId: string, { filter, scores, orderBy }: SearchOptions, ids: Map<string, number>) {
-    let query = searchAssetBuilder(
+  private buildSearch(userId: string, { filter, ...options }: SearchOptions, ids: Map<string, number>) {
+    const query = searchAssetBuilder(
       this.db,
       { filter },
       { userIds: [userId], lockedOwnerId: userId, viewingUserId: userId },
     );
+    return this.joinScores(query, options, ids);
+  }
 
+  /** Keeps photos within the score ranges, and adds the scores that `orderByScores` needs. */
+  private joinScores<T, O>(
+    query: SelectQueryBuilder<DB, T & keyof DB, O>,
+    { scores, orderBy }: ScoreOptions,
+    ids: Map<string, number>,
+  ) {
     // an unknown metric has no scores, so it matches nothing
     const isMetric = (alias: string, metric: string): RawBuilder<boolean> =>
       sql`${sql.ref(`${alias}.assetId`)} = asset.id and ${sql.ref(`${alias}.metric`)} = ${ids.get(metric) ?? -1}::smallint`;
@@ -150,6 +217,18 @@ export class RaterRepository {
       );
     }
 
+    return query;
+  }
+
+  private orderByScores<T, O>(query: SelectQueryBuilder<DB, T & keyof DB, O>, { orderBy }: ScoreOptions) {
+    for (const [index, { direction }] of orderBy.entries()) {
+      const value = sql`${sql.ref(`order${index}.value`)}`;
+      query = query.orderBy(value, (order) => {
+        const ordered = direction === AssetOrder.Asc ? order.asc() : order.desc();
+        // the first score is never null, and saying "nulls last" would keep postgres from using the index
+        return index === 0 ? ordered : ordered.nullsLast();
+      });
+    }
     return query;
   }
 

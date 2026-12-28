@@ -9,14 +9,25 @@ services:
       DB_PASSWORD: postgres
       DB_DATABASE_NAME: immich
       REDIS_HOSTNAME: redis
-      IMMICH_MACHINE_LEARNING_ENABLED: 'false'
     ports:
       - 127.0.0.1:${PORT:-2283}:2283
     tmpfs:
       - /data
     depends_on:
-      - database
-      - redis
+      database:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      immich-machine-learning:
+        condition: service_started
+
+  immich-machine-learning:
+    image: ${IMAGE:-takeout-rater-immich:v3.4.2}
+    entrypoint: [node, /fake-ml.mjs]
+    healthcheck:
+      disable: true
+    volumes:
+      - ./fake-ml.mjs:/fake-ml.mjs:ro
 
   redis:
     image: docker.io/valkey/valkey:9

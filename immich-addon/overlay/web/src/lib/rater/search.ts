@@ -1,5 +1,5 @@
 import { MediaType } from '#lib/constants.ts';
-import type { RaterMetric, RaterSearch } from '#lib/rater/api.ts';
+import type { RaterMetric, RaterScoreOrder, RaterScoreRange, RaterSearch, ScoreTerms } from '#lib/rater/api.ts';
 import type { SearchFilter as SearchForm } from '#lib/types.ts';
 import { asLocalTimeISO } from '#lib/utils/date-time.ts';
 import { AssetOrder, AssetTypeEnum, AssetVisibility, type SearchFilter } from '@immich/sdk';
@@ -93,9 +93,41 @@ const toFilter = (search: SearchForm, { albumId, fileName }: RatingsForm): Searc
 
 export const toSearch = (search: SearchForm, form: RatingsForm): RaterSearch => ({
   filter: toFilter(search, form),
-  scores: form.ranges.flatMap(({ metric, gte, lte }) => (metric ? { metric, gte, lte } : [])),
-  orderBy: form.orders.flatMap(({ metric, direction }) => (metric ? { metric, direction } : [])),
+  scores: withMetric(form.ranges),
+  orderBy: withMetric(form.orders),
 });
+
+const withMetric = <T extends { metric?: string }>(items: T[]) =>
+  items.filter((item): item is T & { metric: string } => Boolean(item.metric));
+
+/** The part of the search page's address for the scores chosen in the search bar. */
+export const toScoreTerms = ({ scores, scoreOrder }: Pick<SearchForm, 'scores' | 'scoreOrder'>): ScoreTerms => {
+  const ranges = withMetric(scores).filter(({ gte, lte }) => gte !== undefined || lte !== undefined);
+  const orders = withMetric(scoreOrder);
+  return {
+    scores: ranges.length > 0 ? ranges : undefined,
+    scoreOrder: orders.length > 0 ? orders : undefined,
+  };
+};
+
+export const getScoresTitle = (search: Pick<SearchForm, 'scores' | 'scoreOrder'>) => {
+  const { scores = [], scoreOrder = [] } = toScoreTerms(search);
+  const count = scores.length + scoreOrder.length;
+  return count > 0 ? `Scores (${count})` : undefined;
+};
+
+export const describeRange = ({ metric, gte, lte }: RaterScoreRange, metrics: RaterMetric[]) => {
+  const name = metrics.find(({ key }) => key === metric)?.name ?? metric;
+  if (gte !== undefined && lte !== undefined) {
+    return `${name} ${gte} to ${lte}`;
+  }
+  return gte === undefined ? `${name} up to ${lte}` : `${name} from ${gte}`;
+};
+
+export const describeOrder = ({ metric, direction }: RaterScoreOrder, metrics: RaterMetric[]) => {
+  const name = metrics.find(({ key }) => key === metric)?.name ?? metric;
+  return `${name}, ${direction === AssetOrder.Asc ? 'lowest' : 'highest'} first`;
+};
 
 /** Enough digits to tell scores apart: 0.734 on a 0 to 1 scale, 52.3 on a 0 to 100 one. */
 export const formatScore = (value: number, { min, max }: RaterMetric) => {

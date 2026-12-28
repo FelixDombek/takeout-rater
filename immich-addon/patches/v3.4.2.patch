@@ -55,6 +55,49 @@ index 7aa3a97..50fefd1 100644
      <DetailPanelPeople {asset} {isOwner} {previousRoute} />
  
      <div class="p-4">
+diff --git a/web/src/lib/components/shared-components/search-bar/SearchFilters.svelte b/web/src/lib/components/shared-components/search-bar/SearchFilters.svelte
+index e68293b..7d31eed 100644
+--- a/web/src/lib/components/shared-components/search-bar/SearchFilters.svelte
++++ b/web/src/lib/components/shared-components/search-bar/SearchFilters.svelte
+@@ -1,6 +1,8 @@
+ <script lang="ts">
+   import { authManager } from '#lib/managers/auth-manager.svelte.ts';
+   import { searchManager } from '#lib/managers/search-manager.svelte.ts';
++  import SearchScoresSection from '#lib/rater/SearchScoresSection.svelte';
++  import { getScoresTitle } from '#lib/rater/search.ts';
+   import { getAllTags, type PersonResponseDto, type TagResponseDto } from '@immich/sdk';
+   import { Button, Text } from '@immich/ui';
+   import {
+@@ -11,6 +13,7 @@
+     mdiImage,
+     mdiMagnify,
+     mdiMapMarker,
++    mdiStarOutline,
+     mdiTagMultiple,
+     mdiTune,
+   } from '@mdi/js';
+@@ -128,6 +131,12 @@
+       title: $t('media'),
+       activeTitle: () => mediaTitle,
+     },
++    {
++      name: 'scores',
++      icon: mdiStarOutline,
++      title: 'Scores',
++      activeTitle: () => getScoresTitle(searchManager.filter),
++    },
+   ];
+ 
+   const advancedFiltersSet = $derived(
+@@ -232,6 +241,8 @@
+             <SearchTagsSection bind:title={tagsTitle} parentPromise={tagsPromise} />
+           {:else if activeFilter === 'media'}
+             <SearchMediaSection />
++          {:else if activeFilter === 'scores'}
++            <SearchScoresSection {onSearch} />
+           {/if}
+         </div>
+       {/if}
 diff --git a/web/src/lib/components/shared-components/side-bar/UserSidebar.svelte b/web/src/lib/components/shared-components/side-bar/UserSidebar.svelte
 index 597c718..cc4b968 100644
 --- a/web/src/lib/components/shared-components/side-bar/UserSidebar.svelte
@@ -77,3 +120,156 @@ index 597c718..cc4b968 100644
    {#if authManager.preferences.memories.enabled && authManager.preferences.memories.sidebarWeb}
      <NavbarItem title={$t('memories')} href={Route.memories()} icon={mdiCardsOutline} activeIcon={mdiCards} />
    {/if}
+diff --git a/web/src/lib/managers/search-manager.svelte.ts b/web/src/lib/managers/search-manager.svelte.ts
+index a8e5aed..1b0b5b8 100644
+--- a/web/src/lib/managers/search-manager.svelte.ts
++++ b/web/src/lib/managers/search-manager.svelte.ts
+@@ -1,4 +1,6 @@
+ import { MediaType, QueryType, validQueryTypes } from '#lib/constants.ts';
++import type { ScoreTerms } from '#lib/rater/api.ts';
++import { toScoreTerms } from '#lib/rater/search.ts';
+ import { Route } from '#lib/route.ts';
+ import type { SearchFilter } from '#lib/types.ts';
+ import { asLocalTimeISO, parseUtcDate } from '#lib/utils/date-time.ts';
+@@ -20,7 +22,7 @@ class SearchManager {
+     this.#filter = this.#fromQuery({});
+   }
+ 
+-  setQuery(query: MetadataSearchDto | SmartSearchDto) {
++  setQuery(query: (MetadataSearchDto | SmartSearchDto) & ScoreTerms) {
+     this.#filter = this.#fromQuery(query);
+   }
+ 
+@@ -33,7 +35,7 @@ class SearchManager {
+     await goto(Route.search(this.#toQuery()));
+   }
+ 
+-  #fromQuery(searchQuery: MetadataSearchDto | SmartSearchDto): SearchFilter {
++  #fromQuery(searchQuery: (MetadataSearchDto | SmartSearchDto) & ScoreTerms): SearchFilter {
+     let query = 'query' in searchQuery && searchQuery.query ? searchQuery.query : '';
+     let queryType = query ? QueryType.SMART : this.#defaultQueryType();
+ 
+@@ -95,10 +97,12 @@ class SearchManager {
+             ? MediaType.Video
+             : MediaType.All,
+       rating: searchQuery.rating,
++      scores: [...(searchQuery.scores ?? [])],
++      scoreOrder: [...(searchQuery.scoreOrder ?? [])],
+     };
+   }
+ 
+-  #toQuery(): MetadataSearchDto | SmartSearchDto {
++  #toQuery(): (MetadataSearchDto | SmartSearchDto) & ScoreTerms {
+     let type: AssetTypeEnum | undefined = undefined;
+     if (this.filter.mediaType === MediaType.Image) {
+       type = AssetTypeEnum.Image;
+@@ -134,6 +138,7 @@ class SearchManager {
+       tagIds: this.filter.tagIds === null ? null : this.filter.tagIds.size > 0 ? [...this.filter.tagIds] : undefined,
+       type,
+       rating: this.filter.rating,
++      ...toScoreTerms(this.filter),
+     };
+   }
+ 
+diff --git a/web/src/lib/types.ts b/web/src/lib/types.ts
+index ba92034..84a9afd 100644
+--- a/web/src/lib/types.ts
++++ b/web/src/lib/types.ts
+@@ -1,4 +1,5 @@
+ import { MediaType } from '#lib/constants.ts';
++import type { ScoreOrder, ScoreRange } from '#lib/rater/search.ts';
+ import type { QueueResponseDto } from '@immich/sdk';
+ import type { ActionItem } from '@immich/ui';
+ import type { DateTime } from 'luxon';
+@@ -74,6 +75,8 @@ export type SearchFilter = {
+   display: SearchDisplayFilters;
+   mediaType: MediaType;
+   rating?: number | null;
++  scores: ScoreRange[];
++  scoreOrder: ScoreOrder[];
+ };
+ 
+ export type PeopleFilter = {
+diff --git a/web/src/routes/(user)/search/[[photos=photos]]/[[assetId=id]]/+page.svelte b/web/src/routes/(user)/search/[[photos=photos]]/[[assetId=id]]/+page.svelte
+index f953858..cfb8cad 100644
+--- a/web/src/routes/(user)/search/[[photos=photos]]/[[assetId=id]]/+page.svelte
++++ b/web/src/routes/(user)/search/[[photos=photos]]/[[assetId=id]]/+page.svelte
+@@ -19,6 +19,8 @@
+   import type { TimelineAsset, Viewport } from '#lib/managers/timeline-manager/types.ts';
+   import { createPreloadedQuery } from '#lib/queries/client.ts';
+   import { getUserConfigQuery } from '#lib/queries/config-user.query.ts';
++  import ScoreTermsText from '#lib/rater/ScoreTermsText.svelte';
++  import { hasScoreTerms, searchAssetsWithScores, searchSmartWithScores, type ScoreTerms } from '#lib/rater/api.ts';
+   import { Route } from '#lib/route.ts';
+   import { getAssetBulkActions } from '#lib/services/asset.service.ts';
+   import { lang, locale } from '#lib/stores/preferences.store.ts';
+@@ -63,7 +65,7 @@
+   let scrollY = $state(0);
+   let scrollYHistory = 0;
+ 
+-  type SearchTerms = MetadataSearchDto & Pick<SmartSearchDto, 'query' | 'queryAssetId'>;
++  type SearchTerms = MetadataSearchDto & Pick<SmartSearchDto, 'query' | 'queryAssetId'> & ScoreTerms;
+   let searchQuery = $derived(page.url.searchParams.get(QueryParameter.QUERY));
+   let terms = $derived<SearchTerms>(searchQuery ? JSON.parse(searchQuery) : {});
+   let searchTermKeys = $derived(getObjectKeys(terms));
+@@ -142,12 +144,18 @@
+     };
+ 
+     try {
++      const withScores = hasScoreTerms(terms);
+       const { albums, assets } =
+         ('query' in searchDto || 'queryAssetId' in searchDto) && config.machineLearning.clip.enabled
+-          ? await searchSmart({
+-              smartSearchDto: { visibility: AssetVisibility.Timeline, ...searchDto, language: $lang },
++          ? await (withScores ? searchSmartWithScores : searchSmartOnly)({
++              visibility: AssetVisibility.Timeline,
++              ...searchDto,
++              language: $lang,
+             })
+-          : await searchAssets({ metadataSearchDto: { visibility: AssetVisibility.Timeline, ...searchDto } });
++          : await (withScores ? searchAssetsWithScores : searchAssetsOnly)({
++              visibility: AssetVisibility.Timeline,
++              ...searchDto,
++            });
+ 
+       searchResultAlbums.push(...albums.items);
+       searchResultAssets.push(...assets.items);
+@@ -194,6 +202,8 @@
+       description: $t('description'),
+       queryAssetId: $t('query_asset_id'),
+       ocr: $t('ocr'),
++      scores: 'Scores',
++      scoreOrder: 'Sort by',
+     };
+     return keyMap[key] || key;
+   }
+@@ -253,6 +263,9 @@
+     }
+   };
+ 
++  const searchSmartOnly = (smartSearchDto: SmartSearchDto) => searchSmart({ smartSearchDto });
++  const searchAssetsOnly = (metadataSearchDto: MetadataSearchDto) => searchAssets({ metadataSearchDto });
++
+   function getObjectKeys<T extends object>(obj: T): (keyof T)[] {
+     return Object.keys(obj) as (keyof T)[];
+   }
+@@ -289,15 +302,17 @@
+               {#if (searchKey === 'takenAfter' || searchKey === 'takenBefore') && typeof value === 'string'}
+                 {getHumanReadableDate(value)}
+               {:else if searchKey === 'personIds' && Array.isArray(value)}
+-                {#await getPersonName(value) then personName}
++                {#await getPersonName(value as string[]) then personName}
+                   {personName}
+                 {/await}
+               {:else if searchKey === 'tagIds' && (Array.isArray(value) || value === null)}
+-                {#await getTagNames(value) then tagNames}
++                {#await getTagNames(value as string[] | null) then tagNames}
+                   {tagNames}
+                 {/await}
+               {:else if searchKey === 'rating'}
+                 {$t('rating_count', { values: { count: value ?? 0 } })}
++              {:else if searchKey === 'scores' || searchKey === 'scoreOrder'}
++                <ScoreTermsText {...{ [searchKey]: value }} />
+               {:else if value === null || value === ''}
+                 {$t('unknown')}
+               {:else}
