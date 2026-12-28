@@ -730,17 +730,20 @@
     // Several scorers can share one decode pass; all of them show as running.
     var activeSids = data.current_scorer_ids && data.current_scorer_ids.length
       ? data.current_scorer_ids : (activeSid ? [activeSid] : []);
+    var diag = data.diagnostics || {};
+    var cpuPassSids = Array.isArray(diag.cpu_pass_scorer_ids) ? diag.cpu_pass_scorer_ids : [];
     var cancelled = data.cancelled || false;
-    renderScoreDiagnostics(data.diagnostics || {});
+    renderScoreDiagnostics(diag);
 
-    // Progress / ETA
+    // Progress / ETA (track main pass separately from concurrent CPU pass so
+    // finishing the background CPU pass does not reset the GPU pass ETA).
     var pct = null;
     if (data.total > 0) {
       pct = Math.round((data.processed / data.total) * 100);
     }
 
     if (running) {
-      var activeKey = activeSids.join(',') + ':' + activeVid;
+      var activeKey = activeSid + ':' + activeVid;
       var prevStats = (_jobStats.score && _jobStats.score.activeKey === activeKey) ? _jobStats.score : null;
       var nextStats = updateJobEtaStats(prevStats, data.processed, data);
       nextStats.activeKey = activeKey;
@@ -821,18 +824,41 @@
       }
 
       if (isThisScorer) {
-        // Show progress for this scorer
-        var statusMsg = cancelled
-          ? (data.message || 'Cancelling\u2026')
-          : appendJobEtaToMessage(
-              data.message || 'Running\u2026', data.processed, data.total, _jobStats.score);
+        // Show independent progress for the concurrent background CPU pass when applicable.
+        var isCpuBg = cpuPassSids.indexOf(s.id) !== -1 && s.id !== activeSid;
+        var cardPct = pct;
+        var statusMsg;
+        if (isCpuBg) {
+          var cpuDone = Number(diag.cpu_pass_processed || 0);
+          var cpuTot = Number(diag.cpu_pass_total || 0);
+          var cpuLabel = diag.cpu_pass_label || 'CPU Scoring pass 1';
+          cardPct = cpuTot > 0 ? Math.round((cpuDone / cpuTot) * 100) : 0;
+          statusMsg = cancelled
+            ? 'Cancelling\u2026'
+            : (cpuTot > 0
+                ? cpuLabel + '\u2026 ' + cpuDone + '\u202f/\u202f' + cpuTot
+                : cpuLabel + '\u2026');
+        } else {
+          statusMsg = cancelled
+            ? (data.message || 'Cancelling\u2026')
+            : appendJobEtaToMessage(
+                data.message || 'Running\u2026', data.processed, data.total, _jobStats.score);
+        }
         if (statusEl) { statusEl.textContent = statusMsg; statusEl.className = 'job-status info'; }
         if (pbWrap && pb) {
           pbWrap.className = 'progress-bar-wrap visible';
-          pb.style.width = (pct !== null ? Math.min(100, pct) : 0) + '%';
+          pb.style.width = (cardPct !== null ? Math.min(100, cardPct) : 0) + '%';
         }
-        if (ciEl) ciEl.textContent = data.current_item || '';
-      } else if (!running) {
+        if (ciEl) ciEl.textContent = isCpuBg ? '' : (data.current_item || '');
+      } else if (running) {
+        // A scorer that finished earlier in a multi-pass run: clear its stale running bar.
+        if (pbWrap && pbWrap.classList.contains('visible')) {
+          if (pb) pb.style.width = '100%';
+          if (statusEl) { statusEl.textContent = '\u2713 Done'; statusEl.className = 'job-status ok'; }
+          pbWrap.className = 'progress-bar-wrap';
+        }
+        if (ciEl) ciEl.textContent = '';
+      } else {
         // Job finished — update the card that was active last
         if (ciEl) ciEl.textContent = '';
         if (pbWrap) {

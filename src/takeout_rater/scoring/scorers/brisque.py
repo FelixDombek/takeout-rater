@@ -159,7 +159,22 @@ class BRISQUEScorer(BaseScorer):
                 check_scoring_cancelled()
                 try:
                     img = open_rgb(path)
-                    tensors.append(to_tensor(img))
+                    tensor = to_tensor(img)
+                    # BRISQUE requires non-zero pixel variance (e.g. all-black or
+                    # solid-colour images always trigger an AssertionError inside
+                    # piq._ggd_parameters).  Short-circuit them here so they score
+                    # 0.0 without forcing the rest of the 32-image GPU batch to
+                    # fall back to per-image execution.
+                    if float((tensor.amax() - tensor.amin()).item()) < 1e-6:
+                        _logger.debug(
+                            "Scorer %r skipping constant-colour image %s (score=0.0)",
+                            self.spec().scorer_id,
+                            path,
+                        )
+                        failed.add(i)
+                        tensors.append(None)
+                    else:
+                        tensors.append(tensor)
                 except (OSError, ValueError) as exc:
                     _logger.warning(
                         "Scorer %r failed on %s: %s",

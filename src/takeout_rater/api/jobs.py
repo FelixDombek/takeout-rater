@@ -804,6 +804,12 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
             gpu_groups = [g for g in planned_image_groups if any(_cost(item)[0] > 0 for item in g)]
             library_groups = [[item] for item in library_items]
             total_passes = len(cpu_groups) + len(gpu_groups) + len(library_groups)
+            main_passes_total = (
+                len(gpu_groups) + len(library_groups)
+                if (cpu_groups and gpu_groups)
+                else total_passes
+            )
+            cpu_passes_total = len(cpu_groups)
             progress.diagnostics["score_passes_total"] = total_passes
 
             state_lock = threading.Lock()
@@ -811,7 +817,7 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
             completed_passes = 0
             active_main_sids: list[str] = []
             active_cpu_sids: list[str] = []
-            active_cpu_names = ""
+            active_cpu_label = ""
             cpu_errors: list[BaseException] = []
 
             def _sync_active_scorers() -> None:
@@ -827,26 +833,36 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
                 pass_index: int,
             ) -> None:
                 nonlocal completed_variants, completed_passes, active_main_sids
-                nonlocal active_cpu_sids, active_cpu_names
+                nonlocal active_cpu_sids, active_cpu_label
 
                 names = ", ".join(name for _sid, _vid, name in group)
                 group_sids = list(dict.fromkeys(sid for sid, _v, _n in group))
                 if is_bg_cpu:
+                    _cpu_lbl = (
+                        f"CPU Scoring pass {pass_index}/{cpu_passes_total}: {names}"
+                        if cpu_passes_total > 1
+                        else f"CPU Scoring pass {pass_index}: {names}"
+                    )
                     with state_lock:
                         active_cpu_sids = group_sids
-                        active_cpu_names = names
+                        active_cpu_label = _cpu_lbl
+                        progress.diagnostics["cpu_pass_scorer_ids"] = list(group_sids)
+                        progress.diagnostics["cpu_pass_label"] = _cpu_lbl
+                        progress.diagnostics["cpu_pass_processed"] = 0
+                        progress.diagnostics["cpu_pass_total"] = 0
                         _sync_active_scorers()
                 else:
                     _pass_label = (
-                        f"pass {pass_index}/{total_passes}: {names}" if total_passes > 1 else names
+                        f"pass {pass_index}/{main_passes_total}: {names}"
+                        if main_passes_total > 1
+                        else names
                     )
                     with state_lock:
                         active_main_sids = group_sids
                         progress.current_scorer_id = group[0][0]
                         progress.current_variant_id = group[0][1] or ""
                         _sync_active_scorers()
-                        cpu_suffix = f" (+ {active_cpu_names} on CPU)" if active_cpu_names else ""
-                        progress.message = f"Scoring {_pass_label}{cpu_suffix}…"
+                        progress.message = f"Scoring {_pass_label}…"
                         progress.processed = 0
                         progress.total = 0
                         progress.phase_started_at = time.time()
@@ -860,22 +876,20 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
 
                 def _cb(scored: int, total: int) -> None:
                     if is_bg_cpu:
+                        with state_lock:
+                            progress.diagnostics["cpu_pass_processed"] = scored
+                            progress.diagnostics["cpu_pass_total"] = total
                         return
                     with state_lock:
                         progress.processed = scored
                         progress.total = total
                         if not progress.cancel_event.is_set():
-                            cpu_suffix = (
-                                f" (+ {active_cpu_names} on CPU)" if active_cpu_names else ""
-                            )
                             _lbl = (
-                                f"pass {pass_index}/{total_passes}: {names}"
-                                if total_passes > 1
+                                f"pass {pass_index}/{main_passes_total}: {names}"
+                                if main_passes_total > 1
                                 else names
                             )
-                            progress.message = (
-                                f"Scoring {_lbl}{cpu_suffix}… {scored}\u202f/\u202f{total}"
-                            )
+                            progress.message = f"Scoring {_lbl}… {scored}\u202f/\u202f{total}"
 
                 def _diag_cb(diagnostics: dict[str, object]) -> None:
                     with state_lock:
@@ -926,7 +940,9 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
                     with state_lock:
                         if is_bg_cpu:
                             active_cpu_sids = []
-                            active_cpu_names = ""
+                            active_cpu_label = ""
+                            progress.diagnostics["cpu_pass_scorer_ids"] = []
+                            progress.diagnostics["cpu_pass_label"] = ""
                         else:
                             active_main_sids = []
                         _sync_active_scorers()
@@ -974,14 +990,14 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
                 if cpu_thread is not None:
                     if cpu_thread.is_alive() and not progress.cancel_event.is_set():
                         with state_lock:
-                            if active_cpu_names:
-                                progress.message = f"Finishing {active_cpu_names} on CPU…"
+                            if active_cpu_label:
+                                progress.message = f"{active_cpu_label}…"
                     cpu_thread.join()
 
             if cpu_errors:
                 raise cpu_errors[0]
 
-            lib_start_idx = len(cpu_groups) + len(gpu_groups)
+            lib_start_idx = len(main_groups)
             for l_idx, group in enumerate(library_groups, start=1):
                 if progress.cancel_event.is_set():
                     break

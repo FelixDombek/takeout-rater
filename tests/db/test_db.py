@@ -109,17 +109,21 @@ def test_migrate_raises_on_stale_schema() -> None:
 
 def test_migrate_v23_to_v24_merges_simple_scorer_variants() -> None:
     """Migration 0018 merges simple/{blur,luminosity,noise} rows into simple/default."""
+    from takeout_rater.db.queries import list_asset_ids_without_score
+
     conn = _open_in_memory()
-    aid = upsert_asset(conn, _minimal_asset())
+    aid_full = upsert_asset(conn, _minimal_asset("p/full.jpg"))
+    aid_partial = upsert_asset(conn, _minimal_asset("p/partial.jpg"))
     conn.executemany(
         "INSERT INTO asset_scores (asset_id, scorer_id, variant_id, metric_key, value, scorer_version, scored_at) "
         "VALUES (?, ?, ?, ?, ?, ?, ?)",
         [
-            (aid, "simple", "blur", "sharpness", 72.5, "1", 1000),
-            (aid, "simple", "luminosity", "brightness", 55.0, "1", 1000),
-            (aid, "simple", "luminosity", "contrast", 41.2, "1", 1000),
-            (aid, "simple", "noise", "noise", 8.3, "1", 1000),
-            (aid, "brisque", "default", "brisque_quality", 81.0, "1", 1000),
+            (aid_full, "simple", "blur", "sharpness", 72.5, "1", 1000),
+            (aid_full, "simple", "luminosity", "brightness", 55.0, "1", 1000),
+            (aid_full, "simple", "luminosity", "contrast", 41.2, "1", 1000),
+            (aid_full, "simple", "noise", "noise", 8.3, "1", 1000),
+            (aid_partial, "simple", "blur", "sharpness", 61.0, "1", 1000),
+            (aid_full, "brisque", "default", "brisque_quality", 81.0, "1", 1000),
         ],
     )
     conn.execute(
@@ -133,14 +137,35 @@ def test_migrate_v23_to_v24_merges_simple_scorer_variants() -> None:
 
     assert conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
     simple_rows = conn.execute(
-        "SELECT variant_id, metric_key, value FROM asset_scores WHERE scorer_id = 'simple' ORDER BY metric_key"
+        "SELECT variant_id, metric_key, value, scorer_version FROM asset_scores "
+        "WHERE scorer_id = 'simple' AND asset_id = ? ORDER BY metric_key",
+        (aid_full,),
     ).fetchall()
-    assert [(r["variant_id"], r["metric_key"], r["value"]) for r in simple_rows] == [
-        ("default", "brightness", 55.0),
-        ("default", "contrast", 41.2),
-        ("default", "noise", 8.3),
-        ("default", "sharpness", 72.5),
+    assert [
+        (r["variant_id"], r["metric_key"], r["value"], r["scorer_version"]) for r in simple_rows
+    ] == [
+        ("default", "brightness", 55.0, "1"),
+        ("default", "contrast", 41.2, "1"),
+        ("default", "noise", 8.3, "1"),
+        ("default", "sharpness", 72.5, "1"),
     ]
+    # Partially migrated asset keeps its sharpness score visible, but is marked
+    # version '0' so the next normal run fills in brightness/contrast/noise.
+    partial_row = conn.execute(
+        "SELECT variant_id, value, scorer_version FROM asset_scores "
+        "WHERE scorer_id = 'simple' AND asset_id = ?",
+        (aid_partial,),
+    ).fetchone()
+    assert (partial_row["variant_id"], partial_row["value"], partial_row["scorer_version"]) == (
+        "default",
+        61.0,
+        "0",
+    )
+    pending = list_asset_ids_without_score(
+        conn, "simple", "default", "sharpness", scorer_version="1"
+    )
+    assert pending == [aid_partial]
+
     brisque_row = conn.execute(
         "SELECT variant_id, value FROM asset_scores WHERE scorer_id = 'brisque'"
     ).fetchone()
