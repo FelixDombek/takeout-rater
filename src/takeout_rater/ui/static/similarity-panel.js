@@ -31,37 +31,29 @@ var SimilarityPanel = (function () {
     var debounceTimer  = null;
     var referenceFile  = null;   // non-null → reverse-search mode
 
-    // ── Per-metric defaults (mirrors Python backend defaults) ──────────────
-    var _clipMetricDefaults = {
-      cosine:    { label: 'Min cosine similarity:', hint: 'range 0–1, default 0.85',       val: '0.85', min: '0',    max: '1',    step: '0.01' },
-      euclidean: { label: 'Max L2 distance:',       hint: 'range 0–2, default 0.45',       val: '0.45', min: '0',    max: '2',    step: '0.01' },
-      combined:  { label: 'Max angle (radians):',   hint: 'range 0–π≈3.14, default 0.46', val: '0.46', min: '0',    max: '3.15', step: '0.01' }
-    };
-    var _siglip2MetricDefaults = {
-      cosine:    { label: 'Min cosine similarity:', hint: 'range 0–1, default 0.80',       val: '0.80', min: '0',    max: '1',    step: '0.01' },
-      euclidean: { label: 'Max L2 distance:',       hint: 'range 0–2, default 0.63',       val: '0.63', min: '0',    max: '2',    step: '0.01' },
-      combined:  { label: 'Max angle (radians):',   hint: 'range 0–π≈3.14, default 0.64', val: '0.64', min: '0',    max: '3.15', step: '0.01' }
-    };
-
     function isEmbeddingMethod(method) {
       return method === 'clip' || method === 'siglip2';
     }
 
-    function applyMetricDefaults(method) {
-      var metric = document.getElementById('mlt-clip-metric').value;
-      var table = method === 'siglip2' ? _siglip2MetricDefaults : _clipMetricDefaults;
-      var cfg = table[metric] || table.cosine;
-      var labelEl = document.getElementById('mlt-clip-threshold-label');
-      var hintEl  = document.getElementById('mlt-clip-threshold-hint');
-      var inp     = document.getElementById('mlt-clip-threshold');
-      if (labelEl) labelEl.textContent = cfg.label;
-      if (hintEl)  hintEl.textContent  = cfg.hint;
-      if (inp) {
-        inp.value = cfg.val;
-        inp.min   = cfg.min;
-        inp.max   = cfg.max;
-        inp.step  = cfg.step;
-      }
+    function syncAngleFromCosine(cosVal) {
+      var angleInp = document.getElementById('mlt-clip-angle');
+      if (!angleInp || !Number.isFinite(cosVal)) return;
+      var clamped = Math.max(-1, Math.min(1, cosVal));
+      angleInp.value = Math.acos(clamped).toFixed(3);
+    }
+
+    function syncCosineFromAngle(angleVal) {
+      var cosInp = document.getElementById('mlt-clip-threshold');
+      if (!cosInp || !Number.isFinite(angleVal)) return;
+      var clamped = Math.max(0, Math.min(Math.PI, angleVal));
+      cosInp.value = Math.cos(clamped).toFixed(3);
+    }
+
+    function applyEmbeddingDefaults(method) {
+      var cosDefault = method === 'siglip2' ? 0.80 : 0.85;
+      var cosInp = document.getElementById('mlt-clip-threshold');
+      if (cosInp) cosInp.value = cosDefault.toFixed(2);
+      syncAngleFromCosine(cosDefault);
     }
 
     // ── Helper: get current method from tab buttons ────────────────────────
@@ -80,18 +72,11 @@ var SimilarityPanel = (function () {
       var isEmb = isEmbeddingMethod(method);
       var phashOpts = document.getElementById('mlt-phash-opts');
       var clipOpts  = document.getElementById('mlt-clip-opts');
-      var clipThRow = document.getElementById('mlt-clip-threshold-row');
       if (phashOpts) phashOpts.style.display = method === 'phash' ? '' : 'none';
       if (clipOpts)  clipOpts.style.display  = isEmb ? '' : 'none';
-      if (clipThRow) clipThRow.style.display = isEmb ? '' : 'none';
       if (isEmb) {
-        applyMetricDefaults(method);
+        applyEmbeddingDefaults(method);
       }
-      scheduleSimilar();
-    }
-
-    function onMetricChange() {
-      applyMetricDefaults(getMethod());
       scheduleSimilar();
     }
 
@@ -104,15 +89,28 @@ var SimilarityPanel = (function () {
     }
 
     // ── Expose to inline onclick attributes ───────────────────────────────
-    window.mltOnMethodTab   = onMethodChange;
-    window.mltOnMetricChange = onMetricChange;
-    window.mltSetSort       = setSort;
+    window.mltOnMethodTab = onMethodChange;
+    window.mltSetSort     = setSort;
 
-    // Reload on threshold input (debounced)
-    ['mlt-phash-threshold', 'mlt-clip-threshold'].forEach(function (id) {
-      var el = document.getElementById(id);
-      if (el) el.addEventListener('input', function () { scheduleSimilar(); });
-    });
+    // Reload on threshold input (debounced), keeping cosine & angle synced
+    var phashInp = document.getElementById('mlt-phash-threshold');
+    if (phashInp) phashInp.addEventListener('input', function () { scheduleSimilar(); });
+
+    var cosInpEl = document.getElementById('mlt-clip-threshold');
+    if (cosInpEl) {
+      cosInpEl.addEventListener('input', function () {
+        syncAngleFromCosine(parseFloat(cosInpEl.value));
+        scheduleSimilar();
+      });
+    }
+
+    var angleInpEl = document.getElementById('mlt-clip-angle');
+    if (angleInpEl) {
+      angleInpEl.addEventListener('input', function () {
+        syncCosineFromAngle(parseFloat(angleInpEl.value));
+        scheduleSimilar();
+      });
+    }
 
     // ── Score badge helpers ────────────────────────────────────────────────
 
@@ -145,8 +143,7 @@ var SimilarityPanel = (function () {
       if (!currentResults.length) return;
 
       var method = getMethod();
-      var metricEl = document.getElementById('mlt-clip-metric');
-      var metric = metricEl ? metricEl.value : 'cosine';
+      var metric = 'cosine';
 
       var sorted = currentResults.slice();
       if (currentSort === 'time') {
@@ -207,8 +204,7 @@ var SimilarityPanel = (function () {
 
     function loadSimilar() {
       var method = getMethod();
-      var metricEl = document.getElementById('mlt-clip-metric');
-      var metric = metricEl ? metricEl.value : 'cosine';
+      var metric = 'cosine';
       var threshold;
       if (method === 'phash') {
         var phEl = document.getElementById('mlt-phash-threshold');
@@ -216,7 +212,8 @@ var SimilarityPanel = (function () {
       } else {
         var clEl = document.getElementById('mlt-clip-threshold');
         var fallbackThr = method === 'siglip2' ? 0.80 : 0.85;
-        threshold = clEl ? (parseFloat(clEl.value) || fallbackThr) : fallbackThr;
+        var parsedThr = clEl ? parseFloat(clEl.value) : NaN;
+        threshold = Number.isFinite(parsedThr) ? parsedThr : fallbackThr;
       }
 
       statusEl.textContent = 'Loading…';
