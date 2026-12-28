@@ -604,36 +604,24 @@ def run_scorer_by_id(
 # Shared-decode passes: several scorer variants over one decode per thumbnail
 # ---------------------------------------------------------------------------
 
-#: Default GPU memory budget for the models of one shared pass when CUDA is
-#: unavailable (models then live in system RAM).
-_CPU_GROUP_BUDGET_MB = 6144
-#: Fraction of total VRAM that the *weights* of one pass may occupy; the rest
-#: is left for activations, CUDA contexts and ONNX Runtime's own arena.
-_GPU_GROUP_BUDGET_FRACTION = 0.5
-
 
 def default_group_budget_mb() -> int:
-    """Return the memory budget (MiB) for the models loaded in one shared pass.
+    """Return the GPU memory budget (MiB) for models loaded in one shared pass.
 
-    ``TAKEOUT_RATER_SCORE_GROUP_MB`` overrides it; ``0`` turns shared passes
-    off (every variant then runs on its own, as before).  Otherwise it is half
-    of the first CUDA device's memory, or :data:`_CPU_GROUP_BUDGET_MB` on CPU.
+    Defaults to ``0``, which gives each GPU scorer (``gpu_memory_estimate_mb > 0``)
+    its own pass (avoiding VRAM contention and per-batch ``cuda.empty_cache()``
+    stalls) while still sharing decodes across CPU-only (``0`` MiB) variants.
+    Set ``TAKEOUT_RATER_SCORE_GROUP_MB`` to a positive MiB budget to pack
+    multiple GPU models into one shared pass, or ``-1`` to disable even
+    CPU-only grouping.
     """
     env = os.environ.get("TAKEOUT_RATER_SCORE_GROUP_MB")
     if env is not None and env.strip():
         try:
-            return max(0, int(env))
+            return int(env)
         except ValueError:
             _logger.warning("Ignoring invalid TAKEOUT_RATER_SCORE_GROUP_MB=%r", env)
-    try:
-        import torch
-
-        if torch.cuda.is_available():
-            total = torch.cuda.get_device_properties(0).total_memory
-            return int(total / (1024 * 1024) * _GPU_GROUP_BUDGET_FRACTION)
-    except Exception:  # noqa: BLE001
-        pass
-    return _CPU_GROUP_BUDGET_MB
+    return 0
 
 
 def plan_scorer_groups[T](
@@ -645,12 +633,13 @@ def plan_scorer_groups[T](
 
     First-fit decreasing on each item's ``(megabytes, share_key)``; items with
     the same ``share_key`` (e.g. LAION and CLIP-IQA on the CLIP singleton)
-    count their model once per group.  CPU-only items (``0`` MB) always join
-    the first group.  An item larger than the budget gets a group of its own,
-    and ``budget_mb <= 0`` puts every item in its own group.  Groups keep the
-    items' original order and are ordered by their first item.
+    count their model once per group.  An item larger than the budget gets a
+    group of its own.  With ``budget_mb == 0`` (the default), every GPU item
+    (``> 0`` MB) runs on its own while ``0`` MB CPU-only items share one pass;
+    ``budget_mb < 0`` puts every item in its own group.  Groups keep the items'
+    original order and are ordered by their first item.
     """
-    if budget_mb <= 0:
+    if budget_mb < 0:
         return [[item] for item in items]
 
     costs = [cost(item) for item in items]

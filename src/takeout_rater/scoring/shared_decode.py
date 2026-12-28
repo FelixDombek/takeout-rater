@@ -19,13 +19,15 @@ rather than a context variable (which would not follow the scorers' threads).
 from __future__ import annotations
 
 import contextlib
+import itertools
 import threading
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
 _lock = threading.Lock()
-_images: Mapping[str, Any] | None = None
+_scope_counter = itertools.count(1)
+_active_scopes: dict[int, Mapping[str, Any]] = {}
 
 
 def decode_rgb(path: Path) -> Any:
@@ -41,13 +43,18 @@ def decode_rgb(path: Path) -> Any:
 
 
 def open_rgb(path: Path) -> Any:
-    """Return the RGB image for *path*, from the shared cache when available.
+    """Return the RGB image for *path*, from an active shared cache when available.
 
     The returned image is always the caller's own object (a copy when it came
     from the cache), so scorers may modify it freely.
     """
+    key = str(path)
+    cached: Any = None
     with _lock:
-        cached = _images.get(str(path)) if _images is not None else None
+        for images in reversed(_active_scopes.values()):
+            cached = images.get(key)
+            if cached is not None:
+                break
     if cached is not None:
         return cached.copy()
     return decode_rgb(path)
@@ -57,16 +64,18 @@ def open_rgb(path: Path) -> Any:
 def shared_images(images: Mapping[str, Any]) -> Iterator[None]:
     """Make *images* (``str(path)`` → RGB image) visible to :func:`open_rgb`.
 
+    Safe under overlapping/concurrent scoring threads: each scope registers
+    under a unique token and removes only its own entry on exit.
+
     Paths that are missing from *images* (for example because they failed to
     decode) fall back to decoding the file, so error handling inside the
     scorers stays exactly as it was.
     """
-    global _images  # noqa: PLW0603
     with _lock:
-        previous = _images
-        _images = images
+        scope_id = next(_scope_counter)
+        _active_scopes[scope_id] = images
     try:
         yield
     finally:
         with _lock:
-            _images = previous
+            _active_scopes.pop(scope_id, None)

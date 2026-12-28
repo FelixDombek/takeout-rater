@@ -95,25 +95,46 @@ def test_performance_config_round_trip(
     resp = client.get("/api/config/performance")
     assert resp.status_code == 200
     assert resp.json() == {
-        "clip_accelerator": "torch",
+        "accelerator": "tensorrt",
+        "clip_accelerator": "tensorrt",
         "clip_batch_size": 128,
+        "score_batch_size": 128,
         "clip_fp16": True,
     }
 
     resp = client.post(
         "/api/config/performance",
-        json={"clip_accelerator": "torch", "clip_batch_size": 96, "clip_fp16": False},
+        json={
+            "accelerator": "cuda",
+            "clip_batch_size": 96,
+            "score_batch_size": 256,
+            "clip_fp16": False,
+        },
     )
     assert resp.status_code == 200
     assert resp.json()["performance"] == {
+        "accelerator": "cuda",
         "clip_accelerator": "torch",
         "clip_batch_size": 96,
+        "score_batch_size": 256,
         "clip_fp16": False,
     }
-    assert client.get("/api/config/performance").json()["clip_batch_size"] == 96
+    saved = client.get("/api/config/performance").json()
+    assert saved["accelerator"] == "cuda"
+    assert saved["clip_batch_size"] == 96
+    assert saved["score_batch_size"] == 256
+
+    # Legacy payloads with only clip_accelerator remain accepted and keep score_batch_size.
+    resp_legacy = client.post(
+        "/api/config/performance",
+        json={"clip_accelerator": "tensorrt", "clip_batch_size": 128, "clip_fp16": True},
+    )
+    assert resp_legacy.status_code == 200
+    assert resp_legacy.json()["performance"]["accelerator"] == "tensorrt"
+    assert resp_legacy.json()["performance"]["score_batch_size"] == 256
 
 
-def test_performance_config_rejects_invalid_batch_size(
+def test_performance_config_rejects_invalid_values(
     client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     import takeout_rater.config as cfg_mod  # noqa: E402
@@ -121,9 +142,26 @@ def test_performance_config_rejects_invalid_batch_size(
     monkeypatch.setattr(cfg_mod, "_CONFIG_FILE", tmp_path / "config.json")
     resp = client.post(
         "/api/config/performance",
-        json={"clip_accelerator": "auto", "clip_batch_size": 999, "clip_fp16": True},
+        json={"accelerator": "tensorrt", "clip_batch_size": 999, "clip_fp16": True},
     )
     assert resp.status_code == 400
+
+    resp_score = client.post(
+        "/api/config/performance",
+        json={
+            "accelerator": "tensorrt",
+            "clip_batch_size": 128,
+            "score_batch_size": 512,
+            "clip_fp16": True,
+        },
+    )
+    assert resp_score.status_code == 400
+
+    resp_accel = client.post(
+        "/api/config/performance",
+        json={"accelerator": "invalid", "clip_batch_size": 128, "clip_fp16": True},
+    )
+    assert resp_accel.status_code == 400
 
 
 def test_get_config_includes_db_root(

@@ -143,15 +143,44 @@ _METRICS: tuple[MetricSpec, ...] = (
 assert tuple(m.key for m in _METRICS) == PHOTO_METRIC_KEYS
 
 
-def _onnx_providers() -> list[str]:
+def _onnx_providers(*, use_tensorrt: bool = True) -> list[Any]:
+    from takeout_rater.config import get_model_cache_dir
+    from takeout_rater.scoring.scorers.trt_utils import (
+        build_trt_provider_entry,
+        preload_ort_dlls,
+        scorer_accelerator,
+        use_fp16,
+    )
+
+    preload_ort_dlls()
     try:
         import onnxruntime as ort
 
         available = set(ort.get_available_providers())
     except Exception:  # noqa: BLE001
         return ["CPUExecutionProvider"]
-    providers = [p for p in ("CUDAExecutionProvider",) if p in available]
-    return [*providers, "CPUExecutionProvider"]
+
+    providers: list[Any] = []
+    if (
+        use_tensorrt
+        and scorer_accelerator() == "tensorrt"
+        and "TensorrtExecutionProvider" in available
+    ):
+        providers.append(
+            build_trt_provider_entry(get_model_cache_dir("onnxruntime-trt"), fp16=use_fp16())
+        )
+    if "CUDAExecutionProvider" in available:
+        providers.append("CUDAExecutionProvider")
+    providers.append("CPUExecutionProvider")
+    return providers
+
+
+def _has_gpu_provider(providers: list[Any]) -> bool:
+    for entry in providers:
+        name = entry[0] if isinstance(entry, tuple) else entry
+        if name in {"TensorrtExecutionProvider", "CUDAExecutionProvider"}:
+            return True
+    return False
 
 
 def _decode(path: Path) -> Any:
@@ -269,14 +298,37 @@ class FaceQualityScorer(BaseScorer):
         import onnxruntime as ort
         from insightface.app import FaceAnalysis
 
-        providers = _onnx_providers()
-        app = FaceAnalysis(name=_MODEL_PACK, allowed_modules=_ALLOWED_MODULES, providers=providers)
-        app.prepare(
-            ctx_id=0 if "CUDAExecutionProvider" in providers else -1,
-            det_thresh=_DET_THRESH,
-            det_size=_DET_SIZE,
-        )
-        fer = ort.InferenceSession(str(self._download_fer_model()), providers=providers)
+        providers = _onnx_providers(use_tensorrt=True)
+        try:
+            app = FaceAnalysis(
+                name=_MODEL_PACK, allowed_modules=_ALLOWED_MODULES, providers=providers
+            )
+            app.prepare(
+                ctx_id=0 if _has_gpu_provider(providers) else -1,
+                det_thresh=_DET_THRESH,
+                det_size=_DET_SIZE,
+            )
+            fer = ort.InferenceSession(str(self._download_fer_model()), providers=providers)
+        except Exception:  # noqa: BLE001
+            if not any(
+                (p[0] if isinstance(p, tuple) else p) == "TensorrtExecutionProvider"
+                for p in providers
+            ):
+                raise
+            logger.warning(
+                "Face quality TensorRT initialisation failed; falling back to CUDA/CPU",
+                exc_info=True,
+            )
+            providers = _onnx_providers(use_tensorrt=False)
+            app = FaceAnalysis(
+                name=_MODEL_PACK, allowed_modules=_ALLOWED_MODULES, providers=providers
+            )
+            app.prepare(
+                ctx_id=0 if _has_gpu_provider(providers) else -1,
+                det_thresh=_DET_THRESH,
+                det_size=_DET_SIZE,
+            )
+            fer = ort.InferenceSession(str(self._download_fer_model()), providers=providers)
         self._fer_input = fer.get_inputs()[0].name
         self._fer = fer
         self._app = app

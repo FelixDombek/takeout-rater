@@ -85,6 +85,7 @@ class CafeStyleScorer(BaseScorer):
         super().__init__(variant_id=variant_id, **kwargs)
         # Lazy-loaded state — populated by _ensure_loaded()
         self._pipeline: Any = None
+        self._trt: Any = None
 
     # ------------------------------------------------------------------
     # Class-level API
@@ -194,24 +195,44 @@ class CafeStyleScorer(BaseScorer):
     # ------------------------------------------------------------------
 
     def _ensure_loaded(self) -> None:
-        """Load the image-classification pipeline on first call (lazy init).
+        """Load the style classifier on first call (TensorRT FP16 when available, else PyTorch).
 
         Downloads model weights to ``~/.cache/huggingface`` if not already
         present.
         """
-        if self._pipeline is not None:
+        if self._pipeline is not None or self._trt is not None:
+            return
+
+        from takeout_rater.config import get_model_cache_dir
+        from takeout_rater.scoring.scorers.trt_utils import load_hf_classifier_trt, use_fp16
+
+        trt = load_hf_classifier_trt(
+            _HF_MODEL,
+            get_model_cache_dir("onnxruntime-cafe-style"),
+            max_batch_size=_SCORE_BATCH_SIZE,
+        )
+        if trt is not None:
+            self._trt = trt
             return
 
         import torch
         from transformers import pipeline
 
-        device = 0 if torch.cuda.is_available() else -1
-        self._pipeline = pipeline(
-            "image-classification",
-            model=_HF_MODEL,
-            device=device,
-            top_k=_TOP_K,
-        )
+        use_cuda = torch.cuda.is_available()
+        device = 0 if use_cuda else -1
+        kwargs: dict[str, Any] = {"model": _HF_MODEL, "device": device, "top_k": _TOP_K}
+        if use_cuda and use_fp16():
+            kwargs["dtype"] = torch.float16
+        try:
+            self._pipeline = pipeline("image-classification", **kwargs)
+        except TypeError:
+            kwargs.pop("dtype", None)
+            self._pipeline = pipeline("image-classification", **kwargs)
+
+    def close(self) -> None:
+        """Release the TensorRT session or HuggingFace pipeline."""
+        self._trt = None
+        self._pipeline = None
 
     # ------------------------------------------------------------------
     # Scoring
@@ -267,9 +288,14 @@ class CafeStyleScorer(BaseScorer):
             chunk_indices = valid_indices[start : start + _SCORE_BATCH_SIZE]
             chunk_imgs = [imgs[i] for i in chunk_indices]
             try:
-                all_preds: list[list[dict[str, Any]]] = self._pipeline(
-                    chunk_imgs, batch_size=_SCORE_BATCH_SIZE
-                )
+                if self._trt is not None:
+                    from takeout_rater.scoring.scorers.trt_utils import predict_hf_classifier_trt
+
+                    all_preds: list[list[dict[str, Any]]] = predict_hf_classifier_trt(
+                        self._trt, chunk_imgs
+                    )
+                else:
+                    all_preds = self._pipeline(chunk_imgs, batch_size=_SCORE_BATCH_SIZE)
                 for j, idx in enumerate(chunk_indices):
                     results[idx] = _preds_to_scores(all_preds[j])
             except RuntimeError:  # noqa: BLE001
@@ -277,7 +303,14 @@ class CafeStyleScorer(BaseScorer):
                 for idx in chunk_indices:
                     check_scoring_cancelled()
                     try:
-                        preds = self._pipeline(imgs[idx])
+                        if self._trt is not None:
+                            from takeout_rater.scoring.scorers.trt_utils import (
+                                predict_hf_classifier_trt,
+                            )
+
+                            preds = predict_hf_classifier_trt(self._trt, [imgs[idx]])[0]
+                        else:
+                            preds = self._pipeline(imgs[idx])
                         results[idx] = _preds_to_scores(preds)
                     except (OSError, ValueError, RuntimeError):
                         pass

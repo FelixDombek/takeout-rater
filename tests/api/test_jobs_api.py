@@ -258,10 +258,154 @@ def test_score_worker_runs_variants_in_one_shared_pass(tmp_path: Path) -> None:
     assert job.error is None and job.done is True
     assert job.current_scorer_ids == []
     assert job.diagnostics["score_passes_total"] == 1
-    assert job.diagnostics["score_variants_completed"] == 3
+    assert job.diagnostics["score_variants_completed"] == 1
     assert job.diagnostics["score_shared_decodes"] == 3
-    n = conn.execute("SELECT COUNT(DISTINCT variant_id) FROM asset_scores").fetchone()[0]
-    assert n == 3
+    n = conn.execute("SELECT COUNT(DISTINCT metric_key) FROM asset_scores").fetchone()[0]
+    assert n == 4
+
+
+def test_score_worker_overlaps_cpu_and_gpu_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When both CPU-only and GPU scorers run in 'Run all', they overlap concurrently."""
+    import threading
+
+    from PIL import Image
+
+    import takeout_rater.api.jobs as jobs_mod
+    from takeout_rater.db.connection import open_library_db
+    from takeout_rater.indexing.thumbnailer import thumb_path_for_id
+    from takeout_rater.scoring.scorers.base import BaseScorer, MetricSpec, ScorerSpec, VariantSpec
+    from takeout_rater.ui.app import create_app
+
+    both_active = threading.Event()
+    cpu_started = threading.Event()
+    gpu_started = threading.Event()
+
+    class _FakeCpuScorer(BaseScorer):
+        @classmethod
+        def spec(cls) -> ScorerSpec:
+            return ScorerSpec(
+                scorer_id="fake_cpu",
+                display_name="Fake CPU",
+                description="test",
+                version="1",
+                variants=(
+                    VariantSpec(
+                        variant_id="v1",
+                        display_name="v1",
+                        description="test",
+                        metrics=(MetricSpec(key="cpu_m", display_name="cpu_m", description="t"),),
+                    ),
+                ),
+                default_variant_id="v1",
+            )
+
+        @classmethod
+        def gpu_memory_estimate_mb(cls, variant_id: str | None = None) -> int:
+            return 0
+
+        @classmethod
+        def is_available(cls) -> bool:
+            return True
+
+        def score_batch(self, image_paths: list[Path], *, variant_id: str | None = None):
+            cpu_started.set()
+            if gpu_started.wait(timeout=2.0):
+                both_active.set()
+            return [{"cpu_m": 1.0} for _ in image_paths]
+
+    class _FakeGpuScorer(BaseScorer):
+        @classmethod
+        def spec(cls) -> ScorerSpec:
+            return ScorerSpec(
+                scorer_id="fake_gpu",
+                display_name="Fake GPU",
+                description="test",
+                version="1",
+                variants=(
+                    VariantSpec(
+                        variant_id="v1",
+                        display_name="v1",
+                        description="test",
+                        metrics=(MetricSpec(key="gpu_m", display_name="gpu_m", description="t"),),
+                    ),
+                ),
+                default_variant_id="v1",
+            )
+
+        @classmethod
+        def gpu_memory_estimate_mb(cls, variant_id: str | None = None) -> int:
+            return 500
+
+        @classmethod
+        def is_available(cls) -> bool:
+            return True
+
+        def score_batch(self, image_paths: list[Path], *, variant_id: str | None = None):
+            gpu_started.set()
+            if cpu_started.wait(timeout=2.0):
+                both_active.set()
+            return [{"gpu_m": 2.0} for _ in image_paths]
+
+    monkeypatch.setattr(
+        "takeout_rater.scoring.scorers.registry.list_scorers",
+        lambda available_only=False: [_FakeCpuScorer, _FakeGpuScorer],
+    )
+    monkeypatch.delenv("TAKEOUT_RATER_SCORE_GROUP_MB", raising=False)
+
+    import time
+
+    from takeout_rater.db.queries import upsert_asset
+
+    photos_dir = tmp_path / "photos"
+    photos_dir.mkdir()
+    db_root = tmp_path / "state"
+    conn = open_library_db(db_root)
+    thumbs_dir = db_root / "takeout-rater" / "thumbs"
+    for i in range(2):
+        aid = upsert_asset(
+            conn,
+            {
+                "relpath": f"p/{i}.jpg",
+                "filename": f"{i}.jpg",
+                "ext": ".jpg",
+                "size_bytes": 100,
+                "mime": "image/jpeg",
+                "indexed_at": int(time.time()),
+            },
+        )
+        thumb = thumb_path_for_id(thumbs_dir, aid)
+        thumb.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (16, 16), color=(i * 50, 100, 150)).save(thumb, "JPEG")
+    conn.commit()
+
+    app = create_app(photos_dir, conn, db_root=db_root)
+    app.state.thumbs_dir = thumbs_dir
+    client = TestClient(app, follow_redirects=False)
+
+    threads: list[threading.Thread] = []
+    original_thread = threading.Thread
+
+    class _TrackingThread(original_thread):
+        def start(self) -> None:
+            threads.append(self)
+            super().start()
+
+    jobs_mod.threading.Thread = _TrackingThread  # type: ignore[assignment]
+    try:
+        resp = client.post("/api/jobs/score/start", json={})
+        assert resp.status_code == 200
+    finally:
+        jobs_mod.threading.Thread = original_thread  # type: ignore[assignment]
+
+    threads[0].join(timeout=10)
+    job = app.state.jobs["score"]  # type: ignore[union-attr]
+    assert job.error is None and job.done is True
+    assert both_active.is_set(), "Expected CPU and GPU passes to run concurrently"
+    rows = conn.execute("SELECT DISTINCT scorer_id FROM asset_scores ORDER BY scorer_id").fetchall()
+    assert [r[0] for r in rows] == ["fake_cpu", "fake_gpu"]
+    conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -576,7 +720,10 @@ def test_jobs_page_returns_200_with_db(client_with_db: TestClient) -> None:
     resp = client_with_db.get("/jobs")
     assert resp.status_code == 200
     assert "text/html" in resp.headers["content-type"]
-    assert "nav-job-running" in resp.text
+    assert "/static/base.css" in resp.text
+    css_resp = client_with_db.get("/static/base.css")
+    assert css_resp.status_code == 200
+    assert "nav-job-running" in css_resp.text
 
 
 def test_jobs_status_includes_embedding_map_progress(tmp_path: Path) -> None:

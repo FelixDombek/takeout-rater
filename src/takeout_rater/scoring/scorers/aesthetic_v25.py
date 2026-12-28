@@ -37,9 +37,12 @@ Performance notes (see the 2026-11 performance audit):
 
 from __future__ import annotations
 
+import gc
 import importlib.util
+import logging
 import os
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +53,18 @@ from takeout_rater.scoring.scorers.base import (
     VariantSpec,
     _run_pipelined_batches,
 )
+
+_log = logging.getLogger(__name__)
+
+
+@dataclass
+class _TrtAestheticModel:
+    """Wrapper holding an active TensorRT session for Aesthetic V2.5."""
+
+    session: Any
+    input_name: str
+    output_name: str
+
 
 #: HuggingFace identifier of the SigLIP vision tower the head was trained on.
 _ENCODER_MODEL = "google/siglip-so400m-patch14-384"
@@ -129,16 +144,91 @@ def pooled_embeddings(model: Any, pixel_values: Any) -> Any:
     return SiglipVisionModel.forward(model, pixel_values=pixel_values).pooler_output
 
 
+def _try_load_trt_model() -> tuple[_TrtAestheticModel, Any, Any] | None:
+    """Load or export Aesthetic V2.5 as a cached TensorRT FP16 session."""
+    import torch
+
+    from takeout_rater.config import get_model_cache_dir
+    from takeout_rater.scoring.scorers.trt_utils import (
+        create_trt_session,
+        export_onnx_cached,
+        scorer_accelerator,
+    )
+
+    if not torch.cuda.is_available() or scorer_accelerator() != "tensorrt":
+        return None
+
+    cache_dir = get_model_cache_dir("onnxruntime-aesthetic-v25")
+    onnx_path = cache_dir / "aesthetic_v25_opset18.onnx"
+    input_name = "pixel_values"
+    output_name = "score"
+
+    if not (onnx_path.is_file() and onnx_path.stat().st_size > 0):
+        try:
+            from aesthetic_predictor_v2_5 import AestheticPredictorV2_5Model
+            from aesthetic_predictor_v2_5.siglip_v2_5 import URL as HEAD_URL
+            from transformers import SiglipVisionConfig
+
+            vision_config = SiglipVisionConfig.from_pretrained(_ENCODER_MODEL)
+            pt_model: Any = AestheticPredictorV2_5Model.from_pretrained(
+                _ENCODER_MODEL, config=vision_config, low_cpu_mem_usage=True
+            )
+            head_state = torch.hub.load_state_dict_from_url(HEAD_URL, map_location="cpu")
+            pt_model.layers.load_state_dict(head_state)
+            pt_model.eval()
+
+            class _AestheticV25OnnxWrapper(torch.nn.Module):
+                def __init__(self, inner: Any) -> None:
+                    super().__init__()
+                    self.inner = inner
+
+                def forward(self, pixel_values: Any) -> Any:
+                    pooled = pooled_embeddings(self.inner, pixel_values).float()
+                    embeds = pooled / pooled.norm(dim=-1, keepdim=True)
+                    return self.inner.layers(embeds).reshape(-1).clamp(_MIN_SCORE, _MAX_SCORE)
+
+            dummy = torch.zeros((1, 3, INPUT_SIZE, INPUT_SIZE), dtype=torch.float32)
+            export_onnx_cached(
+                _AestheticV25OnnxWrapper(pt_model),
+                dummy,
+                onnx_path,
+                input_name=input_name,
+                output_name=output_name,
+            )
+            del pt_model
+            gc.collect()
+        except Exception:  # noqa: BLE001
+            _log.warning(
+                "Could not export Aesthetic V2.5 to ONNX for TensorRT; falling back to PyTorch",
+                exc_info=True,
+            )
+            return None
+
+    session_info = create_trt_session(
+        onnx_path,
+        cache_dir,
+        input_name=input_name,
+        input_shape_chw=(3, INPUT_SIZE, INPUT_SIZE),
+        max_batch_size=_infer_batch_size(),
+    )
+    if session_info is None:
+        return None
+    session, _active = session_info
+    return _TrtAestheticModel(session, input_name, output_name), torch.device("cuda"), torch.float32
+
+
 def _load_model() -> tuple[Any, Any, Any]:
     """Load the predictor and return ``(model, device, tower_dtype)``.
 
-    The SigLIP vision tower runs in bfloat16 on CUDA when supported (as
-    recommended upstream); the L2-normalisation and the MLP head always run in
-    float32 so scores are not quantised to bf16 steps and match across devices.
-    The model is owned by the scorer instance and freed by
-    :meth:`AestheticV25Scorer.close`, so it does not hold ~1.7 GB of VRAM for
-    the rest of the process.
+    Prefers a cached TensorRT FP16 session when TensorRT is available, avoiding
+    loading the 1.7 GB PyTorch checkpoint on cached runs.  Otherwise runs the
+    SigLIP vision tower in bfloat16 on CUDA when supported (and float32 on
+    GPUs without native bf16), with L2-normalisation and MLP head in float32.
     """
+    trt_bundle = _try_load_trt_model()
+    if trt_bundle is not None:
+        return trt_bundle
+
     import torch
     from aesthetic_predictor_v2_5 import AestheticPredictorV2_5Model
     from aesthetic_predictor_v2_5.siglip_v2_5 import URL as HEAD_URL
@@ -293,6 +383,22 @@ class AestheticV25Scorer(BaseScorer):
 
     def _forward_once(self, pixels_uint8: Any) -> list[float]:
         import torch
+
+        if isinstance(self._model, _TrtAestheticModel):
+            from takeout_rater.scoring.scorers.trt_utils import run_trt_session
+
+            with torch.inference_mode():
+                batch = pixels_uint8.to(self._device, non_blocking=True)
+                pixel_values = normalize_pixels(batch, torch.float32)
+                raw = run_trt_session(
+                    self._model.session,
+                    self._model.input_name,
+                    self._model.output_name,
+                    pixel_values,
+                )
+                return [
+                    max(_MIN_SCORE, min(_MAX_SCORE, float(v))) for v in raw.reshape(-1).tolist()
+                ]
 
         with torch.inference_mode():
             batch = pixels_uint8.to(self._device, non_blocking=True)

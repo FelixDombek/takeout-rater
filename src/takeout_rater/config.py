@@ -16,12 +16,16 @@ from pathlib import Path
 _APP_DIR = Path.home() / ".takeout_rater"
 _CONFIG_FILE = _APP_DIR / "config.json"
 _PERFORMANCE_DEFAULTS: dict[str, object] = {
-    "clip_accelerator": "torch",
+    "accelerator": "tensorrt",
+    "clip_accelerator": "tensorrt",
     "clip_batch_size": 128,
+    "score_batch_size": 128,
     "clip_fp16": True,
 }
+_ACCELERATORS = {"tensorrt", "cuda"}
 _CLIP_ACCELERATORS = {"auto", "onnx", "torch", "tensorrt"}
 _CLIP_BATCH_SIZES = {64, 96, 128, 160}
+_SCORE_BATCH_SIZES = {64, 128, 256}
 
 
 def get_app_dir() -> Path:
@@ -78,13 +82,23 @@ def _normalize_performance_settings(raw: object) -> dict[str, object]:
     if not isinstance(raw, dict):
         return settings
 
-    accelerator = raw.get("clip_accelerator")
-    if isinstance(accelerator, str) and accelerator in _CLIP_ACCELERATORS:
-        settings["clip_accelerator"] = accelerator
+    raw_accel = raw.get("accelerator")
+    raw_clip_accel = raw.get("clip_accelerator")
+    if isinstance(raw_accel, str) and raw_accel in _ACCELERATORS:
+        settings["accelerator"] = raw_accel
+        settings["clip_accelerator"] = "tensorrt" if raw_accel == "tensorrt" else "torch"
+    elif isinstance(raw_clip_accel, str) and raw_clip_accel in _CLIP_ACCELERATORS:
+        # Migrate legacy config files that only stored ``clip_accelerator``.
+        settings["clip_accelerator"] = raw_clip_accel
+        settings["accelerator"] = "tensorrt" if raw_clip_accel == "tensorrt" else "cuda"
 
     batch_size = raw.get("clip_batch_size")
     if isinstance(batch_size, int) and batch_size in _CLIP_BATCH_SIZES:
         settings["clip_batch_size"] = batch_size
+
+    score_batch_size = raw.get("score_batch_size")
+    if isinstance(score_batch_size, int) and score_batch_size in _SCORE_BATCH_SIZES:
+        settings["score_batch_size"] = score_batch_size
 
     fp16 = raw.get("clip_fp16")
     if isinstance(fp16, bool):
@@ -94,26 +108,45 @@ def _normalize_performance_settings(raw: object) -> dict[str, object]:
 
 
 def get_performance_settings() -> dict[str, object]:
-    """Return persisted indexing/performance settings with defaults filled in."""
+    """Return persisted performance settings with defaults filled in."""
     return _normalize_performance_settings(_load().get("performance"))
 
 
 def set_performance_settings(
-    *, clip_accelerator: str, clip_batch_size: int, clip_fp16: bool
+    *,
+    accelerator: str | None = None,
+    clip_accelerator: str | None = None,
+    clip_batch_size: int = 128,
+    score_batch_size: int | None = None,
+    clip_fp16: bool = True,
 ) -> dict[str, object]:
-    """Persist indexing/performance settings and return the normalised values."""
-    if clip_accelerator not in _CLIP_ACCELERATORS:
+    """Persist performance settings and return the normalised values."""
+    if accelerator is not None and accelerator not in _ACCELERATORS:
+        raise ValueError(f"Unsupported accelerator: {accelerator}")
+    if clip_accelerator is not None and clip_accelerator not in _CLIP_ACCELERATORS:
         raise ValueError(f"Unsupported CLIP accelerator: {clip_accelerator}")
     if clip_batch_size not in _CLIP_BATCH_SIZES:
         raise ValueError(f"Unsupported CLIP batch size: {clip_batch_size}")
+    if score_batch_size is not None and score_batch_size not in _SCORE_BATCH_SIZES:
+        raise ValueError(f"Unsupported scorer batch size: {score_batch_size}")
+
     data = _load()
-    data["performance"] = _normalize_performance_settings(
-        {
-            "clip_accelerator": clip_accelerator,
-            "clip_batch_size": clip_batch_size,
-            "clip_fp16": clip_fp16,
-        }
-    )
+    existing = _normalize_performance_settings(data.get("performance"))
+    payload: dict[str, object] = {
+        "clip_batch_size": clip_batch_size,
+        "score_batch_size": (
+            score_batch_size if score_batch_size is not None else existing["score_batch_size"]
+        ),
+        "clip_fp16": clip_fp16,
+    }
+    if accelerator is not None:
+        payload["accelerator"] = accelerator
+    elif clip_accelerator is not None:
+        payload["clip_accelerator"] = clip_accelerator
+    else:
+        payload["accelerator"] = existing["accelerator"]
+
+    data["performance"] = _normalize_performance_settings(payload)
     _save(data)
     return dict(data["performance"])
 

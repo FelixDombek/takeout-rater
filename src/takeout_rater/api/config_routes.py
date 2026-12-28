@@ -68,24 +68,28 @@ def get_config() -> JSONResponse:
 
 
 class _PerformanceSettingsBody(BaseModel):
-    clip_accelerator: str
+    accelerator: str | None = None
+    clip_accelerator: str | None = None
     clip_batch_size: int
+    score_batch_size: int | None = None
     clip_fp16: bool
 
 
 @router.get("/api/config/performance")
 def get_performance_config() -> JSONResponse:
-    """Return indexing/performance settings used by background jobs."""
+    """Return performance settings used by background jobs."""
     return JSONResponse(get_performance_settings())
 
 
 @router.post("/api/config/performance")
 def set_performance_config(body: _PerformanceSettingsBody) -> JSONResponse:
-    """Persist indexing/performance settings used by future background jobs."""
+    """Persist performance settings used by future background jobs."""
     try:
         settings = set_performance_settings(
+            accelerator=body.accelerator,
             clip_accelerator=body.clip_accelerator,
             clip_batch_size=body.clip_batch_size,
+            score_batch_size=body.score_batch_size,
             clip_fp16=body.clip_fp16,
         )
     except Exception as exc:  # noqa: BLE001

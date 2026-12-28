@@ -1,4 +1,4 @@
-"""Tests for the SimpleScorer — the merged Pillow-only heuristic scorer."""
+"""Tests for the SimpleScorer — single-pass Pillow-only heuristic scorer."""
 
 from __future__ import annotations
 
@@ -17,47 +17,30 @@ def test_spec_scorer_id() -> None:
     assert SimpleScorer.spec().scorer_id == "simple"
 
 
-def test_spec_has_three_variants() -> None:
+def test_spec_has_single_default_variant() -> None:
     spec = SimpleScorer.spec()
-    ids = {v.variant_id for v in spec.variants}
-    assert ids == {"blur", "luminosity", "noise"}
+    assert [v.variant_id for v in spec.variants] == ["default"]
+    assert spec.default_variant_id == "default"
 
 
-def test_spec_default_variant_is_blur() -> None:
-    assert SimpleScorer.spec().default_variant_id == "blur"
+def test_spec_has_all_metrics_with_display_names() -> None:
+    metrics = {m.key: m for m in SimpleScorer.spec().all_metrics()}
+    assert set(metrics) == {"sharpness", "brightness", "contrast", "noise"}
+    assert metrics["sharpness"].display_name == "Blur/Sharpness"
+    assert metrics["brightness"].display_name == "Luminosity"
+    assert metrics["contrast"].display_name == "Contrast"
+    assert metrics["noise"].display_name == "Noise Level"
 
 
-def test_spec_has_all_metrics() -> None:
-    keys = {m.key for m in SimpleScorer.spec().all_metrics()}
-    assert keys == {"sharpness", "brightness", "contrast", "noise"}
-
-
-def test_spec_sharpness_range() -> None:
-    m = next(m for m in SimpleScorer.spec().all_metrics() if m.key == "sharpness")
-    assert m.min_value == 0.0
-    assert m.max_value == 100.0
-    assert m.higher_is_better is True
-
-
-def test_spec_brightness_range() -> None:
-    m = next(m for m in SimpleScorer.spec().all_metrics() if m.key == "brightness")
-    assert m.min_value == 0.0
-    assert m.max_value == 100.0
-    assert m.higher_is_better is True
-
-
-def test_spec_contrast_range() -> None:
-    m = next(m for m in SimpleScorer.spec().all_metrics() if m.key == "contrast")
-    assert m.min_value == 0.0
-    assert m.max_value == 100.0
-    assert m.higher_is_better is True
-
-
-def test_spec_noise_range_lower_is_better() -> None:
-    m = next(m for m in SimpleScorer.spec().all_metrics() if m.key == "noise")
-    assert m.min_value == 0.0
-    assert m.max_value == 100.0
-    assert m.higher_is_better is False
+def test_spec_metric_ranges_and_directions() -> None:
+    metrics = {m.key: m for m in SimpleScorer.spec().all_metrics()}
+    for key in ("sharpness", "brightness", "contrast"):
+        assert metrics[key].min_value == 0.0
+        assert metrics[key].max_value == 100.0
+        assert metrics[key].higher_is_better is True
+    assert metrics["noise"].min_value == 0.0
+    assert metrics["noise"].max_value == 100.0
+    assert metrics["noise"].higher_is_better is False
 
 
 def test_is_available_returns_bool() -> None:
@@ -65,27 +48,28 @@ def test_is_available_returns_bool() -> None:
 
 
 # ---------------------------------------------------------------------------
-# blur variant
+# Scoring behaviour
 # ---------------------------------------------------------------------------
 
 
-def test_blur_variant_score_batch_empty() -> None:
-    if not SimpleScorer.is_available():
-        pytest.skip("Pillow not available")
-    scorer = SimpleScorer.create(variant_id="blur")
+def test_score_batch_empty() -> None:
+    scorer = SimpleScorer.create()
     assert scorer.score_batch([]) == []
 
 
-def test_blur_variant_missing_file_returns_zero(tmp_path: Path) -> None:
-    if not SimpleScorer.is_available():
-        pytest.skip("Pillow not available")
-    scorer = SimpleScorer.create(variant_id="blur")
+def test_score_batch_missing_file_returns_zeros(tmp_path: Path) -> None:
+    scorer = SimpleScorer.create()
     result = scorer.score_batch([tmp_path / "does_not_exist.jpg"])
     assert len(result) == 1
-    assert result[0]["sharpness"] == pytest.approx(0.0)
+    assert result[0] == {
+        "sharpness": pytest.approx(0.0),
+        "brightness": pytest.approx(0.0),
+        "contrast": pytest.approx(0.0),
+        "noise": pytest.approx(0.0),
+    }
 
 
-def test_blur_variant_real_image(tmp_path: Path) -> None:
+def test_score_batch_all_metrics_in_range(tmp_path: Path) -> None:
     from PIL import Image
 
     img_path = tmp_path / "test.jpg"
@@ -95,68 +79,38 @@ def test_blur_variant_real_image(tmp_path: Path) -> None:
             img.putpixel((x, y), (x * 4, y * 4, 128))
     img.save(img_path, "JPEG")
 
-    scorer = SimpleScorer.create(variant_id="blur")
+    scorer = SimpleScorer.create()
     result = scorer.score_batch([img_path])
     assert len(result) == 1
-    sharpness = result[0]["sharpness"]
-    assert 0.0 <= sharpness <= 100.0
+    for key in ("sharpness", "brightness", "contrast", "noise"):
+        assert 0.0 <= result[0][key] <= 100.0
 
 
-def test_blur_variant_uniform_vs_gradient(tmp_path: Path) -> None:
+def test_uniform_vs_checkerboard_sharpness_and_contrast(tmp_path: Path) -> None:
     from PIL import Image
 
-    uniform = tmp_path / "uniform.jpg"
-    gradient = tmp_path / "gradient.jpg"
-    Image.new("RGB", (64, 64), color=(128, 128, 128)).save(uniform, "JPEG")
+    uniform = tmp_path / "uniform.png"
+    checker = tmp_path / "checker.png"
+    Image.new("RGB", (64, 64), color=(128, 128, 128)).save(uniform, "PNG")
     img = Image.new("RGB", (64, 64))
     for x in range(64):
         for y in range(64):
             color = (0, 0, 0) if (x + y) % 2 == 0 else (255, 255, 255)
             img.putpixel((x, y), color)
-    img.save(gradient, "JPEG")
+    img.save(checker, "PNG")
 
-    scorer = SimpleScorer.create(variant_id="blur")
-    uniform_score = scorer.score_batch([uniform])[0]["sharpness"]
-    gradient_score = scorer.score_batch([gradient])[0]["sharpness"]
-    assert gradient_score > uniform_score
+    scorer = SimpleScorer.create()
+    try:
+        scores = scorer.score_batch([uniform, checker])
+    finally:
+        scorer.close()
 
-
-# ---------------------------------------------------------------------------
-# luminosity variant
-# ---------------------------------------------------------------------------
-
-
-def test_luminosity_variant_score_batch_empty() -> None:
-    if not SimpleScorer.is_available():
-        pytest.skip("Pillow not available")
-    scorer = SimpleScorer.create(variant_id="luminosity")
-    assert scorer.score_batch([]) == []
+    assert scores[1]["sharpness"] > scores[0]["sharpness"]
+    assert scores[1]["contrast"] > scores[0]["contrast"]
+    assert scores[0]["noise"] < 20.0
 
 
-def test_luminosity_variant_missing_file_returns_zeros(tmp_path: Path) -> None:
-    if not SimpleScorer.is_available():
-        pytest.skip("Pillow not available")
-    scorer = SimpleScorer.create(variant_id="luminosity")
-    result = scorer.score_batch([tmp_path / "does_not_exist.jpg"])
-    assert len(result) == 1
-    assert result[0]["brightness"] == pytest.approx(0.0)
-    assert result[0]["contrast"] == pytest.approx(0.0)
-
-
-def test_luminosity_variant_real_image_range(tmp_path: Path) -> None:
-    from PIL import Image
-
-    p = tmp_path / "test.jpg"
-    Image.new("RGB", (64, 64), color=(128, 128, 128)).save(p, "JPEG")
-
-    scorer = SimpleScorer.create(variant_id="luminosity")
-    result = scorer.score_batch([p])
-    assert len(result) == 1
-    assert 0.0 <= result[0]["brightness"] <= 100.0
-    assert 0.0 <= result[0]["contrast"] <= 100.0
-
-
-def test_luminosity_variant_dark_vs_bright(tmp_path: Path) -> None:
+def test_dark_vs_bright_luminosity(tmp_path: Path) -> None:
     from PIL import Image
 
     dark = tmp_path / "dark.jpg"
@@ -164,109 +118,47 @@ def test_luminosity_variant_dark_vs_bright(tmp_path: Path) -> None:
     Image.new("RGB", (64, 64), color=(20, 20, 20)).save(dark, "JPEG")
     Image.new("RGB", (64, 64), color=(235, 235, 235)).save(bright, "JPEG")
 
-    scorer = SimpleScorer.create(variant_id="luminosity")
-    dark_score = scorer.score_batch([dark])[0]["brightness"]
-    bright_score = scorer.score_batch([bright])[0]["brightness"]
-    assert bright_score > dark_score
-
-
-def test_luminosity_variant_uniform_vs_gradient_contrast(tmp_path: Path) -> None:
-    from PIL import Image
-
-    uniform = tmp_path / "uniform.jpg"
-    gradient = tmp_path / "gradient.jpg"
-    Image.new("RGB", (64, 64), color=(128, 128, 128)).save(uniform, "JPEG")
-    img = Image.new("RGB", (64, 64))
-    for x in range(64):
-        for y in range(64):
-            color = (0, 0, 0) if (x + y) % 2 == 0 else (255, 255, 255)
-            img.putpixel((x, y), color)
-    img.save(gradient, "JPEG")
-
-    scorer = SimpleScorer.create(variant_id="luminosity")
-    uniform_contrast = scorer.score_batch([uniform])[0]["contrast"]
-    gradient_contrast = scorer.score_batch([gradient])[0]["contrast"]
-    assert gradient_contrast > uniform_contrast
-
-
-# ---------------------------------------------------------------------------
-# noise variant
-# ---------------------------------------------------------------------------
-
-
-def test_noise_variant_score_batch_empty() -> None:
-    if not SimpleScorer.is_available():
-        pytest.skip("Pillow not available")
-    scorer = SimpleScorer.create(variant_id="noise")
-    assert scorer.score_batch([]) == []
-
-
-def test_noise_variant_missing_file_returns_zero(tmp_path: Path) -> None:
-    if not SimpleScorer.is_available():
-        pytest.skip("Pillow not available")
-    scorer = SimpleScorer.create(variant_id="noise")
-    result = scorer.score_batch([tmp_path / "does_not_exist.jpg"])
-    assert len(result) == 1
-    assert result[0]["noise"] == pytest.approx(0.0)
-
-
-def test_noise_variant_real_image_range(tmp_path: Path) -> None:
-    from PIL import Image
-
-    p = tmp_path / "test.jpg"
-    Image.new("RGB", (64, 64), color=(128, 128, 128)).save(p, "JPEG")
-
-    scorer = SimpleScorer.create(variant_id="noise")
-    result = scorer.score_batch([p])
-    assert len(result) == 1
-    assert 0.0 <= result[0]["noise"] <= 100.0
-
-
-def test_noise_variant_uniform_image_low_noise(tmp_path: Path) -> None:
-    from PIL import Image
-
-    p = tmp_path / "uniform.png"
-    Image.new("RGB", (64, 64), color=(128, 128, 128)).save(p, "PNG")
-
-    scorer = SimpleScorer.create(variant_id="noise")
-    result = scorer.score_batch([p])[0]
-    assert result["noise"] < 20.0
-
-
-# ---------------------------------------------------------------------------
-# General: invalid variant, batch length, score_one
-# ---------------------------------------------------------------------------
+    scorer = SimpleScorer.create()
+    try:
+        scores = scorer.score_batch([dark, bright])
+    finally:
+        scorer.close()
+    assert scores[1]["brightness"] > scores[0]["brightness"]
 
 
 def test_invalid_variant_raises() -> None:
-    if not SimpleScorer.is_available():
-        pytest.skip("Pillow not available")
     scorer = SimpleScorer.create(variant_id="invalid")
     with pytest.raises(ValueError, match="Unknown SimpleScorer variant"):
         scorer.score_batch([])
 
 
-def test_score_batch_length_matches_input(tmp_path: Path) -> None:
+def test_score_batch_length_and_order_matches_input(tmp_path: Path) -> None:
     from PIL import Image
 
     paths = []
-    for i in range(4):
-        p = tmp_path / f"img{i}.jpg"
-        Image.new("RGB", (32, 32), color=(i * 60, 100, 200)).save(p, "JPEG")
+    for i in range(6):
+        p = tmp_path / f"img{i}.png"
+        val = 20 + i * 40
+        Image.new("RGB", (32, 32), color=(val, val, val)).save(p, "PNG")
         paths.append(p)
 
-    for variant in ("blur", "luminosity", "noise"):
-        scorer = SimpleScorer.create(variant_id=variant)
+    scorer = SimpleScorer.create()
+    try:
         results = scorer.score_batch(paths)
-        assert len(results) == len(paths)
+    finally:
+        scorer.close()
+
+    assert len(results) == len(paths)
+    brightnesses = [r["brightness"] for r in results]
+    assert brightnesses == sorted(brightnesses)
 
 
-def test_score_one_blur(tmp_path: Path) -> None:
+def test_score_one(tmp_path: Path) -> None:
     from PIL import Image
 
     p = tmp_path / "img.jpg"
     Image.new("RGB", (32, 32), color=(200, 150, 100)).save(p, "JPEG")
-    scorer = SimpleScorer.create(variant_id="blur")
+    scorer = SimpleScorer.create()
     result = scorer.score_one(p)
-    assert "sharpness" in result
+    assert set(result) == {"sharpness", "brightness", "contrast", "noise"}
     assert 0.0 <= result["sharpness"] <= 100.0

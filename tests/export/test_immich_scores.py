@@ -134,8 +134,8 @@ def _send(conn: sqlite3.Connection, root: Path, immich: FakeImmich, **kwargs: ob
     return send_scores(conn, root, ImmichClient(immich.url, API_KEY), list_specs(), **kwargs)
 
 
-SHARPNESS = "simple:blur:sharpness"
-NOISE = "simple:noise:noise"
+SHARPNESS = "simple:default:sharpness"
+NOISE = "simple:default:noise"
 
 
 def test_sends_scores_of_photos_that_immich_has(

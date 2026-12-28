@@ -345,4 +345,4 @@ CREATE TABLE IF NOT EXISTS face_attributes (
 CREATE INDEX IF NOT EXISTS idx_face_attributes_asset ON face_attributes (asset_id);
 CREATE INDEX IF NOT EXISTS idx_face_attributes_face  ON face_attributes (face_id);
 
-PRAGMA user_version = 23;
+PRAGMA user_version = 24;
