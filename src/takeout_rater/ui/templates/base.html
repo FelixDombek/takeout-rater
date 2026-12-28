@@ -5,99 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}takeout-rater{% endblock %}</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'><text y='1em' font-size='1em'>📷</text></svg>">
-  <style>
-    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
-    body {
-      font-family: system-ui, -apple-system, sans-serif;
-      font-size: 15px;
-      line-height: 1.5;
-      color: #1a1a1a;
-      background: #f5f5f5;
-    }
-    header {
-      background: #1a1a2e;
-      color: #e0e0e0;
-      padding: 0 1.5rem;
-      min-height: 3rem;
-      display: flex;
-      align-items: stretch;
-      gap: 1rem;
-      position: sticky;
-      top: 0;
-      z-index: 100;
-    }
-    header a {
-      color: #aac4ff;
-      text-decoration: none;
-      font-weight: 600;
-      font-size: 1.1rem;
-      display: inline-flex;
-      align-items: center;
-      padding: 0.75rem 0.25rem;
-      position: relative;
-    }
-    header a:hover { color: #fff; }
-    header #lib-status {
-      display: inline-flex;
-      align-items: center;
-    }
-    header a.nav-job-running::before,
-    header a.nav-job-running::after {
-      content: "";
-      position: absolute;
-      left: 0;
-      bottom: 0;
-      height: 7px;
-      pointer-events: none;
-    }
-    header a.nav-job-running::before {
-      right: 0;
-      background: #93c5fd;
-    }
-    header a.nav-job-running::after {
-      width: var(--job-progress, 0%);
-      background: #2563eb;
-      transition: width 0.35s ease;
-    }
-    main { padding: 1.5rem; max-width: 1600px; margin: 0 auto; }
-    .muted { color: #666; font-size: 0.875rem; }
-    a { color: #1a5cdb; text-decoration: none; }
-    a:hover { text-decoration: underline; }
-    .btn {
-      display: inline-block;
-      padding: 0.35rem 0.8rem;
-      border-radius: 4px;
-      border: 1px solid #ccc;
-      background: #fff;
-      cursor: pointer;
-      font-size: 0.875rem;
-      color: #333;
-      text-decoration: none;
-    }
-    .btn:hover { background: #f0f0f0; }
-    .btn-primary { background: #1a5cdb; color: #fff; border-color: #1a5cdb; }
-    .btn-primary:hover { background: #1449b0; }
-
-    /* ── Global error toast ──────────────────────────────────────────────── */
-    #error-toast {
-      display: none;
-      position: fixed;
-      bottom: 1.5rem;
-      left: 50%;
-      transform: translateX(-50%);
-      z-index: 9999;
-      background: #b91c1c;
-      color: #fff;
-      padding: 0.75rem 1.25rem;
-      border-radius: 6px;
-      font-size: 0.9rem;
-      box-shadow: 0 4px 12px rgba(0,0,0,.25);
-      max-width: 90vw;
-      word-break: break-word;
-      cursor: pointer;
-    }
-    #error-toast.visible { display: block; }
-  </style>
+  <link rel="stylesheet" href="{{ static_url('base.css') }}">
   <script>
     /**
      * showError(msg) – display a dismissible error toast at the bottom of the
@@ -123,19 +31,19 @@
 <body>
   <div id="error-toast" role="alert" onclick="this.classList.remove('visible')"></div>
   <header>
-    <a href="/assets">📷 takeout-rater</a>
-    <a href="/search" style="font-size:0.95rem; color:#aac4ff; font-weight:normal;">🔍 Search</a>
-    <a href="/albums" style="font-size:0.95rem; color:#aac4ff; font-weight:normal;">🖼️ Albums</a>
-    <a href="/map" style="font-size:0.95rem; color:#aac4ff; font-weight:normal;">🗺️ Map</a>
-    <a href="/trips" style="font-size:0.95rem; color:#aac4ff; font-weight:normal;">🧳 Trips</a>
-    <a href="/moods" style="font-size:0.95rem; color:#aac4ff; font-weight:normal;">🎭 Moods</a>
-    <a href="/clusterings" style="font-size:0.95rem; color:#aac4ff; font-weight:normal;">🔗 Clustering</a>
-    <a href="/faces" style="font-size:0.95rem; color:#aac4ff; font-weight:normal;">👤 Faces</a>
-    <a href="/clip" style="font-size:0.95rem; color:#aac4ff; font-weight:normal;">✂ CLIP</a>
-    <a href="/scoring" style="font-size:0.95rem; color:#aac4ff; font-weight:normal;">🎯 Scoring</a>
-    <a href="/jobs" style="font-size:0.95rem; color:#aac4ff; font-weight:normal;">⚙ Jobs</a>
-    <span id="lib-status" class="muted" style="font-size:0.8rem;">local photo library</span>
-    <a href="/setup" style="margin-left:auto; font-size:0.85rem; color:#aac4ff; text-decoration:none;" title="Change Takeout folder">📁 Setup</a>
+    <a href="/assets" class="nav-brand">📷 takeout-rater</a>
+    <a href="/search">🔍 Search</a>
+    <a href="/albums">🖼️ Albums</a>
+    <a href="/map">🗺️ Map</a>
+    <a href="/trips">🧳 Trips</a>
+    <a href="/moods">🎭 Moods</a>
+    <a href="/clusterings">🔗 Clustering</a>
+    <a href="/faces">👤 Faces</a>
+    <a href="/clip">✂ CLIP</a>
+    <a href="/scoring">🎯 Scoring</a>
+    <a href="/jobs">⚙ Jobs</a>
+    <span id="lib-status" class="muted">local photo library</span>
+    <a href="/setup" class="nav-setup" title="Change Takeout folder">📁 Setup</a>
   </header>
   <script>
     (function () {

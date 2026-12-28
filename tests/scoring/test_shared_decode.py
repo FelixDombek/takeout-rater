@@ -101,6 +101,44 @@ def test_plan_groups_disabled_and_oversized() -> None:
     assert plan_scorer_groups(list(big), lambda k: big[k], 1000) == [["x"], ["y"]]
 
 
+def test_plan_groups_zero_budget_isolates_gpu_but_groups_cpu() -> None:
+    costs = {
+        "cpu1": (0, None),
+        "gpu1": (1500, None),
+        "cpu2": (0, None),
+        "gpu2": (800, None),
+    }
+    assert plan_scorer_groups(list(costs), lambda k: costs[k], 0) == [
+        ["cpu1", "cpu2"],
+        ["gpu1"],
+        ["gpu2"],
+    ]
+    assert plan_scorer_groups(list(costs), lambda k: costs[k], -1) == [
+        ["cpu1"],
+        ["gpu1"],
+        ["cpu2"],
+        ["gpu2"],
+    ]
+
+
+def test_default_group_budget_mb_defaults_to_zero_and_honors_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from takeout_rater.scoring.pipeline import default_group_budget_mb
+
+    monkeypatch.delenv("TAKEOUT_RATER_SCORE_GROUP_MB", raising=False)
+    assert default_group_budget_mb() == 0
+
+    monkeypatch.setenv("TAKEOUT_RATER_SCORE_GROUP_MB", "4096")
+    assert default_group_budget_mb() == 4096
+
+    monkeypatch.setenv("TAKEOUT_RATER_SCORE_GROUP_MB", "-1")
+    assert default_group_budget_mb() == -1
+
+    monkeypatch.setenv("TAKEOUT_RATER_SCORE_GROUP_MB", "not-a-number")
+    assert default_group_budget_mb() == 0
+
+
 def test_registered_scorers_have_sane_estimates() -> None:
     from takeout_rater.scoring.scorers.registry import list_scorers
 

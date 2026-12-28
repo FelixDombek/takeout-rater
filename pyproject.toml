@@ -87,3 +87,8 @@ pythonVersion = "3.12"
 # Ruff F401 already checks unused imports and honours `# noqa: F401` on intentional
 # availability-probe imports inside `is_available()`.
 reportUnusedImport = "none"
+
+[tool.djlint]
+profile = "jinja"
+# J018 expects Flask's url_for() (not used in FastAPI); H021/H043/H056 are noisy on dynamic UI templates.
+ignore = "H021,H043,H056,J018"
