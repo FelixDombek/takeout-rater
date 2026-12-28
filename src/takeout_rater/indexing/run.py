@@ -1558,6 +1558,9 @@ def run_index(
 
                     from PIL import Image
 
+                    from takeout_rater.indexing.thumbnailer import allow_large_local_images
+
+                    allow_large_local_images()
                     with Image.open(io.BytesIO(file_bytes)) as full_img:
                         thumb_img, thumb_timings = generate_thumbnail_from_image_timed(
                             full_img, thumb

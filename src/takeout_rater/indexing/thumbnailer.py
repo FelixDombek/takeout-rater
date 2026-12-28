@@ -22,6 +22,23 @@ THUMB_QUALITY: int = 85
 THUMB_OPTIMIZE: bool = False
 
 
+def allow_large_local_images() -> None:
+    """Disable Pillow's decompression-bomb pixel cap for trusted local photos.
+
+    Stitched panoramas, photospheres, and high-resolution scans routinely
+    exceed Pillow's default 178.9 MP hard limit.
+    """
+    try:
+        from PIL import Image
+
+        Image.MAX_IMAGE_PIXELS = None
+    except ImportError:
+        pass
+
+
+allow_large_local_images()
+
+
 def _empty_timings() -> dict[str, float]:
     return {
         "decode": 0.0,
@@ -170,6 +187,7 @@ def generate_thumbnail(image_path: Path, output_path: Path) -> None:
             "Pillow is required for thumbnail generation. Install it with: pip install Pillow>=10.0"
         ) from exc
 
+    allow_large_local_images()
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     with Image.open(image_path) as img:
@@ -205,6 +223,7 @@ def generate_thumbnail_from_path_timed(
             "Pillow is required for thumbnail generation. Install it with: pip install Pillow>=10.0"
         ) from exc
 
+    allow_large_local_images()
     timings = _empty_timings()
     output_path.parent.mkdir(parents=True, exist_ok=True)
 

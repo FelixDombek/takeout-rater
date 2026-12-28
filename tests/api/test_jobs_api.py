@@ -1486,3 +1486,60 @@ def test_rescan_removes_photos_missing_from_disk(
     assert remaining == ["Album/keep.jpg"]
     assert scores == 0
     assert not gone_thumb.exists()
+
+
+def test_rescan_skips_thumbnail_decompression_bomb_without_aborting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A DecompressionBombError on one photo must not abort the rescan job."""
+    import time  # noqa: E402
+
+    from PIL import Image  # noqa: E402
+
+    from takeout_rater.db.connection import open_library_db  # noqa: E402
+    from takeout_rater.db.queries import CURRENT_INDEXER_VERSION, upsert_asset  # noqa: E402
+
+    album_dir = tmp_path / "Album"
+    album_dir.mkdir()
+    path = album_dir / "huge_pano.jpg"
+    Image.new("RGB", (32, 32), color=(10, 20, 30)).save(path, "JPEG")
+    conn = open_library_db(tmp_path)
+    aid = upsert_asset(
+        conn,
+        {
+            "relpath": "Album/huge_pano.jpg",
+            "filename": "huge_pano.jpg",
+            "ext": ".jpg",
+            "mime": "image/jpeg",
+            "size_bytes": path.stat().st_size,
+        },
+    )
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setattr(
+        "takeout_rater.indexing.thumbnailer.generate_thumbnail",
+        lambda *_a, **_kw: (_ for _ in ()).throw(Image.DecompressionBombError("too big")),
+    )
+    monkeypatch.setattr(
+        "takeout_rater.scoring.scorers.clip_backbone.get_clip_model",
+        lambda: (_ for _ in ()).throw(ImportError("clip unavailable in test")),
+    )
+    monkeypatch.setattr(
+        "takeout_rater.scoring.scorers.siglip2_backbone.is_available",
+        lambda: False,
+    )
+    app = create_app(tmp_path, open_library_db(tmp_path), db_root=tmp_path)
+    client = TestClient(app, follow_redirects=False)
+
+    assert client.post("/api/jobs/rescan/start", json={"mode": "missing_only"}).status_code == 200
+    deadline = time.monotonic() + 10
+    while app.state.jobs["rescan"].running and time.monotonic() < deadline:
+        time.sleep(0.05)
+    progress = app.state.jobs["rescan"]
+    assert progress.done and not progress.error
+
+    check_conn = open_library_db(tmp_path)
+    row = check_conn.execute("SELECT indexer_version FROM assets WHERE id = ?", (aid,)).fetchone()
+    check_conn.close()
+    assert row is not None and row[0] == CURRENT_INDEXER_VERSION

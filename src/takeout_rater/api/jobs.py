@@ -1739,7 +1739,12 @@ def start_rescan_job(body: _RescanStartBody, request: Request) -> JSONResponse:
                         try:
                             generate_thumbnail(image_path, thumb)
                             thumbs_ok += 1
-                        except (ImportError, OSError):
+                        except Exception as exc:  # noqa: BLE001
+                            _log.warning(
+                                "Skipping thumbnail regeneration for %s: %s",
+                                _relpath,
+                                exc,
+                            )
                             thumbs_skip += 1
                     else:
                         thumbs_skip += 1

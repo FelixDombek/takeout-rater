@@ -459,6 +459,9 @@ def _read_exif_data(photos_root: Path | None, asset: AssetRow) -> str | None:
     except ImportError:
         pass
 
+    from takeout_rater.indexing.thumbnailer import allow_large_local_images
+
+    allow_large_local_images()
     try:
         with Image.open(image_path) as img:
             return _extract_exif_from_image(img)
