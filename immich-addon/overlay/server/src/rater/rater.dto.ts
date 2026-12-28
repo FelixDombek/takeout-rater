@@ -1,7 +1,7 @@
 import { createZodDto } from 'nestjs-zod';
 import z from 'zod';
 import { AssetResponseSchema } from 'src/dtos/asset-response.dto.js';
-import { SearchFilterSchema } from 'src/dtos/search.dto.js';
+import { MetadataSearchDto, SearchFilterSchema, SmartSearchDto, isNewShapeRequest } from 'src/dtos/search.dto.js';
 import { AssetOrder, AssetOrderSchema } from 'src/enum.js';
 
 const MetricKeySchema = z.string().min(1).max(200);
@@ -47,22 +47,49 @@ const RaterAssetScoreSchema = RaterMetricSchema.extend({ value: z.number() }).me
 
 const RaterAssetScoresSchema = z.object({ scores: z.array(RaterAssetScoreSchema) }).meta({ id: 'RaterAssetScoresDto' });
 
+const ScoreRangesSchema = z
+  .array(z.object({ metric: MetricKeySchema, gte: z.number().optional(), lte: z.number().optional() }))
+  .max(16)
+  .default([]);
+
+const ScoreOrdersSchema = z
+  .array(z.object({ metric: MetricKeySchema, direction: AssetOrderSchema.default(AssetOrder.Desc) }))
+  .max(4)
+  .default([]);
+
 const RaterSearchSchema = z
   .object({
     filter: SearchFilterSchema.optional(),
-    scores: z
-      .array(z.object({ metric: MetricKeySchema, gte: z.number().optional(), lte: z.number().optional() }))
-      .max(16)
-      .default([]),
-    orderBy: z
-      .array(z.object({ metric: MetricKeySchema, direction: AssetOrderSchema.default(AssetOrder.Desc) }))
-      .max(4)
-      .default([])
-      .describe('Photos without the first score are left out. Without an order, the newest photos come first'),
+    scores: ScoreRangesSchema,
+    orderBy: ScoreOrdersSchema.describe(
+      'Photos without the first score are left out. Without an order, the newest photos come first',
+    ),
     size: z.int().min(1).max(1000).default(250),
     offset: z.int().min(0).default(0),
   })
   .meta({ id: 'RaterSearchDto' });
+
+/** The structured fields go to other methods of Immich's search repository, which know nothing about scores. */
+const isFlat = (terms: object) => !isNewShapeRequest(terms);
+const flatOnly = { message: 'filter, orderBy and cursor are not supported here' };
+
+const RaterMetadataSearchSchema = z
+  .object({
+    terms: MetadataSearchDto.schema.refine(isFlat, flatOnly).describe('A request to /search/metadata'),
+    scores: ScoreRangesSchema,
+    orderBy: ScoreOrdersSchema.describe('Photos without the first score are left out'),
+  })
+  .meta({ id: 'RaterMetadataSearchDto' });
+
+const RaterSmartSearchSchema = z
+  .object({
+    terms: SmartSearchDto.schema.refine(isFlat, flatOnly).describe('A request to /search/smart'),
+    scores: ScoreRangesSchema,
+    orderBy: ScoreOrdersSchema.describe(
+      'Sorts the best matches of the text. Photos without the first score are left out',
+    ),
+  })
+  .meta({ id: 'RaterSmartSearchDto' });
 
 const RaterSearchResponseSchema = z
   .object({
@@ -78,3 +105,5 @@ export class RaterScoresResponseDto extends createZodDto(RaterScoresResponseSche
 export class RaterAssetScoresDto extends createZodDto(RaterAssetScoresSchema) {}
 export class RaterSearchDto extends createZodDto(RaterSearchSchema) {}
 export class RaterSearchResponseDto extends createZodDto(RaterSearchResponseSchema) {}
+export class RaterMetadataSearchDto extends createZodDto(RaterMetadataSearchSchema) {}
+export class RaterSmartSearchDto extends createZodDto(RaterSmartSearchSchema) {}

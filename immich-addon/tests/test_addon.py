@@ -175,6 +175,64 @@ def test_with_immich_filters(admin: User, photos: dict) -> None:
     assert admin.names(filter={"originalFileName": {"like": "B.jp"}}) == ["b.jpg"]
 
 
+def search_page(user: User, kind: str, terms: dict, **scores: object) -> list[str]:
+    """The add-on's version of the two searches behind Immich's own search page."""
+    reply = user.call("POST", f"/rater/search/{kind}", json={"terms": terms, **scores})
+    return [item["originalFileName"] for item in reply["assets"]["items"]]
+
+
+def test_search_page_without_text(admin: User, photos: dict) -> None:
+    low = {"metric": AESTHETIC["key"], "lte": 6}
+    assert search_page(admin, "metadata", {}, scores=[low]) == ["c.jpg", "a.jpg"]
+    assert search_page(admin, "metadata", {"order": "asc"}, scores=[low]) == ["a.jpg", "c.jpg"]
+    quiet = [BY_AESTHETIC, {"metric": NOISE["key"], "direction": "asc"}]
+    assert search_page(admin, "metadata", {"withExif": True}, orderBy=quiet) == [
+        "b.jpg",
+        "a.jpg",
+        "c.jpg",
+    ]
+    terms = {"takenAfter": "2021-01-01T00:00:00.000Z"}
+    assert search_page(admin, "metadata", terms, orderBy=[BY_AESTHETIC]) == ["b.jpg", "c.jpg"]
+    assert search_page(admin, "metadata", {"originalFileName": "A.jp"}, scores=[low]) == ["a.jpg"]
+
+
+def test_search_page_with_text(admin: User, photos: dict) -> None:
+    for _ in range(60):
+        reply = admin.call("POST", "/search/smart", json={"query": "red"})
+        if len(reply["assets"]["items"]) == 4:
+            break
+        time.sleep(1)
+    else:
+        raise AssertionError("Immich did not encode the photos")
+    low = {"metric": AESTHETIC["key"], "lte": 6}
+    assert search_page(admin, "smart", {"query": "red"})[:2] == ["a.jpg", "d.jpg"]
+    assert search_page(admin, "smart", {"query": "red"}, scores=[low]) == ["a.jpg", "c.jpg"]
+    assert search_page(admin, "smart", {"query": "blue"}, scores=[low]) == ["c.jpg", "a.jpg"]
+    by_score = search_page(admin, "smart", {"query": "red"}, orderBy=[BY_AESTHETIC])
+    assert by_score[0] == "b.jpg" and sorted(by_score) == ["a.jpg", "b.jpg", "c.jpg"]
+    similar = {"queryAssetId": photos["c"][0], "withExif": True}
+    assert search_page(admin, "smart", similar, scores=[low]) == ["c.jpg", "a.jpg"]
+
+
+@pytest.mark.parametrize(("kind", "terms"), [("metadata", {}), ("smart", {"query": "red"})])
+def test_search_page_paging(admin: User, photos: dict, kind: str, terms: dict) -> None:
+    seen = []
+    for page in ("1", "2"):
+        body = {"terms": {**terms, "size": 2, "page": int(page)}, "orderBy": [BY_AESTHETIC]}
+        assets = admin.call("POST", f"/rater/search/{kind}", json=body)["assets"]
+        seen += [item["originalFileName"] for item in assets["items"]]
+        assert assets["nextPage"] == ("2" if page == "1" else None)
+    assert seen[0] == "b.jpg" and sorted(seen) == ["a.jpg", "b.jpg", "c.jpg"]
+
+
+def test_search_page_rejects_what_it_would_ignore(admin: User, photos: dict) -> None:
+    body = {"terms": {"filter": {}}, "scores": []}
+    admin.call("POST", "/rater/search/metadata", status=400, json=body)
+    admin.call("POST", "/rater/search/smart", status=400, json=body)
+    locked = {"terms": {"visibility": "locked"}}
+    admin.call("POST", "/rater/search/metadata", status=401, json=locked)
+
+
 def test_sending_again_updates_and_keeps(admin: User, photos: dict) -> None:
     sha1 = photos["a"][1]
     admin.send({sha1: (9, None)})
@@ -196,6 +254,8 @@ def test_other_users_see_nothing(admin: User, photos: dict) -> None:
     admin.call("POST", "/admin/users", json={**body, "shouldChangePassword": False})
     other = User(body["email"])
     assert other.search(orderBy=[BY_AESTHETIC])["total"] == 0
+    assert search_page(other, "metadata", {}, orderBy=[BY_AESTHETIC]) == []
+    assert search_page(other, "smart", {"query": "red"}) == []
     assert other.send({photos["a"][1]: (1, 1)}) == 0
     other.call("GET", f"/rater/assets/{photos['a'][0]}", status=400)
 

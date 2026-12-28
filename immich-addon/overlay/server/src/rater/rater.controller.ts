@@ -2,18 +2,23 @@ import { Body, Controller, Get, HttpCode, HttpStatus, Param, Post, Put } from '@
 import { ApiTags } from '@nestjs/swagger';
 import { mapAsset } from 'src/dtos/asset-response.dto.js';
 import type { AuthDto } from 'src/dtos/auth.dto.js';
+import type { SearchResponseDto } from 'src/dtos/search.dto.js';
 import { AssetVisibility, Permission } from 'src/enum.js';
 import { Auth, Authenticated } from 'src/middleware/auth.guard.js';
 import {
   RaterAssetScoresDto,
+  RaterMetadataSearchDto,
   RaterMetricsDto,
   RaterScoresDto,
   RaterScoresResponseDto,
   RaterSearchDto,
   RaterSearchResponseDto,
+  RaterSmartSearchDto,
 } from 'src/rater/rater.dto.js';
 import { RaterRepository } from 'src/rater/rater.repository.js';
 import { AccessRepository } from 'src/repositories/access.repository.js';
+import { SearchRepository } from 'src/repositories/search.repository.js';
+import { SearchService } from 'src/services/search.service.js';
 import { requireAccess } from 'src/utils/access.js';
 import { applyLockedVisibilityPolicy, collectFilterIds } from 'src/utils/search-filter.js';
 import { UUIDParamDto } from 'src/validation.js';
@@ -24,6 +29,8 @@ export class RaterController {
   constructor(
     private repository: RaterRepository,
     private accessRepository: AccessRepository,
+    private searchRepository: SearchRepository,
+    private searchService: SearchService,
   ) {}
 
   @Get('metrics')
@@ -77,5 +84,27 @@ export class RaterController {
       nextOffset: rows.length > size ? offset + size : null,
       total,
     };
+  }
+
+  @Post('search/metadata')
+  @Authenticated({ permission: Permission.AssetRead })
+  @HttpCode(HttpStatus.OK)
+  async searchMetadata(@Auth() auth: AuthDto, @Body() dto: RaterMetadataSearchDto): Promise<SearchResponseDto> {
+    const service = await this.getSearchService(dto);
+    return service.searchMetadata(auth, dto.terms);
+  }
+
+  @Post('search/smart')
+  @Authenticated({ permission: Permission.AssetRead })
+  @HttpCode(HttpStatus.OK)
+  async searchSmart(@Auth() auth: AuthDto, @Body() dto: RaterSmartSearchDto): Promise<SearchResponseDto> {
+    const service = await this.getSearchService(dto);
+    return service.searchSmart(auth, dto.terms);
+  }
+
+  /** Immich's search service for one request, on a repository that also knows the scores. */
+  private async getSearchService(options: Pick<RaterSearchDto, 'scores' | 'orderBy'>): Promise<SearchService> {
+    const searchRepository = await this.repository.extendSearch(this.searchRepository, options);
+    return Object.create(this.searchService, { searchRepository: { value: searchRepository } }) as SearchService;
   }
 }
