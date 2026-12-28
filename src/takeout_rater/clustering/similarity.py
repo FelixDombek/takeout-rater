@@ -36,7 +36,6 @@ from __future__ import annotations
 
 import math
 import sqlite3
-import struct
 
 _CLIP_DIM = 768
 
@@ -121,6 +120,17 @@ def find_similar_by_asset(
     """
     if method == "phash":
         return _find_similar_phash(conn, asset_id, threshold=threshold)
+    if method == "siglip2":
+        from takeout_rater.embeddings.search_backbones import SIGLIP2_MODEL_KEY
+
+        return _find_similar_by_model(
+            conn,
+            asset_id,
+            model_key=SIGLIP2_MODEL_KEY,
+            metric=metric,
+            threshold=threshold,
+            defaults=_SIGLIP2_METRIC_DEFAULTS,
+        )
     return _find_similar_clip(conn, asset_id, metric=metric, threshold=threshold)
 
 
@@ -134,6 +144,127 @@ _CLIP_METRIC_DEFAULTS: dict[str, float] = {
     "combined": 0.46,
 }
 
+_SIGLIP2_METRIC_DEFAULTS: dict[str, float] = {
+    "cosine": 0.80,
+    "euclidean": 0.63,
+    "combined": 0.64,
+}
+
+
+def _embedding_search_rows(
+    conn: sqlite3.Connection,
+    ref_blob: bytes,
+    *,
+    model_key: str,
+    metric: str = "cosine",
+    threshold: float | None = None,
+    defaults: dict[str, float] = _CLIP_METRIC_DEFAULTS,
+    exclude_asset_id: int | None = None,
+) -> list[dict]:
+    """Core vectorized embedding similarity search for CLIP or model-keyed backbones."""
+    import numpy as np
+
+    from takeout_rater.db.queries import CLIP_L14_MODEL_KEY
+
+    if metric not in defaults:
+        metric = "cosine"
+    if threshold is None:
+        threshold = defaults[metric]
+
+    if not ref_blob or len(ref_blob) % 4 != 0:
+        return []
+    dim = len(ref_blob) // 4
+    expected = dim * 4
+
+    ref_vec = np.frombuffer(ref_blob, dtype="<f4").astype(np.float32, copy=True)
+    ref_norm = float(np.linalg.norm(ref_vec))
+    if ref_norm < 1e-9:
+        return []
+    ref_vec /= ref_norm
+
+    if model_key == CLIP_L14_MODEL_KEY:
+        all_rows = conn.execute(
+            "SELECT ce.asset_id, ce.embedding, a.taken_at, a.filename"
+            " FROM clip_embeddings ce"
+            " JOIN assets a ON a.id = ce.asset_id"
+            " ORDER BY ce.asset_id"
+        ).fetchall()
+    else:
+        all_rows = conn.execute(
+            "SELECT ie.asset_id, ie.embedding, a.taken_at, a.filename"
+            " FROM image_embeddings ie"
+            " JOIN assets a ON a.id = ie.asset_id"
+            " WHERE ie.model_key = ?"
+            " ORDER BY ie.asset_id",
+            (model_key,),
+        ).fetchall()
+
+    meta: list[tuple[int, int | None, str]] = []
+    valid_blobs: list[bytes] = []
+    for aid, blob, taken_at, filename in all_rows:
+        if exclude_asset_id is not None and aid == exclude_asset_id:
+            continue
+        if len(blob) != expected:
+            continue
+        meta.append((aid, taken_at, filename))
+        valid_blobs.append(blob)
+
+    if not valid_blobs:
+        return []
+
+    mat = np.frombuffer(b"".join(valid_blobs), dtype="<f4").reshape(len(valid_blobs), dim)
+    mat = mat.astype(np.float32, copy=False)
+    norms = np.linalg.norm(mat, axis=1)
+    good = norms >= 1e-9
+    if not np.any(good):
+        return []
+
+    sims = (mat[good] @ ref_vec) / norms[good]
+    good_indices = np.flatnonzero(good)
+
+    results: list[dict] = []
+    for idx_pos, cos_val in zip(good_indices, sims.tolist(), strict=True):
+        if _cos_sim_passes(cos_val, metric, threshold):
+            aid, taken_at, filename = meta[int(idx_pos)]
+            results.append(
+                {
+                    "asset_id": aid,
+                    "score": _cos_sim_to_score(cos_val, metric),
+                    "taken_at": taken_at,
+                    "filename": filename,
+                }
+            )
+
+    reverse_sort = metric == "cosine"
+    results.sort(key=lambda r: r["score"], reverse=reverse_sort)
+    return results
+
+
+def _find_similar_by_model(
+    conn: sqlite3.Connection,
+    asset_id: int,
+    *,
+    model_key: str,
+    metric: str = "cosine",
+    threshold: float | None = None,
+    defaults: dict[str, float] = _CLIP_METRIC_DEFAULTS,
+) -> list[dict]:
+    """Embedding-based similarity search for any stored backbone *model_key*."""
+    from takeout_rater.db.queries import get_image_embedding_for_asset
+
+    ref_blob = get_image_embedding_for_asset(conn, model_key, asset_id)
+    if ref_blob is None:
+        return []
+    return _embedding_search_rows(
+        conn,
+        ref_blob,
+        model_key=model_key,
+        metric=metric,
+        threshold=threshold,
+        defaults=defaults,
+        exclude_asset_id=asset_id,
+    )
+
 
 def _find_similar_clip(
     conn: sqlite3.Connection,
@@ -143,64 +274,23 @@ def _find_similar_clip(
     threshold: float | None = None,
 ) -> list[dict]:
     """CLIP-embedding based similarity search."""
-    import numpy as np
+    from takeout_rater.db.queries import CLIP_L14_MODEL_KEY
 
-    if metric not in _CLIP_METRIC_DEFAULTS:
-        metric = "cosine"
-    if threshold is None:
-        threshold = _CLIP_METRIC_DEFAULTS[metric]
-
-    expected = _CLIP_DIM * 4
-
-    # Load the reference embedding
     ref_row = conn.execute(
         "SELECT embedding FROM clip_embeddings WHERE asset_id = ?",
         (asset_id,),
     ).fetchone()
-
-    if ref_row is None or len(ref_row[0]) != expected:
+    if ref_row is None or len(ref_row[0]) != _CLIP_DIM * 4:
         return []
-
-    ref_vec = np.array(struct.unpack(f"{_CLIP_DIM}f", ref_row[0]), dtype=np.float32)
-    ref_norm = float(np.linalg.norm(ref_vec))
-    if ref_norm < 1e-9:
-        return []
-    ref_vec = ref_vec / ref_norm
-
-    # Load all embeddings joined with asset metadata
-    all_rows = conn.execute(
-        "SELECT ce.asset_id, ce.embedding, a.taken_at, a.filename"
-        " FROM clip_embeddings ce"
-        " JOIN assets a ON a.id = ce.asset_id"
-        " ORDER BY ce.asset_id"
-    ).fetchall()
-
-    results: list[dict] = []
-    for aid, blob, taken_at, filename in all_rows:
-        if aid == asset_id:
-            continue
-        if len(blob) != expected:
-            continue
-        vec = np.array(struct.unpack(f"{_CLIP_DIM}f", blob), dtype=np.float32)
-        norm = float(np.linalg.norm(vec))
-        if norm < 1e-9:
-            continue
-        vec = vec / norm
-        cos_sim = float(np.dot(vec, ref_vec))
-        if _cos_sim_passes(cos_sim, metric, threshold):
-            results.append(
-                {
-                    "asset_id": aid,
-                    "score": _cos_sim_to_score(cos_sim, metric),
-                    "taken_at": taken_at,
-                    "filename": filename,
-                }
-            )
-
-    # Sort best-first: for cosine higher is better; for distance metrics lower is better
-    reverse_sort = metric == "cosine"
-    results.sort(key=lambda r: r["score"], reverse=reverse_sort)
-    return results
+    return _embedding_search_rows(
+        conn,
+        ref_row[0],
+        model_key=CLIP_L14_MODEL_KEY,
+        metric=metric,
+        threshold=threshold,
+        defaults=_CLIP_METRIC_DEFAULTS,
+        exclude_asset_id=asset_id,
+    )
 
 
 def _find_similar_phash(
@@ -282,74 +372,43 @@ def find_similar_by_embedding(
     *,
     metric: str = "cosine",
     threshold: float | None = None,
+    model_key: str | None = None,
 ) -> list[dict]:
-    """Find photos similar to a given CLIP embedding blob.
+    """Find photos similar to a given embedding blob (CLIP or SigLIP 2).
 
-    Like :func:`find_similar_by_asset` with ``method="clip"``, but accepts
-    the reference embedding directly instead of loading it from the database.
-    Used for *search by image* where the user supplies an arbitrary reference
-    image that is **not** stored in the library.
+    Like :func:`find_similar_by_asset` with ``method="clip"`` or
+    ``method="siglip2"``, but accepts the reference embedding directly instead
+    of loading it from the database.  Used for *search by image* where the user
+    supplies an arbitrary reference image that is **not** stored in the library.
 
     Args:
         conn: Open library database connection.
-        ref_blob: Raw CLIP embedding as packed float32 bytes (``_CLIP_DIM × 4``
-            bytes, i.e. 3072 bytes for the default 768-dimensional model).
+        ref_blob: Raw embedding as packed float32 bytes (3072 bytes for 768-d
+            CLIP ViT-L/14, or 4608 bytes for 1152-d SigLIP 2).
         metric: ``"cosine"`` (default), ``"euclidean"``, or ``"combined"``.
         threshold: Similarity / distance threshold.  Defaults to the same values
             as :func:`find_similar_by_asset`.
+        model_key: Embedding storage key; defaults to CLIP ViT-L/14.
 
     Returns:
         Same format as :func:`find_similar_by_asset`.  Empty list when
         *ref_blob* cannot be decoded or is all-zero.
     """
-    import numpy as np
+    from takeout_rater.db.queries import CLIP_L14_MODEL_KEY
+    from takeout_rater.embeddings.search_backbones import SIGLIP2_MODEL_KEY
 
-    if metric not in _CLIP_METRIC_DEFAULTS:
-        metric = "cosine"
-    if threshold is None:
-        threshold = _CLIP_METRIC_DEFAULTS[metric]
-
-    expected = _CLIP_DIM * 4
-    if len(ref_blob) != expected:
+    key = model_key or CLIP_L14_MODEL_KEY
+    if key == CLIP_L14_MODEL_KEY and len(ref_blob) != _CLIP_DIM * 4:
         return []
-
-    ref_vec = np.array(struct.unpack(f"{_CLIP_DIM}f", ref_blob), dtype=np.float32)
-    ref_norm = float(np.linalg.norm(ref_vec))
-    if ref_norm < 1e-9:
-        return []
-    ref_vec = ref_vec / ref_norm
-
-    # Load all embeddings joined with asset metadata
-    all_rows = conn.execute(
-        "SELECT ce.asset_id, ce.embedding, a.taken_at, a.filename"
-        " FROM clip_embeddings ce"
-        " JOIN assets a ON a.id = ce.asset_id"
-        " ORDER BY ce.asset_id"
-    ).fetchall()
-
-    results: list[dict] = []
-    for aid, blob, taken_at, filename in all_rows:
-        if len(blob) != expected:
-            continue
-        vec = np.array(struct.unpack(f"{_CLIP_DIM}f", blob), dtype=np.float32)
-        norm = float(np.linalg.norm(vec))
-        if norm < 1e-9:
-            continue
-        vec = vec / norm
-        cos_sim = float(np.dot(vec, ref_vec))
-        if _cos_sim_passes(cos_sim, metric, threshold):
-            results.append(
-                {
-                    "asset_id": aid,
-                    "score": _cos_sim_to_score(cos_sim, metric),
-                    "taken_at": taken_at,
-                    "filename": filename,
-                }
-            )
-
-    reverse_sort = metric == "cosine"
-    results.sort(key=lambda r: r["score"], reverse=reverse_sort)
-    return results
+    defaults = _SIGLIP2_METRIC_DEFAULTS if key == SIGLIP2_MODEL_KEY else _CLIP_METRIC_DEFAULTS
+    return _embedding_search_rows(
+        conn,
+        ref_blob,
+        model_key=key,
+        metric=metric,
+        threshold=threshold,
+        defaults=defaults,
+    )
 
 
 def find_similar_by_phash_hex(

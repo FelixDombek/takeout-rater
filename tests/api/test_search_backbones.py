@@ -357,7 +357,7 @@ class TestSearchBackends:
         resp = client.get("/search")
         assert resp.status_code == 200
         assert b'id="search-model"' in resp.content
-        assert b"btn-siglip-compute" in resp.content
+        assert b"btn-siglip-compute" not in resp.content
 
 
 def test_resolve_backbone_key() -> None:

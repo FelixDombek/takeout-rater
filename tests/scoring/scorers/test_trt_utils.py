@@ -273,6 +273,11 @@ def test_siglip2_trt_session_does_not_deadlock_when_singleton_uninitialized(
 
     monkeypatch.setattr(trt_utils, "create_trt_session", _fake_create_trt)
     monkeypatch.setattr(trt_utils, "use_fp16", lambda: True)
+    monkeypatch.setattr(
+        siglip2_backbone,
+        "get_siglip2_model",
+        lambda: (_ for _ in ()).throw(AssertionError("TRT must not load PyTorch model")),
+    )
     res_fp16 = siglip2_backbone.get_siglip2_trt_session(max_batch_size=16)
     assert res_fp16 is not None
 

@@ -17,6 +17,9 @@ from takeout_rater.indexing.thumbnailer import thumb_path_for_id
 @pytest.fixture(autouse=True)
 def disable_clip_warmup(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("takeout_rater.scoring.scorers.clip_backbone.is_available", lambda: False)
+    monkeypatch.setattr(
+        "takeout_rater.scoring.scorers.siglip2_backbone.is_available", lambda: False
+    )
 
 
 def _photo(path: Path, shade: int) -> None:

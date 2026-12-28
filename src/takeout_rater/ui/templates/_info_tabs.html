@@ -30,7 +30,7 @@
     <button class="lb-tab-btn" role="tab" aria-selected="false"
             data-tab="exif">EXIF</button>
     <button class="lb-tab-btn" role="tab" aria-selected="false"
-            data-tab="clip">CLIP</button>
+            data-tab="clip">Tags</button>
   </div>
 
   {# SCORES tab #}
@@ -122,14 +122,26 @@
     {% endif %}
   </div>
 
-  {# CLIP tab #}
+  {# Tags tab (CLIP + SigLIP 2 stacked) #}
   <div class="lb-tab-panel" data-panel="clip" data-asset-id="{{ asset_id }}">
-    <div class="lb-embed-wrap" data-asset-id="{{ asset_id }}" style="display:none">
-      <div class="lb-embed-label">CLIP image embedding – 768 values arranged as a 32×24 grid of 4×4 px cells, min-max normalised to grayscale.</div>
-      <canvas class="lb-embed-canvas" width="128" height="96"></canvas>
+    <div class="lb-tags-section" data-model="clip">
+      <div class="lb-tags-heading" style="font-size:0.78rem; font-weight:600; opacity:0.85; margin-bottom:0.35rem;">🧠 CLIP</div>
+      <div class="lb-embed-wrap" data-asset-id="{{ asset_id }}" data-model="clip" style="display:none">
+        <div class="lb-embed-label">CLIP image embedding – 768 values arranged as a 32×24 grid of 4×4 px cells, min-max normalised to grayscale.</div>
+        <canvas class="lb-embed-canvas" width="128" height="96"></canvas>
+      </div>
+      <p class="lb-empty-note lb-clip-loading" style="display:none">Loading…</p>
+      <p class="lb-empty-note lb-clip-empty" style="display:none">No CLIP tags yet. Run indexing or rescan first.</p>
     </div>
-    <p class="lb-empty-note lb-clip-loading" style="display:none">Loading…</p>
-    <p class="lb-empty-note lb-clip-empty">Run the Embed job on the <a href="{{ clip_job_url }}">CLIP page</a> to generate CLIP tags.</p>
+    <div class="lb-tags-section" data-model="siglip2" style="margin-top:0.85rem; padding-top:0.75rem; border-top:1px solid rgba(128,128,128,0.28);">
+      <div class="lb-tags-heading" style="font-size:0.78rem; font-weight:600; opacity:0.85; margin-bottom:0.35rem;">✨ SigLIP 2</div>
+      <div class="lb-embed-wrap" data-asset-id="{{ asset_id }}" data-model="siglip2" style="display:none">
+        <div class="lb-embed-label">SigLIP 2 image embedding – 1152 values arranged as a 36×32 grid of 4×4 px cells, min-max normalised to grayscale.</div>
+        <canvas class="lb-embed-canvas" width="144" height="128"></canvas>
+      </div>
+      <p class="lb-empty-note lb-clip-loading" style="display:none">Loading…</p>
+      <p class="lb-empty-note lb-clip-empty" style="display:none">No SigLIP 2 tags yet. Run indexing or rescan first.</p>
+    </div>
   </div>
 </div>{# /lb-info-tabs #}
 {% endmacro %}

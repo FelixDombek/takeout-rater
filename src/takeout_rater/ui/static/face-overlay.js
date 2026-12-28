@@ -113,11 +113,23 @@ window.FaceOverlay = (function () {
     }
   }
 
+  function embedGridForLength(n) {
+    if (n === 768) return { cols: 32, rows: 24 };
+    if (n === 1152) return { cols: 36, rows: 32 };
+    if (!n || n < 1) return null;
+    var cols = Math.ceil(Math.sqrt(n));
+    var rows = Math.ceil(n / cols);
+    return { cols: cols, rows: rows };
+  }
+
   function drawEmbedCanvas(canvas, values, rawValues) {
-    if (!canvas) return false;
-    var COLS = 32, ROWS = 24, BLOCK = 4;
-    if (!values || values.length !== COLS * ROWS) return false;
+    if (!canvas || !values || !values.length) return false;
+    var grid = embedGridForLength(values.length);
+    if (!grid) return false;
+    var COLS = grid.cols, ROWS = grid.rows, BLOCK = 4;
     ensureStyles();
+    if (canvas.width !== COLS * BLOCK) canvas.width = COLS * BLOCK;
+    if (canvas.height !== ROWS * BLOCK) canvas.height = ROWS * BLOCK;
     var ctx = canvas.getContext('2d');
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     for (var i = 0; i < values.length; i++) {
@@ -127,20 +139,25 @@ window.FaceOverlay = (function () {
       ctx.fillStyle = 'rgb(' + gray + ',' + gray + ',' + gray + ')';
       ctx.fillRect(col * BLOCK, row * BLOCK, BLOCK, BLOCK);
     }
+    canvas._embedCols = COLS;
+    canvas._embedRows = ROWS;
     canvas._embedNormValues = values;
-    canvas._embedRawValues = (rawValues && rawValues.length === COLS * ROWS) ? rawValues : null;
+    canvas._embedRawValues = (rawValues && rawValues.length === values.length) ? rawValues : null;
     if (!canvas._embedHoverWired) {
       canvas._embedHoverWired = true;
       canvas.addEventListener('mousemove', function (e) {
         var norm = canvas._embedNormValues;
         if (!norm) return;
+        var cols = canvas._embedCols || 32;
+        var rows = canvas._embedRows || 24;
         var rect = canvas.getBoundingClientRect();
         if (!rect.width || !rect.height) return;
-        var col = Math.floor(((e.clientX - rect.left) / rect.width) * COLS);
-        var row = Math.floor(((e.clientY - rect.top) / rect.height) * ROWS);
-        col = Math.max(0, Math.min(COLS - 1, col));
-        row = Math.max(0, Math.min(ROWS - 1, row));
-        var idx = row * COLS + col;
+        var col = Math.floor(((e.clientX - rect.left) / rect.width) * cols);
+        var row = Math.floor(((e.clientY - rect.top) / rect.height) * rows);
+        col = Math.max(0, Math.min(cols - 1, col));
+        row = Math.max(0, Math.min(rows - 1, row));
+        var idx = row * cols + col;
+        if (idx >= norm.length) return;
         var raw = canvas._embedRawValues;
         var valStr = raw ? Number(raw[idx]).toFixed(5) : Number(norm[idx]).toFixed(4);
         var tip = getEmbedTooltip();
@@ -162,19 +179,31 @@ window.FaceOverlay = (function () {
     return true;
   }
 
-  function loadEmbedCanvas(container, signal) {
+  function loadEmbedCanvas(container, signal, modelOverride) {
     if (!container) return;
     container.querySelectorAll('.lb-embed-wrap[data-asset-id]').forEach(function (wrap) {
       var assetId = wrap.dataset.assetId;
       var canvas = wrap.querySelector('.lb-embed-canvas');
       if (!assetId || !canvas) return;
+      var model = modelOverride || wrap.dataset.model || 'clip';
+      var query = '?model=' + encodeURIComponent(model);
       var opts = signal ? { signal: signal } : {};
-      fetch('/api/assets/' + assetId + '/clip-embedding', opts)
+      fetch('/api/assets/' + assetId + '/clip-embedding' + query, opts)
         .then(function (r) { return r.json(); })
         .then(function (data) {
           if (!wrap.isConnected) return;
           if (drawEmbedCanvas(canvas, data.values, data.raw_values)) {
+            var labelEl = wrap.querySelector('.lb-embed-label');
+            if (labelEl) {
+              var grid = embedGridForLength(data.values.length);
+              var name = data.model === 'siglip2' ? 'SigLIP 2' : 'CLIP';
+              labelEl.textContent = name + ' image embedding \u2013 ' + data.values.length
+                + ' values arranged as a ' + grid.cols + '\u00d7' + grid.rows
+                + ' grid of 4\u00d74 px cells, min-max normalised to grayscale.';
+            }
             wrap.style.display = '';
+          } else {
+            wrap.style.display = 'none';
           }
         })
         .catch(function () {});
@@ -372,11 +401,77 @@ window.FaceOverlay = (function () {
     };
   }
 
+  function loadTagClouds(panel, signal, opts) {
+    if (!panel || panel.dataset.loaded === '1' || panel.dataset.loading === '1') return;
+    panel.dataset.loading = '1';
+    var assetId = panel.dataset.assetId;
+    var cfg = opts || {};
+    var minOpacity = cfg.minOpacity != null ? cfg.minOpacity : 0.4;
+    var opacitySpan = cfg.opacitySpan != null ? cfg.opacitySpan : 0.6;
+    var minFontRem = cfg.minFontRem != null ? cfg.minFontRem : 0.65;
+    var fontSpanRem = cfg.fontSpanRem != null ? cfg.fontSpanRem : 0.3;
+    var fetchOpts = signal ? { signal: signal } : {};
+    var sections = Array.from(panel.querySelectorAll('.lb-tags-section[data-model]'));
+    if (!sections.length) {
+      delete panel.dataset.loading;
+      return;
+    }
+
+    var promises = sections.map(function (section) {
+      var model = section.dataset.model || 'clip';
+      var loadingEl = section.querySelector('.lb-clip-loading');
+      var emptyEl = section.querySelector('.lb-clip-empty');
+      if (loadingEl) loadingEl.style.display = '';
+      if (emptyEl) emptyEl.style.display = 'none';
+      section.querySelectorAll('.lb-clip-cloud').forEach(function (el) { el.remove(); });
+
+      return fetch(
+        '/api/assets/' + assetId + '/clip-words?top_k=30&model=' + encodeURIComponent(model),
+        fetchOpts
+      )
+        .then(function (r) { return r.json(); })
+        .then(function (data) {
+          if (!section.isConnected) return;
+          if (loadingEl) loadingEl.style.display = 'none';
+          if (!data.words || data.words.length === 0) {
+            if (emptyEl) emptyEl.style.display = '';
+            return;
+          }
+          var maxScore = data.words[0].score || 1;
+          var cloud = document.createElement('div');
+          cloud.className = 'lb-clip-cloud';
+          data.words.forEach(function (w) {
+            var tag = document.createElement('span');
+            tag.className = 'lb-clip-tag' + (w.user_tag ? ' lb-clip-tag--user' : '');
+            var rel = w.score / maxScore;
+            tag.style.opacity = (minOpacity + opacitySpan * rel).toFixed(2);
+            tag.style.fontSize = (minFontRem + fontSpanRem * rel).toFixed(2) + 'rem';
+            tag.title = (w.user_tag ? 'custom tag \u2014 ' : '') + 'score: ' + w.score.toFixed(4);
+            tag.textContent = w.word;
+            cloud.appendChild(tag);
+          });
+          section.appendChild(cloud);
+        })
+        .catch(function (err) {
+          if (err && err.name === 'AbortError') return;
+          if (!section.isConnected) return;
+          if (loadingEl) loadingEl.style.display = 'none';
+          if (emptyEl) emptyEl.style.display = '';
+        });
+    });
+
+    Promise.all(promises).then(function () {
+      delete panel.dataset.loading;
+      if (panel.isConnected) panel.dataset.loaded = '1';
+    });
+  }
+
   return {
     attach: attach,
     drawEmbedCanvas: drawEmbedCanvas,
     drawPhashCanvas: drawPhashCanvas,
     formatPhashLines: formatPhashLines,
     loadEmbedCanvas: loadEmbedCanvas,
+    loadTagClouds: loadTagClouds,
   };
 })();

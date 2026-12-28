@@ -197,6 +197,7 @@ def run_index(
     clip_batch_size: int | None = None,
     clip_accelerator: str | None = None,
     clip_fp16: bool | None = None,
+    compute_siglip2: bool | None = None,
 ) -> IndexProgress:
     """Scan *photos_root* and upsert discovered assets into *conn*.
 
@@ -258,6 +259,9 @@ def run_index(
         "phashes_computed": 0,
         "clip_embeddings_computed": 0,
         "clip_batches": 0,
+        "siglip2_embeddings_computed": 0,
+        "siglip2_batches": 0,
+        "siglip2_inference_seconds": 0.0,
         "clip_batch_items": 0,
         "clip_batch_size": 0,
         "clip_batch_last_size": 0,
@@ -396,6 +400,16 @@ def run_index(
     # would also prevent Ctrl-C from working (Python's ThreadPoolExecutor
     # atexit handler waits for all workers to finish).
     _clip_warmup_ok = threading.Event()
+    _siglip2_warmup_ok = threading.Event()
+    _want_siglip2 = (
+        compute_siglip2
+        if compute_siglip2 is not None
+        else os.environ.get("TAKEOUT_RATER_INDEX_SIGLIP2", "1") != "0"
+    )
+    _siglip2_batch_size = max(1, int(os.environ.get("TAKEOUT_RATER_SIGLIP2_BATCH_SIZE", "64")))
+    _resolved_accel = (
+        clip_accelerator or os.environ.get("TAKEOUT_RATER_CLIP_ACCELERATOR", "torch")
+    ).lower()
 
     def _warmup_clip() -> None:
         try:
@@ -410,8 +424,39 @@ def run_index(
         except Exception:  # noqa: BLE001
             pass
 
+    def _warmup_siglip2() -> None:
+        try:
+            from takeout_rater.scoring.scorers.siglip2_backbone import (
+                get_siglip2_model,
+                get_siglip2_trt_session,
+                is_available,
+            )
+
+            if not is_available():
+                return
+            # Prefer standalone TensorRT engine so we never load the 4.5 GB
+            # PyTorch vision+text checkpoint into GPU VRAM unnecessarily.
+            if _resolved_accel not in {"torch", "cuda", "cpu"}:
+                trt_bundle = get_siglip2_trt_session(
+                    max_batch_size=_siglip2_batch_size,
+                    fp16=clip_fp16,
+                )
+                if trt_bundle is not None:
+                    _siglip2_warmup_ok.set()
+                    return
+            get_siglip2_model()
+            _siglip2_warmup_ok.set()
+        except Exception:  # noqa: BLE001
+            _log.debug("SigLIP 2 warmup skipped", exc_info=True)
+
     _warmup_thread = threading.Thread(target=_warmup_clip, daemon=True, name="clip-warmup")
     _warmup_thread.start()
+    _siglip2_warmup_thread: threading.Thread | None = None
+    if _want_siglip2:
+        _siglip2_warmup_thread = threading.Thread(
+            target=_warmup_siglip2, daemon=True, name="siglip2-warmup"
+        )
+        _siglip2_warmup_thread.start()
 
     def _on_dir_scanned(dirs_done: int, total_dirs: int, dir_name: str) -> None:
         progress.total_dirs = total_dirs
@@ -432,6 +477,8 @@ def run_index(
         # up by the process, but attempt a very short join in case it already
         # finished to avoid leaving unnecessary background work.
         _warmup_thread.join(timeout=0.5)
+        if _siglip2_warmup_thread is not None:
+            _siglip2_warmup_thread.join(timeout=0.5)
         progress.running = False
         progress.done = True
         progress.diagnostics = _diag_snapshot()
@@ -439,15 +486,18 @@ def run_index(
 
     # ── Phase 1b: Wait for model warm-up if still loading ─────────────────────
     # If the scan finished before the model loaded, block here (up to 5 min)
-    # so that workers skip CLIP rather than block.  The UI shows
-    # "Loading CLIP model…" during this window.
-    if _warmup_thread.is_alive():
+    # so that workers skip CLIP/SigLIP 2 rather than block.
+    if _warmup_thread.is_alive() or (
+        _siglip2_warmup_thread is not None and _siglip2_warmup_thread.is_alive()
+    ):
         progress.phase = "loading_models"
         progress.diagnostics = _diag_snapshot()
         if on_progress:
             on_progress(progress)
         _warmup_wait_start = time.perf_counter()
         _warmup_thread.join(timeout=300)
+        if _siglip2_warmup_thread is not None:
+            _siglip2_warmup_thread.join(timeout=300)
         _diag_add("clip_warmup_wait_seconds", time.perf_counter() - _warmup_wait_start)
 
     # ── Phase 2: Processing ───────────────────────────────────────────────────
@@ -474,12 +524,24 @@ def run_index(
     # Library size before this run adds anything; the missing-file cleanup
     # uses it to refuse to delete every previously indexed photo.
     _assets_before = int(conn.execute("SELECT COUNT(*) FROM assets").fetchone()[0])
+    from takeout_rater.embeddings.search_backbones import SIGLIP2_MODEL_KEY
+
     _ids_with_phash: frozenset[int] = frozenset(
         r[0] for r in conn.execute("SELECT asset_id FROM phash").fetchall()
     )
     _ids_with_clip: frozenset[int] = frozenset(
         r[0] for r in conn.execute("SELECT asset_id FROM clip_embeddings").fetchall()
     )
+    _ids_with_siglip2: frozenset[int] = frozenset(
+        r[0]
+        for r in conn.execute(
+            "SELECT asset_id FROM image_embeddings WHERE model_key = ?",
+            (SIGLIP2_MODEL_KEY,),
+        ).fetchall()
+    )
+    # Serialize GPU forward passes across CLIP and SigLIP 2 workers so both
+    # keep full preprocessed batches ready without CUDA stream contention.
+    _gpu_infer_lock = threading.Lock()
 
     _progress_lock = threading.Lock()
     _last_progress_emit = 0.0
@@ -900,7 +962,8 @@ def run_index(
                         time.perf_counter() - _batch_fill_start,
                     )
                     _batch_infer_start = time.perf_counter()
-                    embeddings_np = _encode_tensors(tensors)
+                    with _gpu_infer_lock:
+                        embeddings_np = _encode_tensors(tensors)
                     _batch_infer_seconds = time.perf_counter() - _batch_infer_start
                     _diag_set("clip_batch_inference_last_seconds", _batch_infer_seconds)
                     _diag_max("clip_batch_inference_max_seconds", _batch_infer_seconds)
@@ -943,6 +1006,155 @@ def run_index(
             name="clip-batch-embed",
         )
         _clip_thread.start()
+
+    _siglip2_preprocess_workers = max(1, min(4, num_workers // 2))
+    _siglip2_image_queue: queue.Queue[object] = queue.Queue(
+        maxsize=max(_siglip2_batch_size, _siglip2_preprocess_workers * 8)
+    )
+    _siglip2_tensor_queue: queue.Queue[object] = queue.Queue(
+        maxsize=max(_siglip2_batch_size * 2, _siglip2_preprocess_workers * 8)
+    )
+    _siglip2_image_sentinel = object()
+    _siglip2_tensor_sentinel = object()
+
+    def _siglip2_batch_worker() -> None:
+        import numpy as np
+
+        from takeout_rater.scoring.scorers.siglip2_backbone import (
+            SIGLIP2_EMBEDDING_DIM,
+            encode_siglip2_uint8_batch,
+            preprocess_siglip2_uint8,
+        )
+
+        def _siglip2_preprocess_worker() -> None:
+            while True:
+                item = _siglip2_image_queue.get()
+                if item is _siglip2_image_sentinel:
+                    _siglip2_image_queue.task_done()
+                    _siglip2_tensor_queue.put(_siglip2_tensor_sentinel)
+                    break
+                asset_id, relpath, img = item  # type: ignore[misc]
+                try:
+                    arr = preprocess_siglip2_uint8(img)
+                    _siglip2_tensor_queue.put((asset_id, relpath, arr))
+                except Exception:  # noqa: BLE001
+                    _log.warning("SigLIP 2 preprocessing failed for %r", relpath, exc_info=True)
+                finally:
+                    _siglip2_image_queue.task_done()
+
+        s2_pre_threads = [
+            threading.Thread(
+                target=_siglip2_preprocess_worker,
+                daemon=True,
+                name=f"siglip2-preprocess-{idx + 1}",
+            )
+            for idx in range(_siglip2_preprocess_workers)
+        ]
+        for t in s2_pre_threads:
+            t.start()
+
+        wconn = open_db(db_path, bulk_writes=True)
+        try:
+            sentinels_seen = 0
+            while True:
+                item = _siglip2_tensor_queue.get()
+                if item is _siglip2_tensor_sentinel:
+                    _siglip2_tensor_queue.task_done()
+                    sentinels_seen += 1
+                    if sentinels_seen >= _siglip2_preprocess_workers:
+                        break
+                    continue
+
+                batch = [item]
+                deadline = time.perf_counter() + _clip_batch_fill_wait_seconds
+                while len(batch) < _siglip2_batch_size:
+                    if sentinels_seen >= _siglip2_preprocess_workers:
+                        break
+                    remaining = deadline - time.perf_counter()
+                    if remaining <= 0:
+                        break
+                    try:
+                        next_item = _siglip2_tensor_queue.get(timeout=min(0.05, remaining))
+                    except queue.Empty:
+                        continue
+                    if next_item is _siglip2_tensor_sentinel:
+                        _siglip2_tensor_queue.task_done()
+                        sentinels_seen += 1
+                        continue
+                    batch.append(next_item)
+
+                if not batch:
+                    if sentinels_seen >= _siglip2_preprocess_workers:
+                        break
+                    continue
+
+                try:
+                    asset_ids = [entry[0] for entry in batch]  # type: ignore[index]
+                    arrays = [entry[2] for entry in batch]  # type: ignore[index]
+                    batch_u8 = np.stack(arrays, axis=0)
+                    infer_start = time.perf_counter()
+                    with _gpu_infer_lock:
+                        embs = encode_siglip2_uint8_batch(
+                            batch_u8,
+                            max_batch_size=_siglip2_batch_size,
+                            accelerator=_clip_accelerator,
+                            fp16=clip_fp16,
+                        )
+                    _diag_add("siglip2_inference_seconds", time.perf_counter() - infer_start)
+                    _diag_inc("siglip2_batches")
+                    rows = [
+                        (
+                            aid,
+                            SIGLIP2_MODEL_KEY,
+                            int(embs.shape[1]) if embs.ndim == 2 else SIGLIP2_EMBEDDING_DIM,
+                            embs[j].astype("<f4").tobytes(),
+                            now,
+                        )
+                        for j, aid in enumerate(asset_ids)
+                    ]
+                    wconn.executemany(
+                        "INSERT OR REPLACE INTO image_embeddings"
+                        " (asset_id, model_key, dim, embedding, computed_at)"
+                        " VALUES (?, ?, ?, ?, ?)",
+                        rows,
+                    )
+                    wconn.commit()
+                    _diag_inc("siglip2_embeddings_computed", len(rows))
+                except Exception:  # noqa: BLE001
+                    _log.warning("SigLIP 2 batch embedding failed", exc_info=True)
+                finally:
+                    for _ in batch:
+                        _siglip2_tensor_queue.task_done()
+
+                if sentinels_seen >= _siglip2_preprocess_workers:
+                    break
+        finally:
+            for t in s2_pre_threads:
+                t.join(timeout=5)
+            wconn.close()
+
+    _siglip2_thread: threading.Thread | None = None
+    if _siglip2_warmup_ok.is_set():
+        _siglip2_thread = threading.Thread(
+            target=_siglip2_batch_worker,
+            daemon=True,
+            name="siglip2-batch-embed",
+        )
+        _siglip2_thread.start()
+
+    def _enqueue_siglip2(asset_id: int, relpath: str, img_rgb: object) -> None:
+        if _siglip2_thread is None:
+            return
+        while True:
+            if not _siglip2_thread.is_alive():
+                return
+            if cancel_check is not None and cancel_check():
+                return
+            try:
+                _siglip2_image_queue.put((asset_id, relpath, img_rgb), timeout=0.25)
+                return
+            except queue.Full:
+                continue
 
     def _enqueue_clip(asset_id: int, relpath: str, img_rgb: object) -> None:
         if _clip_thread is None:
@@ -1392,8 +1604,11 @@ def run_index(
         # next run rather than silently skipped.
         needs_phash = is_new or asset_id not in _ids_with_phash
         needs_clip = is_new or asset_id not in _ids_with_clip
+        needs_siglip2 = _siglip2_warmup_ok.is_set() and (
+            is_new or asset_id not in _ids_with_siglip2
+        )
 
-        if needs_phash or needs_clip:
+        if needs_phash or needs_clip or needs_siglip2:
             if thumb_img is None and thumb.exists():
                 try:
                     import io
@@ -1433,6 +1648,13 @@ def run_index(
                     except Exception:
                         _log.warning("CLIP queueing failed for %r", relpath, exc_info=True)
 
+                if needs_siglip2:
+                    # Queue SigLIP 2 embedding from the same in-memory thumbnail.
+                    try:
+                        _enqueue_siglip2(asset_id, relpath, thumb_img)
+                    except Exception:
+                        _log.warning("SigLIP 2 queueing failed for %r", relpath, exc_info=True)
+
     # Keep only a bounded number of futures in flight. Large takeouts can
     # contain hundreds of thousands of files; submitting every asset at once
     # wastes memory and weakens queue backpressure.
@@ -1468,6 +1690,14 @@ def run_index(
                 _clip_image_queue.join()
                 _clip_tensor_queue.join()
                 _clip_thread.join(timeout=30)
+
+        if _siglip2_thread is not None:
+            for _ in range(_siglip2_preprocess_workers):
+                _siglip2_image_queue.put(_siglip2_image_sentinel)
+            if _siglip2_thread.is_alive():
+                _siglip2_image_queue.join()
+                _siglip2_tensor_queue.join()
+                _siglip2_thread.join(timeout=60)
     finally:
         _ticker_stop.set()
         _ticker_thread.join(timeout=5)

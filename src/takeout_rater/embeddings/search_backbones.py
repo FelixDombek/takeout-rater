@@ -36,6 +36,10 @@ class SearchBackbone:
     dim: int
     loader: Callable[[], tuple[Any, Any, Any, Any]]
     available: Callable[[], bool]
+    #: Optional image-only warmup loader (e.g. standalone TensorRT vision
+    #: engine) used by background image-embedding jobs so they never load a
+    #: giant PyTorch vision+text checkpoint into GPU VRAM unnecessarily.
+    image_loader: Callable[[], Any] | None = None
 
 
 def _load_clip() -> tuple[Any, Any, Any, Any]:
@@ -63,6 +67,18 @@ def _load_siglip2() -> tuple[Any, Any, Any, Any]:
     return get_siglip2_model()
 
 
+def _load_siglip2_image_encoder() -> Any:
+    from takeout_rater.scoring.scorers.siglip2_backbone import (
+        get_siglip2_model,
+        get_siglip2_trt_session,
+    )
+
+    trt_bundle = get_siglip2_trt_session(max_batch_size=64)
+    if trt_bundle is not None:
+        return trt_bundle
+    return get_siglip2_model()
+
+
 def _siglip2_available() -> bool:
     from takeout_rater.scoring.scorers.siglip2_backbone import is_available
 
@@ -80,6 +96,7 @@ BACKBONES: dict[str, SearchBackbone] = {
         dim=1152,
         loader=_load_siglip2,
         available=_siglip2_available,
+        image_loader=_load_siglip2_image_encoder,
     ),
     CLIP_L14_MODEL_KEY: SearchBackbone(
         key=CLIP_L14_MODEL_KEY,
@@ -161,26 +178,17 @@ def encode_images(key: str, images: list[Any]) -> np.ndarray:
 
     if key == SIGLIP2_MODEL_KEY and images:
         from takeout_rater.scoring.scorers.siglip2_backbone import (
-            SIGLIP2_IMAGE_INPUT_NAME,
-            SIGLIP2_IMAGE_OUTPUT_NAME,
-            get_siglip2_trt_session,
+            encode_siglip2_uint8_batch,
+            preprocess_siglip2_uint8,
         )
-        from takeout_rater.scoring.scorers.trt_utils import run_trt_session
 
-        trt_bundle = get_siglip2_trt_session(max_batch_size=max(64, len(images)))
-        if trt_bundle is not None:
-            session, preprocess = trt_bundle
-            batch_t = torch.stack([preprocess(img) for img in images]).float()
-            if torch.cuda.is_available():
-                batch_t = batch_t.pin_memory().to("cuda", non_blocking=True)
-            out = np.asarray(
-                run_trt_session(
-                    session, SIGLIP2_IMAGE_INPUT_NAME, SIGLIP2_IMAGE_OUTPUT_NAME, batch_t
-                ),
-                dtype=np.float32,
-            )
-            norms = np.linalg.norm(out, axis=-1, keepdims=True)
-            return out / np.maximum(norms, 1e-12)
+        if isinstance(images, np.ndarray):
+            batch_uint8 = images
+        elif isinstance(images[0], np.ndarray):
+            batch_uint8 = np.stack(images, axis=0)
+        else:
+            batch_uint8 = np.stack([preprocess_siglip2_uint8(img) for img in images], axis=0)
+        return encode_siglip2_uint8_batch(batch_uint8, max_batch_size=max(64, len(batch_uint8)))
 
     model, preprocess, _tokenizer, device = get_backbone(key).loader()
     batch = torch.stack([preprocess(img) for img in images]).to(device)

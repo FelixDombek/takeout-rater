@@ -343,18 +343,26 @@ def _assemble(
     return {"points": points, "clusters": clusters, "total": len(points), "params": params}
 
 
+def _infer_embedding_dim(rows: list[tuple[int, bytes, str]]) -> int:
+    """Infer float32 embedding dimensionality from the first non-empty blob."""
+    for _, blob, _ in rows:
+        if blob and len(blob) % 4 == 0:
+            return len(blob) // 4
+    return _DIM
+
+
 def build_embedding_map(
     rows: list[tuple[int, bytes, str]],
     progress: BuildProgress | None = None,
     clustering_method: str = "kmeans",
     max_clusters: int = _DEFAULT_MAX_CLUSTERS,
 ) -> dict[str, Any]:
-    """Compute a 3-D embedding map from raw CLIP embedding rows.
+    """Compute a 3-D embedding map from raw CLIP or SigLIP 2 embedding rows.
 
     Args:
         rows: List of ``(asset_id, embedding_blob, relpath)`` tuples as
             returned by
-            :func:`takeout_rater.db.queries.load_clip_embeddings_with_relpaths`.
+            :func:`takeout_rater.db.queries.load_image_embeddings_with_relpaths`.
         progress: Receives the current step and UMAP epoch, and can cancel
             the build.
         clustering_method: ``"kmeans"`` or ``"hdbscan"``.
@@ -376,7 +384,8 @@ def build_embedding_map(
 
     from takeout_rater.db.queries import blobs_to_matrix
 
-    mat = blobs_to_matrix([blob for _, blob, _ in rows], dim=_DIM)
+    dim = _infer_embedding_dim(rows)
+    mat = blobs_to_matrix([blob for _, blob, _ in rows], dim=dim)
     # Rounded before clustering, so that recluster_embedding_map(), which only
     # has the rounded coordinates, gives the same clusters as a full build.
     coords = _project(mat, progress).round(_COORD_DECIMALS)

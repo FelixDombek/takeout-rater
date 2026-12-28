@@ -1199,6 +1199,10 @@ def test_rescan_full_regenerates_thumbnail_for_direct_photos_root(
         "takeout_rater.scoring.scorers.clip_backbone.get_clip_model",
         lambda: (_ for _ in ()).throw(ImportError("clip unavailable in test")),
     )
+    monkeypatch.setattr(
+        "takeout_rater.scoring.scorers.siglip2_backbone.is_available",
+        lambda: False,
+    )
 
     app = create_app(tmp_path, open_library_db(tmp_path), db_root=tmp_path)
     client = TestClient(app, follow_redirects=False)
@@ -1343,9 +1347,13 @@ def test_run_index_fills_missing_phash_for_existing_asset(
     from takeout_rater.db.schema import migrate  # noqa: E402
     from takeout_rater.indexing.run import run_index  # noqa: E402
 
-    # Disable CLIP model loading so the warmup thread exits immediately.
+    # Disable CLIP & SigLIP 2 model loading so the warmup threads exit immediately.
     monkeypatch.setattr(
         "takeout_rater.scoring.scorers.clip_backbone.is_available",
+        lambda: False,
+    )
+    monkeypatch.setattr(
+        "takeout_rater.scoring.scorers.siglip2_backbone.is_available",
         lambda: False,
     )
 
@@ -1455,6 +1463,10 @@ def test_rescan_removes_photos_missing_from_disk(
     monkeypatch.setattr(
         "takeout_rater.scoring.scorers.clip_backbone.get_clip_model",
         lambda: (_ for _ in ()).throw(ImportError("clip unavailable in test")),
+    )
+    monkeypatch.setattr(
+        "takeout_rater.scoring.scorers.siglip2_backbone.is_available",
+        lambda: False,
     )
     app = create_app(tmp_path, open_library_db(tmp_path), db_root=tmp_path)
     client = TestClient(app, follow_redirects=False)

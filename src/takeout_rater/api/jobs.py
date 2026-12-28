@@ -425,7 +425,7 @@ def _start_index_job(app: Any, photos_root: Path, db_root: Path) -> None:
                     + "\u2026"
                 )
             elif p.phase == "loading_models":
-                msg = "Loading CLIP model\u2026"
+                msg = "Loading embedding models\u2026"
             elif p.phase == "pruning":
                 msg = "Removing photos that are no longer on disk\u2026"
             elif p.phase == "processing":
@@ -438,7 +438,6 @@ def _start_index_job(app: Any, photos_root: Path, db_root: Path) -> None:
             progress.message = msg
 
         worker_conn = _open(_db_root)
-        pruned_any = False
         try:
             perf: dict[str, Any] = get_performance_settings()
             result = run_index(
@@ -455,7 +454,6 @@ def _start_index_job(app: Any, photos_root: Path, db_root: Path) -> None:
             progress.total = result.found
             progress.processed = result.indexed
             progress.current_item = ""
-            pruned_any = result.pruned > 0
             if result.error:
                 progress.error = result.error
                 progress.message = f"Error: {result.error}"
@@ -484,14 +482,12 @@ def _start_index_job(app: Any, photos_root: Path, db_root: Path) -> None:
             progress.done = True
         finally:
             worker_conn.close()
-            # CLIP L/14 embeddings may have been written (even on error or
-            # cancel); drop the cached search matrix so the next search reloads.
+            # CLIP and SigLIP 2 embeddings may have been written (even on error
+            # or cancel); drop cached search matrices so the next search reloads.
             _invalidate_clip_caches(app.state)
-            if pruned_any:
-                # Removed photos also leave other backbones' cached matrices stale.
-                from takeout_rater.api.search import invalidate_search_indexes
+            from takeout_rater.api.search import invalidate_search_indexes
 
-                invalidate_search_indexes(app.state)
+            invalidate_search_indexes(app.state)
 
     thread = threading.Thread(target=_worker, daemon=True, name="takeout-rater-indexer")
     thread.start()
@@ -667,11 +663,12 @@ def _close_scorers(scorers: list[object]) -> None:
             close()
     scorers.clear()
     torch_mod = sys.modules.get("torch")
-    if torch_mod is not None and torch_mod.cuda.is_available():
+    cuda_mod = getattr(torch_mod, "cuda", None) if torch_mod is not None else None
+    if cuda_mod is not None and cuda_mod.is_available():
         import gc
 
         gc.collect()
-        torch_mod.cuda.empty_cache()
+        cuda_mod.empty_cache()
 
 
 @router.post("/api/jobs/score/start")
@@ -1064,14 +1061,14 @@ def cancel_score_job(request: Request) -> JSONResponse:
 
 
 class _ClusterStartBody(BaseModel):
-    method: str = "phash"  # "phash" | "clip"
+    method: str = "phash"  # "phash" | "clip" | "siglip2"
     # pHash-specific params
     threshold: int = 10
     window: int = 200
     min_size: int = 2
     max_size: int | None = None
     single_linkage: bool = False
-    # CLIP-specific params
+    # Semantic embedding params (shared by CLIP and SigLIP 2)
     clip_metric: str = "cosine"  # "cosine" | "euclidean" | "combined"
     clip_threshold: float = 0.90  # depends on clip_metric
 
@@ -1080,12 +1077,16 @@ class _ClusterStartBody(BaseModel):
 def start_cluster_job(body: _ClusterStartBody, request: Request) -> JSONResponse:
     """Start a background clustering run.
 
-    Supports two methods selected via the ``method`` field:
+    Supports three methods selected via the ``method`` field:
 
     * ``"phash"`` (default) — perceptual-hash Hamming-distance clustering.
       Uses ``threshold``, ``window``, ``min_size``, and ``single_linkage``.
     * ``"clip"`` — CLIP-embedding cosine/euclidean/angular clustering.
-      Requires pre-computed CLIP embeddings (run the embed job first).
+      Requires pre-computed CLIP embeddings (computed during indexing).
+      Uses ``clip_metric``, ``clip_threshold``, ``min_size``, and
+      ``single_linkage``.
+    * ``"siglip2"`` — SigLIP 2 embedding cosine/euclidean/angular clustering.
+      Requires pre-computed SigLIP 2 embeddings (computed from the Search page).
       Uses ``clip_metric``, ``clip_threshold``, ``min_size``, and
       ``single_linkage``.
 
@@ -1094,9 +1095,9 @@ def start_cluster_job(body: _ClusterStartBody, request: Request) -> JSONResponse
     _require_photos_root(request)
     jobs = _get_jobs(request.app)
 
-    if body.method not in ("phash", "clip"):
-        raise HTTPException(status_code=400, detail="method must be 'phash' or 'clip'.")
-    if body.method == "clip" and body.clip_metric not in (
+    if body.method not in ("phash", "clip", "siglip2"):
+        raise HTTPException(status_code=400, detail="method must be 'phash', 'clip', or 'siglip2'.")
+    if body.method in ("clip", "siglip2") and body.clip_metric not in (
         "cosine",
         "euclidean",
         "combined",
@@ -1125,34 +1126,50 @@ def start_cluster_job(body: _ClusterStartBody, request: Request) -> JSONResponse
     def _worker() -> None:
         worker_conn = _open_worker_conn(request.app)
         try:
-            if method == "clip":
-                # ── CLIP embedding clustering ────────────────────────────────
+            if method in ("clip", "siglip2"):
+                # ── Semantic embedding clustering (CLIP or SigLIP 2) ─────────
                 from takeout_rater.clustering.clip_builder import (
                     build_clip_clusters,
-                )
-                from takeout_rater.db.queries import (
-                    count_clip_embeddings,
+                    build_siglip2_clusters,
                 )
 
-                n_emb = count_clip_embeddings(worker_conn)
-                if n_emb == 0:
-                    progress.message = "No CLIP embeddings found. Run indexing or rescan first."
-                    progress.running = False
-                    progress.done = True
-                    return
+                is_siglip2 = method == "siglip2"
+                label = "SigLIP 2" if is_siglip2 else "CLIP"
+                if is_siglip2:
+                    from takeout_rater.db.queries import count_image_embeddings
+                    from takeout_rater.embeddings.search_backbones import SIGLIP2_MODEL_KEY
 
-                progress.message = f"Building CLIP clusters from {n_emb} embedding(s)…"
+                    n_emb = count_image_embeddings(worker_conn, SIGLIP2_MODEL_KEY)
+                    if n_emb == 0:
+                        progress.message = (
+                            "No SigLIP 2 embeddings found. Compute SigLIP 2 embeddings "
+                            "on the Search page first."
+                        )
+                        progress.running = False
+                        progress.done = True
+                        return
+                else:
+                    from takeout_rater.db.queries import count_clip_embeddings
+
+                    n_emb = count_clip_embeddings(worker_conn)
+                    if n_emb == 0:
+                        progress.message = "No CLIP embeddings found. Run indexing or rescan first."
+                        progress.running = False
+                        progress.done = True
+                        return
+
+                progress.message = f"Building {label} clusters from {n_emb} embedding(s)…"
                 progress.total = n_emb
 
-                def _clip_cb(processed: int, total: int) -> None:
+                def _emb_cb(processed: int, total: int) -> None:
                     progress.processed = processed
                     progress.total = total
                     if total > 0:
                         progress.message = (
-                            f"CLIP clustering… {processed}\u202f/\u202f{total} embeddings"
+                            f"{label} clustering… {processed}\u202f/\u202f{total} embeddings"
                         )
 
-                def _clip_post_cb(processed: int, total: int) -> None:
+                def _emb_post_cb(processed: int, total: int) -> None:
                     progress.processed = processed
                     progress.total = total
                     if total > 0:
@@ -1160,26 +1177,27 @@ def start_cluster_job(body: _ClusterStartBody, request: Request) -> JSONResponse
                             f"Post-processing components… {processed}\u202f/\u202f{total}"
                         )
 
-                def _clip_save_cb(processed: int, total: int) -> None:
+                def _emb_save_cb(processed: int, total: int) -> None:
                     progress.processed = processed
                     progress.total = total
                     if total > 0:
                         progress.message = f"Saving clusters… {processed}\u202f/\u202f{total}"
 
-                n_clusters, n_skipped = build_clip_clusters(
+                builder_fn = build_siglip2_clusters if is_siglip2 else build_clip_clusters
+                n_clusters, n_skipped = builder_fn(
                     worker_conn,
                     metric=clip_metric,
                     threshold=clip_threshold,
                     min_cluster_size=min_size,
                     max_cluster_size=max_size,
                     single_linkage=single_linkage,
-                    on_progress=_clip_cb,
-                    on_post_progress=_clip_post_cb,
-                    on_save_progress=_clip_save_cb,
+                    on_progress=_emb_cb,
+                    on_post_progress=_emb_post_cb,
+                    on_save_progress=_emb_save_cb,
                 )
                 skipped_part = f"\u202f\u2014\u202f{n_skipped} skipped" if n_skipped else ""
                 progress.message = (
-                    f"CLIP clustering complete — {n_clusters} cluster(s) found{skipped_part}."
+                    f"{label} clustering complete — {n_clusters} cluster(s) found{skipped_part}."
                 )
                 progress.running = False
                 progress.done = True
@@ -1253,11 +1271,13 @@ def start_cluster_job(body: _ClusterStartBody, request: Request) -> JSONResponse
 class _ExportStartBody(BaseModel):
     scorer_id: str | None = None
     metric_key: str | None = None
-    #: ``flat`` | ``category`` (zero-shot CLIP) | ``trip`` | ``place``
+    #: ``flat`` | ``category`` (zero-shot CLIP / SigLIP 2) | ``trip`` | ``place``
     folder_mode: str = "flat"
     #: Custom category list for ``category`` mode (see ``parse_categories``).
     categories: str | None = None
     min_confidence: float | None = None
+    #: Embedding backbone for ``category`` mode: ``auto`` | ``siglip2`` | ``clip``.
+    category_backbone: str = "auto"
 
 
 @router.get("/api/export/categories")
@@ -1321,6 +1341,12 @@ def start_export_job(body: _ExportStartBody, request: Request) -> JSONResponse:
     min_confidence = DEFAULT_MIN_CONFIDENCE if body.min_confidence is None else body.min_confidence
     if not 0.0 <= min_confidence <= 1.0:
         raise HTTPException(status_code=400, detail="min_confidence must be between 0 and 1.")
+    category_backbone = body.category_backbone
+    if category_backbone not in ("auto", "clip", "siglip2"):
+        raise HTTPException(
+            status_code=400,
+            detail="category_backbone must be one of auto, clip, siglip2.",
+        )
 
     progress = JobProgress(job_type="export", running=True, message="Starting…")
     jobs["export"] = progress
@@ -1362,7 +1388,12 @@ def start_export_job(body: _ExportStartBody, request: Request) -> JSONResponse:
             picks = select_best_assets(worker_conn, scorer_id, metric_key, on_cluster=_on_cluster)
 
             if folder_mode == "category":
-                progress.message = "Sorting photos into categories with CLIP…"
+                bb_label = (
+                    "SigLIP 2"
+                    if category_backbone == "siglip2"
+                    else ("CLIP" if category_backbone == "clip" else "SigLIP 2 / CLIP")
+                )
+                progress.message = f"Sorting photos into categories with {bb_label}…"
             elif folder_mode != "flat":
                 progress.message = f"Sorting photos into folders by {folder_mode}…"
             progress.total = len(picks)
@@ -1381,6 +1412,7 @@ def start_export_job(body: _ExportStartBody, request: Request) -> JSONResponse:
                 folder_mode=folder_mode,
                 categories=categories,
                 min_confidence=min_confidence,
+                category_backbone=category_backbone,
                 on_copied=_on_copied,
             )
 
@@ -1453,13 +1485,17 @@ def start_rescan_job(body: _RescanStartBody, request: Request) -> JSONResponse:
     jobs["rescan"] = progress
 
     def _worker() -> None:
+        from takeout_rater.config import get_performance_settings
+        from takeout_rater.db.connection import enable_bulk_writes
         from takeout_rater.db.queries import (
             CURRENT_INDEXER_VERSION,
+            bulk_upsert_image_embeddings,
             list_asset_ids_needing_rescan,
         )
+        from takeout_rater.embeddings.search_backbones import SIGLIP2_MODEL_KEY
 
         worker_conn = _open_worker_conn(request.app)
-        pruned_any = False
+        enable_bulk_writes(worker_conn)
         try:
             # Use the same relpath root as browsing/indexing. Continue even if
             # original files are not accessible; metadata-only rescan still
@@ -1486,8 +1522,6 @@ def start_rescan_job(body: _RescanStartBody, request: Request) -> JSONResponse:
                     list_library_relpaths(photos_root),
                     cancel_check=progress.cancel_event.is_set,
                 )
-                if pruned.assets_removed or pruned.paths_promoted or pruned.paths_removed:
-                    pruned_any = True
 
             rows = list_asset_ids_needing_rescan(worker_conn, full=(mode == "full"))
             total = len(rows)
@@ -1500,19 +1534,21 @@ def start_rescan_job(body: _RescanStartBody, request: Request) -> JSONResponse:
             thumbs_skip = 0
             phash_ok = 0
             clip_ok = 0
+            siglip2_ok = 0
 
             from takeout_rater.indexing.scanner import find_sidecar
             from takeout_rater.indexing.thumbnailer import (
                 thumb_path_for_id,
             )
 
-            # Pre-fetch the set of asset IDs that already have a phash so the
-            # per-asset check is a cheap in-memory set lookup instead of a DB
-            # round-trip.  In full mode all assets are re-hashed, so the set
-            # is intentionally empty.
+            # Pre-fetch the set of asset IDs that already have a phash/CLIP/SigLIP 2
+            # so the per-asset check is a cheap in-memory set lookup instead of a DB
+            # round-trip.  In full mode all assets are recomputed, so the sets are
+            # intentionally empty.
             if mode == "full":
                 _assets_with_phash: set[int] = set()
                 _assets_with_clip: set[int] = set()
+                _assets_with_siglip2: set[int] = set()
             else:
                 _assets_with_phash = {
                     r[0] for r in worker_conn.execute("SELECT asset_id FROM phash").fetchall()
@@ -1521,8 +1557,54 @@ def start_rescan_job(body: _RescanStartBody, request: Request) -> JSONResponse:
                     r[0]
                     for r in worker_conn.execute("SELECT asset_id FROM clip_embeddings").fetchall()
                 }
+                _assets_with_siglip2 = {
+                    r[0]
+                    for r in worker_conn.execute(
+                        "SELECT asset_id FROM image_embeddings WHERE model_key = ?",
+                        (SIGLIP2_MODEL_KEY,),
+                    ).fetchall()
+                }
 
+            _perf = get_performance_settings()
+            _rescan_accel = str(_perf["clip_accelerator"])
+            _rescan_fp16 = bool(_perf["clip_fp16"])
             _clip_bundle = None
+            _siglip2_available: bool | None = None
+            _siglip2_pending_ids: list[int] = []
+            _siglip2_pending_u8: list[Any] = []
+            _SIGLIP2_BATCH_SIZE = 64
+
+            def _flush_siglip2() -> None:
+                nonlocal siglip2_ok
+                if not _siglip2_pending_ids:
+                    return
+                try:
+                    import numpy as np
+
+                    from takeout_rater.scoring.scorers.siglip2_backbone import (
+                        encode_siglip2_uint8_batch,
+                    )
+
+                    batch_u8 = np.stack(_siglip2_pending_u8, axis=0)
+                    embs = encode_siglip2_uint8_batch(
+                        batch_u8,
+                        max_batch_size=_SIGLIP2_BATCH_SIZE,
+                        accelerator=_rescan_accel,
+                        fp16=_rescan_fp16,
+                    )
+                    db_rows = [
+                        (aid, embs[j].astype("<f4").tobytes())
+                        for j, aid in enumerate(_siglip2_pending_ids)
+                    ]
+                    bulk_upsert_image_embeddings(worker_conn, SIGLIP2_MODEL_KEY, db_rows)
+                    siglip2_ok += len(db_rows)
+                except ImportError:
+                    pass
+                except Exception:  # noqa: BLE001
+                    _log.warning("SigLIP 2 batch embedding failed during rescan", exc_info=True)
+                finally:
+                    _siglip2_pending_ids.clear()
+                    _siglip2_pending_u8.clear()
 
             for asset_id, _relpath, sidecar_relpath in rows:
                 if progress.cancel_event.is_set():
@@ -1730,12 +1812,44 @@ def start_rescan_job(body: _RescanStartBody, request: Request) -> JSONResponse:
                         except Exception:  # noqa: BLE001
                             pass
 
+                    needs_siglip2 = asset_id not in _assets_with_siglip2
+                    if needs_siglip2:
+                        if _siglip2_available is None:
+                            try:
+                                from takeout_rater.scoring.scorers.siglip2_backbone import (
+                                    is_available as _s2_is_avail,
+                                )
+
+                                _siglip2_available = _s2_is_avail()
+                            except ImportError:
+                                _siglip2_available = False
+                        if _siglip2_available:
+                            try:
+                                import io
+
+                                from PIL import Image
+
+                                from takeout_rater.scoring.scorers.siglip2_backbone import (
+                                    preprocess_siglip2_uint8,
+                                )
+
+                                s2_img = Image.open(io.BytesIO(thumb.read_bytes())).convert("RGB")
+                                _siglip2_pending_ids.append(asset_id)
+                                _siglip2_pending_u8.append(preprocess_siglip2_uint8(s2_img))
+                                if len(_siglip2_pending_ids) >= _SIGLIP2_BATCH_SIZE:
+                                    _flush_siglip2()
+                            except (ImportError, OSError):
+                                pass
+                            except Exception:  # noqa: BLE001
+                                pass
+
                 processed += 1
                 progress.processed = processed
                 progress.message = f"Rescanning {processed}\u202f/\u202f{total}\u2026"
                 if processed % 100 == 0:
                     worker_conn.commit()
 
+            _flush_siglip2()
             worker_conn.commit()
             progress.processed = processed
             progress.current_item = ""
@@ -1756,6 +1870,8 @@ def start_rescan_job(body: _RescanStartBody, request: Request) -> JSONResponse:
                 extras.append(f"{phash_ok} pHash(es) computed")
             if clip_ok:
                 extras.append(f"{clip_ok} CLIP embedding(s) computed")
+            if siglip2_ok:
+                extras.append(f"{siglip2_ok} SigLIP 2 embedding(s) computed")
             if not progress.cancel_event.is_set():
                 # Rescan re-reads sidecars, so coordinates may have changed.
                 named = _geocode_after_index(worker_conn, progress, jobs)
@@ -1776,13 +1892,12 @@ def start_rescan_job(body: _RescanStartBody, request: Request) -> JSONResponse:
             progress.done = True
         finally:
             worker_conn.close()
-            # CLIP L/14 embeddings may have been written (even on error or
-            # cancel); drop the cached search matrix so the next search reloads.
+            # CLIP and SigLIP 2 embeddings may have been written (even on error
+            # or cancel); drop cached search matrices so the next search reloads.
             _invalidate_clip_caches(request.app.state)
-            if pruned_any:
-                from takeout_rater.api.search import invalidate_search_indexes
+            from takeout_rater.api.search import invalidate_search_indexes
 
-                invalidate_search_indexes(request.app.state)
+            invalidate_search_indexes(request.app.state)
 
     thread = threading.Thread(target=_worker, daemon=True, name="takeout-rater-rescan")
     thread.start()
@@ -1852,9 +1967,13 @@ def start_embed_job(request: Request, body: _EmbedStartBody | None = None) -> JS
     jobs["embed"] = progress
 
     def _worker() -> None:
+        import os
+        from concurrent.futures import Future, ThreadPoolExecutor
+
         from PIL import Image
 
         from takeout_rater.api.search import invalidate_search_indexes
+        from takeout_rater.db.connection import enable_bulk_writes
         from takeout_rater.db.queries import (
             bulk_upsert_clip_embeddings,
             bulk_upsert_image_embeddings,
@@ -1865,8 +1984,10 @@ def start_embed_job(request: Request, body: _EmbedStartBody | None = None) -> JS
         )
 
         worker_conn = _open_worker_conn(request.app)
+        enable_bulk_writes(worker_conn)
         thumbs_dir = _configured_thumbs_dir(request.app)
-        batch_size = 64 if model_key == CLIP_L14_MODEL_KEY else 32
+        is_siglip2 = model_key == search_backbones.SIGLIP2_MODEL_KEY
+        batch_size = 64
         try:
             asset_ids = list_asset_ids_without_image_embedding(worker_conn, model_key)
             total = len(asset_ids)
@@ -1877,29 +1998,43 @@ def start_embed_job(request: Request, body: _EmbedStartBody | None = None) -> JS
                 progress.done = True
                 return
             progress.message = f"Loading {backbone.label}…"
-            backbone.loader()  # load (and download) the model before the first batch
+            # Use image-only warmup when available (e.g. standalone TensorRT
+            # engine for SigLIP 2) so we never load a huge PyTorch vision+text
+            # checkpoint into GPU VRAM alongside TensorRT.
+            warmup = backbone.image_loader or backbone.loader
+            warmup()
+            progress.phase_started_at = time.time()
             progress.message = f"Computing {backbone.label} embeddings for {total} asset(s)…"
 
-            embedded = 0
-            for batch_start in range(0, total, batch_size):
+            preprocess_u8 = None
+            if is_siglip2:
+                from takeout_rater.scoring.scorers.siglip2_backbone import (
+                    preprocess_siglip2_uint8,
+                )
+
+                preprocess_u8 = preprocess_siglip2_uint8
+
+            def _load_one(aid: int) -> tuple[int, Any] | None:
                 if progress.cancel_event.is_set():
-                    break
+                    return None
+                thumb = thumb_path_for_id(thumbs_dir, aid)
+                if not thumb.exists():
+                    return None
+                try:
+                    with Image.open(thumb) as img:
+                        rgb = img.convert("RGB")
+                        item: Any = preprocess_u8(rgb) if preprocess_u8 is not None else rgb
+                    return aid, item
+                except (OSError, ValueError):
+                    return None
 
-                batch_ids = asset_ids[batch_start : batch_start + batch_size]
+            batches = [
+                asset_ids[start : start + batch_size] for start in range(0, total, batch_size)
+            ]
+            embedded = 0
 
-                ids_in_batch: list[int] = []
-                images = []
-                for aid in batch_ids:
-                    thumb = thumb_path_for_id(thumbs_dir, aid)
-                    if not thumb.exists():
-                        continue
-                    try:
-                        with Image.open(thumb) as img:
-                            images.append(img.convert("RGB"))
-                        ids_in_batch.append(aid)
-                    except (OSError, ValueError):
-                        continue
-
+            def _commit_batch(ids_in_batch: list[int], images: list[Any], raw_count: int) -> None:
+                nonlocal embedded
                 if images:
                     embeddings = search_backbones.encode_images(model_key, images)
                     db_rows = [
@@ -1910,10 +2045,62 @@ def start_embed_job(request: Request, body: _EmbedStartBody | None = None) -> JS
                         bulk_upsert_clip_embeddings(worker_conn, db_rows)
                     else:
                         bulk_upsert_image_embeddings(worker_conn, model_key, db_rows)
-
-                embedded += len(batch_ids)
+                embedded += raw_count
                 progress.processed = embedded
                 progress.message = f"Computing embeddings… {embedded}\u202f/\u202f{total}"
+
+            use_threads = total > 4 and threading.Thread.__module__ == "threading"
+            if not use_threads:
+                for b_ids in batches:
+                    if progress.cancel_event.is_set():
+                        break
+                    ids_in_batch: list[int] = []
+                    images: list[Any] = []
+                    for aid in b_ids:
+                        entry = _load_one(aid)
+                        if entry is not None:
+                            ids_in_batch.append(entry[0])
+                            images.append(entry[1])
+                    if progress.cancel_event.is_set():
+                        break
+                    _commit_batch(ids_in_batch, images, len(b_ids))
+            else:
+                decode_workers = max(1, min(8, (os.cpu_count() or 2) - 1))
+                with (
+                    ThreadPoolExecutor(
+                        max_workers=decode_workers, thread_name_prefix="embed-decode"
+                    ) as decode_pool,
+                    ThreadPoolExecutor(max_workers=1, thread_name_prefix="embed-prefetch") as pref,
+                ):
+
+                    def _prepare_batch(
+                        b_ids: list[int],
+                    ) -> tuple[list[int], list[Any], int]:
+                        loaded = list(decode_pool.map(_load_one, b_ids))
+                        ids_out: list[int] = []
+                        items_out: list[Any] = []
+                        for entry in loaded:
+                            if entry is not None:
+                                ids_out.append(entry[0])
+                                items_out.append(entry[1])
+                        return ids_out, items_out, len(b_ids)
+
+                    next_fut: Future[tuple[list[int], list[Any], int]] | None = (
+                        pref.submit(_prepare_batch, batches[0]) if batches else None
+                    )
+                    for b_idx in range(len(batches)):
+                        if progress.cancel_event.is_set():
+                            break
+                        assert next_fut is not None
+                        ids_in_batch, images, raw_count = next_fut.result()
+                        if b_idx + 1 < len(batches) and not progress.cancel_event.is_set():
+                            next_fut = pref.submit(_prepare_batch, batches[b_idx + 1])
+                        else:
+                            next_fut = None
+
+                        if progress.cancel_event.is_set():
+                            break
+                        _commit_batch(ids_in_batch, images, raw_count)
 
             progress.current_item = ""
             if progress.cancel_event.is_set():

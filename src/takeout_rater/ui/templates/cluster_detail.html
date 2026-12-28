@@ -14,7 +14,7 @@
   <h1>Cluster {{ cluster_id }}</h1>
   <span class="member-count">{{ members | length }} photo{{ 's' if members | length != 1 else '' }}</span>
   {% if cluster_diameter is not none %}
-    {% if cluster_method == "clip_embedding" %}
+    {% if cluster_method in ("clip_embedding", "siglip2_embedding") %}
       {% set clip_metric = cluster_params.get("metric", "cosine") %}
       {% if clip_metric == "cosine" %}
         <span class="cluster-diameter" title="Intra-cluster diameter: max pairwise cosine distance (1 − min cosine similarity)">⌀ {{ "%.4f" | format(cluster_diameter) }} cos-dist</span>
@@ -46,7 +46,7 @@
       <div class="member-thumb-placeholder" style="display:none">🖼</div>
       <div class="member-body">
         {% if is_rep %}<span class="rep-badge">REP</span>{% endif %}
-        {% if cluster_method == "clip_embedding" %}
+        {% if cluster_method in ("clip_embedding", "siglip2_embedding") %}
           {% set clip_metric = cluster_params.get("metric", "cosine") %}
           {% if distance is not none %}
             {% if clip_metric == "cosine" %}

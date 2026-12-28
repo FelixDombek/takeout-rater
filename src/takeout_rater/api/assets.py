@@ -951,116 +951,161 @@ _VOCAB_MATRIX_LOCK = __import__("threading").Lock()
 _USER_TAGS_MATRIX_LOCK = __import__("threading").Lock()
 
 
-def _get_clip_vocab_matrix(
+def _encode_terms_for_model(
+    terms: list[str],
+    model_key: str,
+) -> __import__("numpy").ndarray | None:  # type: ignore[name-defined]
+    """Encode *terms* with CLIP or SigLIP 2 and return an L2-normalised float32 matrix."""
+    try:
+        import numpy as np
+        import torch
+
+        from takeout_rater.embeddings.search_backbones import SIGLIP2_MODEL_KEY
+
+        if model_key == SIGLIP2_MODEL_KEY:
+            from takeout_rater.scoring.scorers.siglip2_backbone import get_siglip2_model
+
+            model, _preprocess, tokenizer, device = get_siglip2_model()
+        else:
+            from takeout_rater.scoring.scorers.clip_backbone import get_clip_model
+
+            model, _preprocess, tokenizer, device = get_clip_model()
+    except ImportError:
+        return None
+
+    batch_size = 64
+    vecs: list[np.ndarray] = []
+    with torch.no_grad():
+        for start in range(0, len(terms), batch_size):
+            batch = terms[start : start + batch_size]
+            tokens = tokenizer(batch).to(device)
+            features = model.encode_text(tokens).float()
+            features = features / features.norm(dim=-1, keepdim=True)
+            vecs.append(features.cpu().numpy())
+
+    return np.vstack(vecs).astype(np.float32)
+
+
+def _get_vocab_matrix(
     request: Request,
+    model_key: str,
 ) -> tuple[__import__("numpy").ndarray, list[str]] | None:  # type: ignore[name-defined]
-    """Return the cached ``(vocab_matrix, vocab_terms)`` pair.
+    """Return the cached ``(vocab_matrix, vocab_terms)`` pair for *model_key*."""
+    from takeout_rater.embeddings.search_backbones import SIGLIP2_MODEL_KEY
 
-    The matrix is built lazily on the first call and stored in
-    ``app.state.clip_vocab_matrix``.  Each row is the L2-normalised CLIP text
-    embedding for one vocabulary term (shape ``(V, 768)``, float32).
-
-    Returns ``None`` if the CLIP backbone dependencies are not installed.
-    """
-    cached = getattr(request.app.state, "clip_vocab_matrix", None)
+    attr = "siglip2_vocab_matrix" if model_key == SIGLIP2_MODEL_KEY else "clip_vocab_matrix"
+    cached = getattr(request.app.state, attr, None)
     if cached is not None:
         return cached
 
     with _VOCAB_MATRIX_LOCK:
-        cached = getattr(request.app.state, "clip_vocab_matrix", None)
+        cached = getattr(request.app.state, attr, None)
         if cached is not None:
             return cached
 
-        try:
-            import numpy as np
-            import torch
+        from takeout_rater.scoring.scorers.clip_vocab import CLIP_VOCAB_TERMS
 
-            from takeout_rater.scoring.scorers.clip_backbone import (
-                get_clip_model,
-            )
-            from takeout_rater.scoring.scorers.clip_vocab import (
-                CLIP_VOCAB_TERMS,
-            )
-        except ImportError:
-            return None
-
-        model, _preprocess, tokenizer, device = get_clip_model()
         terms = list(CLIP_VOCAB_TERMS)
-
-        # Encode in small batches to avoid OOM on large vocabularies
-        batch_size = 64
-        vecs: list[np.ndarray] = []
-        with torch.no_grad():
-            for start in range(0, len(terms), batch_size):
-                batch = terms[start : start + batch_size]
-                tokens = tokenizer(batch).to(device)
-                features = model.encode_text(tokens)
-                features = features / features.norm(dim=-1, keepdim=True)
-                vecs.append(features.cpu().float().numpy())
-
-        matrix = np.vstack(vecs).astype(np.float32)  # shape (V, 768)
+        matrix = _encode_terms_for_model(terms, model_key)
+        if matrix is None:
+            return None
         result = (matrix, terms)
-        request.app.state.clip_vocab_matrix = result
+        setattr(request.app.state, attr, result)
         return result
+
+
+def _get_clip_vocab_matrix(
+    request: Request,
+) -> tuple[__import__("numpy").ndarray, list[str]] | None:  # type: ignore[name-defined]
+    """Return the cached ``(vocab_matrix, vocab_terms)`` pair for CLIP ViT-L/14."""
+    from takeout_rater.db.queries import CLIP_L14_MODEL_KEY
+
+    return _get_vocab_matrix(request, CLIP_L14_MODEL_KEY)
 
 
 def _get_user_tags_matrix(
     request: Request,
     user_tags: list[str],
+    model_key: str | None = None,
 ) -> tuple[__import__("numpy").ndarray, list[str]] | None:  # type: ignore[name-defined]
-    """Return the cached ``(matrix, terms)`` pair for user-defined CLIP tags.
+    """Return the cached ``(matrix, terms)`` pair for user-defined tags.
 
-    The matrix is built lazily and stored in ``app.state.clip_user_tags_matrix``
-    as a ``(frozenset_of_terms, matrix, terms_list)`` tuple.  The cache is
-    invalidated (set to ``None``) by the CLIP tag management API whenever tags
-    are added or removed.
-
-    Returns ``None`` when *user_tags* is empty or CLIP is not available.
+    Cached separately per backbone on ``app.state.clip_user_tags_matrix`` and
+    ``app.state.siglip2_user_tags_matrix``.  Invalidated by the tag management
+    API whenever tags are added or removed.
     """
     if not user_tags:
         return None
 
+    from takeout_rater.db.queries import CLIP_L14_MODEL_KEY
+    from takeout_rater.embeddings.search_backbones import SIGLIP2_MODEL_KEY
+
+    key = model_key or CLIP_L14_MODEL_KEY
+    attr = "siglip2_user_tags_matrix" if key == SIGLIP2_MODEL_KEY else "clip_user_tags_matrix"
     tags_key = frozenset(user_tags)
 
-    cached = getattr(request.app.state, "clip_user_tags_matrix", None)
+    cached = getattr(request.app.state, attr, None)
     if cached is not None:
         cached_key, cached_matrix, cached_terms = cached
         if cached_key == tags_key:
             return (cached_matrix, cached_terms)
 
     with _USER_TAGS_MATRIX_LOCK:
-        cached = getattr(request.app.state, "clip_user_tags_matrix", None)
+        cached = getattr(request.app.state, attr, None)
         if cached is not None:
             cached_key, cached_matrix, cached_terms = cached
             if cached_key == tags_key:
                 return (cached_matrix, cached_terms)
 
-        try:
-            import numpy as np
-            import torch
-
-            from takeout_rater.scoring.scorers.clip_backbone import (
-                get_clip_model,
-            )
-        except ImportError:
-            return None
-
-        model, _preprocess, tokenizer, device = get_clip_model()
         terms = list(user_tags)
-
-        batch_size = 64
-        vecs: list[np.ndarray] = []
-        with torch.no_grad():
-            for start in range(0, len(terms), batch_size):
-                batch = terms[start : start + batch_size]
-                tokens = tokenizer(batch).to(device)
-                features = model.encode_text(tokens)
-                features = features / features.norm(dim=-1, keepdim=True)
-                vecs.append(features.cpu().float().numpy())
-
-        matrix = np.vstack(vecs).astype(np.float32)
-        request.app.state.clip_user_tags_matrix = (tags_key, matrix, terms)
+        matrix = _encode_terms_for_model(terms, key)
+        if matrix is None:
+            return None
+        setattr(request.app.state, attr, (tags_key, matrix, terms))
         return (matrix, terms)
+
+
+def _resolve_asset_embedding_backbone(
+    conn: sqlite3.Connection,
+    request: Request,
+    asset_id: int,
+    requested: str,
+    *,
+    require_text_model: bool = False,
+) -> tuple[str, str, bytes | None, list[str]]:
+    """Resolve ``auto`` | ``clip`` | ``siglip2`` for a single asset.
+
+    Returns ``(short_name, model_key, blob_or_none, available_short_names)``.
+    """
+    from takeout_rater.db.queries import CLIP_L14_MODEL_KEY, get_image_embedding_for_asset
+    from takeout_rater.embeddings.search_backbones import SIGLIP2_MODEL_KEY
+
+    clip_blob = get_clip_embedding_for_asset(conn, asset_id)
+    siglip2_blob = get_image_embedding_for_asset(conn, SIGLIP2_MODEL_KEY, asset_id)
+
+    available: list[str] = []
+    if siglip2_blob is not None:
+        available.append("siglip2")
+    if clip_blob is not None:
+        available.append("clip")
+
+    req = requested if requested in ("auto", "clip", "siglip2") else "auto"
+    if req == "siglip2":
+        return "siglip2", SIGLIP2_MODEL_KEY, siglip2_blob, available
+    if req == "clip":
+        return "clip", CLIP_L14_MODEL_KEY, clip_blob, available
+
+    # Auto mode: prefer SigLIP 2 when this asset has a SigLIP 2 embedding
+    # (and, when text encoding is needed, SigLIP 2 is installed or already cached).
+    if siglip2_blob is not None:
+        can_use_siglip2 = True
+        if require_text_model and getattr(request.app.state, "siglip2_vocab_matrix", None) is None:
+            from takeout_rater.scoring.scorers.siglip2_backbone import is_available as _s2_avail
+
+            can_use_siglip2 = _s2_avail()
+        if can_use_siglip2:
+            return "siglip2", SIGLIP2_MODEL_KEY, siglip2_blob, available
+    return "clip", CLIP_L14_MODEL_KEY, clip_blob, available
 
 
 @router.get("/api/assets/{asset_id}/clip-words")
@@ -1068,45 +1113,56 @@ def get_clip_words(
     asset_id: int,
     request: Request,
     top_k: int = 20,
+    model: str = "auto",
     conn: sqlite3.Connection = Depends(_get_conn),  # noqa: B008
 ) -> JSONResponse:
-    """Return the top-K visual concepts matching this asset's CLIP embedding.
+    """Return the top-K visual concepts matching this asset's embedding.
 
-    Compares the stored image embedding against a curated vocabulary of visual
-    concept phrases (predefined terms plus any user-defined tags) using cosine
-    similarity and returns the best matches.
+    Compares the stored image embedding (SigLIP 2 or CLIP) against a curated
+    vocabulary of visual concept phrases (predefined terms plus any user-defined
+    tags) using cosine similarity and returns the best matches.
 
     Query parameters:
     - ``top_k``: Number of top matches to return (default 20, max 100).
+    - ``model``: ``"auto"`` (default — prefers SigLIP 2 when stored and available,
+      else CLIP), ``"siglip2"``, or ``"clip"``.
 
-    Returns JSON ``{"words": [{"word": str, "score": float, "user_tag": bool}, ...]}``
-    or ``{"words": [], "error": "no_embedding"}`` when no embedding is stored.
+    Returns JSON ``{"words": [{"word": str, "score": float, "user_tag": bool}, ...],
+    "model": "siglip2"|"clip", "available_models": [...]}`` or
+    ``{"words": [], "error": "no_embedding", ...}`` when no embedding is stored.
     """
-    import struct
-
     import numpy as np
 
     top_k = max(1, min(top_k, 100))
 
-    blob = get_clip_embedding_for_asset(conn, asset_id)
+    short_name, model_key, blob, available = _resolve_asset_embedding_backbone(
+        conn, request, asset_id, model, require_text_model=True
+    )
+    meta = {"model": short_name, "available_models": available}
     if blob is None:
-        return JSONResponse({"words": [], "error": "no_embedding"})
+        return JSONResponse({"words": [], "error": "no_embedding", **meta})
 
-    vocab = _get_clip_vocab_matrix(request)
+    from takeout_rater.embeddings.search_backbones import SIGLIP2_MODEL_KEY
+
+    vocab = (
+        _get_vocab_matrix(request, SIGLIP2_MODEL_KEY)
+        if model_key == SIGLIP2_MODEL_KEY
+        else _get_clip_vocab_matrix(request)
+    )
     if vocab is None:
-        return JSONResponse({"words": [], "error": "clip_unavailable"})
+        return JSONResponse({"words": [], "error": "clip_unavailable", **meta})
 
     vocab_matrix, vocab_terms = vocab
 
-    dim = 768
+    dim = int(vocab_matrix.shape[1])
     expected_bytes = dim * 4  # float32 = 4 bytes each
     if len(blob) != expected_bytes:
-        return JSONResponse({"words": [], "error": "embedding_corrupt"})
+        return JSONResponse({"words": [], "error": "embedding_corrupt", **meta})
 
-    image_vec = np.array(struct.unpack(f"{dim}f", blob), dtype=np.float32)
-    norm = np.linalg.norm(image_vec)
+    image_vec = np.frombuffer(blob, dtype="<f4").astype(np.float32, copy=True)
+    norm = float(np.linalg.norm(image_vec))
     if norm > 0:
-        image_vec = image_vec / norm
+        image_vec /= norm
 
     # Build combined matrix: predefined vocab + user-defined tags
     user_tags = list_clip_user_tags(conn)
@@ -1115,7 +1171,7 @@ def get_clip_words(
     vocab_terms_set = set(vocab_terms)
     novel_user_tags = [t for t in user_tags if t not in vocab_terms_set]
 
-    user_matrix_result = _get_user_tags_matrix(request, novel_user_tags)
+    user_matrix_result = _get_user_tags_matrix(request, novel_user_tags, model_key=model_key)
 
     if user_matrix_result is not None:
         user_matrix, user_terms = user_matrix_result
@@ -1137,7 +1193,7 @@ def get_clip_words(
         }
         for i in ranked
     ]
-    return JSONResponse({"words": words})
+    return JSONResponse({"words": words, **meta})
 
 
 @router.get("/api/assets/{asset_id}/similar")
@@ -1185,7 +1241,7 @@ def get_similar_assets(
     """
     from takeout_rater.clustering.similarity import find_similar_by_asset
 
-    if method not in ("clip", "phash"):
+    if method not in ("clip", "siglip2", "phash"):
         method = "clip"
     if metric not in ("cosine", "euclidean", "combined"):
         metric = "cosine"
@@ -1198,7 +1254,7 @@ def get_similar_assets(
         conn, asset_id, method=method, metric=metric, threshold=threshold
     )
 
-    response_metric = metric if method == "clip" else None
+    response_metric = metric if method in ("clip", "siglip2") else None
     base = {"asset_id": asset_id, "method": method, "metric": response_metric}
 
     if not results:
@@ -1210,6 +1266,12 @@ def get_similar_assets(
             )
             if no_data:
                 return JSONResponse({**base, "results": [], "error": "no_phash"})
+        elif method == "siglip2":
+            from takeout_rater.db.queries import get_image_embedding_for_asset
+            from takeout_rater.embeddings.search_backbones import SIGLIP2_MODEL_KEY
+
+            if get_image_embedding_for_asset(conn, SIGLIP2_MODEL_KEY, asset_id) is None:
+                return JSONResponse({**base, "results": [], "error": "no_embedding"})
         else:
             from takeout_rater.db.queries import (
                 get_clip_embedding_for_asset as _gce,
@@ -1249,7 +1311,7 @@ async def search_by_image(
     """
     import io
 
-    if method not in ("clip", "phash"):
+    if method not in ("clip", "siglip2", "phash"):
         method = "clip"
     if metric not in ("cosine", "euclidean", "combined"):
         metric = "cosine"
@@ -1268,7 +1330,7 @@ async def search_by_image(
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Could not open image: {exc}") from exc
 
-    base = {"method": method, "metric": metric if method == "clip" else None}
+    base = {"method": method, "metric": metric if method in ("clip", "siglip2") else None}
 
     if method == "phash":
         from takeout_rater.clustering.phash import (
@@ -1284,6 +1346,30 @@ async def search_by_image(
             raise HTTPException(status_code=500, detail=f"pHash computation failed: {exc}") from exc
 
         results = find_similar_by_phash_hex(conn, phash_hex, threshold=threshold)
+        return JSONResponse({**base, "results": results})
+
+    if method == "siglip2":
+        import numpy as np
+
+        from takeout_rater.clustering.similarity import find_similar_by_embedding
+        from takeout_rater.embeddings.search_backbones import SIGLIP2_MODEL_KEY, encode_images
+
+        try:
+            vec = encode_images(SIGLIP2_MODEL_KEY, [img.convert("RGB")])[0]
+        except ImportError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="SigLIP 2 dependencies not available. Install torch and open_clip.",
+            ) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500, detail=f"SigLIP 2 embedding failed: {exc}"
+            ) from exc
+
+        ref_blob = np.asarray(vec, dtype="<f4").tobytes()
+        results = find_similar_by_embedding(
+            conn, ref_blob, metric=metric, threshold=threshold, model_key=SIGLIP2_MODEL_KEY
+        )
         return JSONResponse({**base, "results": results})
 
     # CLIP path
@@ -1324,37 +1410,41 @@ async def search_by_image(
 @router.get("/api/assets/{asset_id}/clip-embedding")
 def get_clip_embedding(
     asset_id: int,
+    request: Request,
+    model: str = "auto",
     conn: sqlite3.Connection = Depends(_get_conn),  # noqa: B008
 ) -> JSONResponse:
-    """Return the raw CLIP embedding for an asset as a list of float values.
+    """Return the raw image embedding (SigLIP 2 or CLIP) as a list of floats.
 
-    The embedding is a 768-dimensional float32 vector, returned as a JSON list
-    of 768 numbers (values are min-max normalised to [0, 1] for display).
-
-    Returns ``{"values": [...]}`` or ``{"values": null}`` when no embedding
-    has been computed for this asset yet.
+    Returns ``{"values": [...], "raw_values": [...], "dim": int,
+    "model": "siglip2"|"clip", "available_models": [...]}`` or
+    ``{"values": null, ...}`` when no embedding is stored.
     """
     import struct
 
-    from takeout_rater.clustering.embedding_map import _DIM
+    short_name, _model_key, blob, available = _resolve_asset_embedding_backbone(
+        conn, request, asset_id, model, require_text_model=False
+    )
+    meta = {"model": short_name, "available_models": available}
+    if blob is None or len(blob) == 0 or len(blob) % 4 != 0:
+        return JSONResponse({"values": None, **meta})
 
-    blob = get_clip_embedding_for_asset(conn, asset_id)
-    if blob is None:
-        return JSONResponse({"values": None})
+    dim = len(blob) // 4
+    expected_dim = 1152 if short_name == "siglip2" else 768
+    if dim != expected_dim:
+        return JSONResponse({"values": None, **meta})
 
-    expected_bytes = _DIM * 4
-    if len(blob) != expected_bytes:
-        return JSONResponse({"values": None})
-
-    raw_values = list(struct.unpack(f"{_DIM}f", blob))
+    raw_values = list(struct.unpack(f"{dim}f", blob))
     vmin = min(raw_values)
     vmax = max(raw_values)
     span = vmax - vmin
-    norm_values = [(v - vmin) / span for v in raw_values] if span > 0 else [0.5] * _DIM
+    norm_values = [(v - vmin) / span for v in raw_values] if span > 0 else [0.5] * dim
     return JSONResponse(
         {
             "values": [round(v, 4) for v in norm_values],
             "raw_values": [round(v, 5) for v in raw_values],
+            "dim": dim,
+            **meta,
         }
     )
 

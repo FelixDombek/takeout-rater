@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block title %}CLIP – takeout-rater{% endblock %}
+{% block title %}Semantics – takeout-rater{% endblock %}
 
 {% block head %}
 <style>
@@ -236,11 +236,11 @@
 
 {% block content %}
 <div class="clip-page">
-  <h1>✂ CLIP</h1>
+  <h1>🧠 Semantics</h1>
   <p class="subtitle">
-    CLIP (Contrastive Language–Image Pretraining) features: semantic search and
-    per-photo visual concept tagging. CLIP embeddings are now computed automatically
-    during indexing.
+    CLIP and SigLIP 2 semantic features: 3-D embedding visualization and
+    per-photo visual concept tagging. Embeddings are computed automatically
+    during indexing and rescan.
   </p>
 
   <!-- ── Embedding visualization ───────────────────────────────────────────── -->
@@ -254,6 +254,13 @@
       leave this page meanwhile.
     </p>
     <div class="viz-controls">
+      <label class="viz-control" for="viz-embedding-model">
+        Embeddings
+        <select id="viz-embedding-model">
+          <option value="clip" selected>🧠 CLIP</option>
+          <option value="siglip2">✨ SigLIP 2</option>
+        </select>
+      </label>
       <label class="viz-control" for="viz-method">
         Method
         <select id="viz-method">
@@ -285,10 +292,10 @@
   <h2 class="section-heading">Custom Tag Terms</h2>
   <div class="tag-section">
     <p class="desc">
-      Add your own tagging terms to the CLIP vocabulary. These terms are matched against
-      each photo's CLIP embedding and displayed alongside the predefined words in the
-      <strong>CLIP</strong> tab of the photo detail view — but only when the photo has
-      a computed CLIP embedding. Terms are case-sensitive and must be unique.
+      Add your own tagging terms to the vocabulary. These terms are matched against
+      each photo's CLIP and SigLIP 2 embeddings and displayed alongside the predefined
+      words in the <strong>Tags</strong> tab of the photo detail view and lightbox.
+      Terms are case-sensitive and must be unique.
     </p>
     <div class="tag-add-row">
       <input type="text" id="tag-input" placeholder="e.g. golden retriever, ski resort…"
@@ -549,14 +556,17 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
   }
 
   function getVizParams() {
+    var modelEl = document.getElementById('viz-embedding-model');
     var methodEl = document.getElementById('viz-method');
     var maxEl = document.getElementById('viz-max-clusters');
+    var embeddingModel = modelEl ? modelEl.value : 'clip';
     var method = methodEl ? methodEl.value : 'kmeans';
     var maxClusters = parseInt(maxEl ? maxEl.value : '24', 10);
     if (!Number.isFinite(maxClusters) || maxClusters < 1) maxClusters = 1;
     if (maxClusters > 200) maxClusters = 200;
     if (maxEl) maxEl.value = String(maxClusters);
     return {
+      embeddingModel: embeddingModel,
       method: method,
       maxClusters: maxClusters
     };
@@ -660,8 +670,14 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
   function showMap(data) {
     vizData = data;
+    var embModel = data.embedding_model || 'clip';
+    var modelEl = document.getElementById('viz-embedding-model');
+    if (modelEl) modelEl.value = embModel;
     if (!data.total) {
-      showOverlay('<span>No CLIP embeddings found. Run indexing or rescan first.</span>');
+      var msg = embModel === 'siglip2'
+        ? 'No SigLIP 2 embeddings found. Run indexing or rescan first.'
+        : 'No CLIP embeddings found. Run indexing or rescan first.';
+      showOverlay('<span>' + msg + '</span>');
       return;
     }
     if (!initialized) {
@@ -673,7 +689,9 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     hideOverlay();
     document.getElementById('viz-method').value = data.params.clustering_method;
     document.getElementById('viz-max-clusters').value = data.params.max_clusters;
+    var modelLabel = embModel === 'siglip2' ? 'SigLIP 2' : 'CLIP';
     setInfo(data.total + ' images · ' + data.clusters.length + ' clusters · '
+      + modelLabel + ' · '
       + (data.params.clustering_method === 'hdbscan' ? 'HDBSCAN' : 'K-Means'));
   }
 
@@ -685,7 +703,8 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         clustering_method: params.method,
-        max_clusters: params.maxClusters
+        max_clusters: params.maxClusters,
+        embedding_model: params.embeddingModel
       })
     })
       .then(function(r) {

@@ -29,6 +29,9 @@ def library_root(tmp_path: Path) -> Path:
 @pytest.fixture(autouse=True)
 def disable_clip_warmup(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("takeout_rater.scoring.scorers.clip_backbone.is_available", lambda: False)
+    monkeypatch.setattr(
+        "takeout_rater.scoring.scorers.siglip2_backbone.is_available", lambda: False
+    )
 
 
 def _db_root_for(photos_root: Path) -> Path:
@@ -533,6 +536,59 @@ def test_run_index_passes_shared_cache_and_batch_size_to_clip_onnx(
     conn.close()
 
     assert calls == [(tmp_path / "app" / "cache" / "onnxruntime-clip", "tensorrt", 96)]
+
+
+def test_run_index_computes_siglip2_embeddings_in_batches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import numpy as np
+    from PIL import Image
+
+    from takeout_rater.db.queries import count_image_embeddings, load_embedding_matrix
+    from takeout_rater.embeddings.search_backbones import SIGLIP2_MODEL_KEY
+    from takeout_rater.indexing.run import run_index
+
+    photos_root = tmp_path / "photos"
+    album = photos_root / "Album"
+    album.mkdir(parents=True)
+    for idx in range(3):
+        Image.new("RGB", (64, 48), color=(idx * 40, 20, 30)).save(album / f"img_{idx}.jpg")
+
+    db_root = tmp_path / "db"
+    conn = open_library_db(db_root)
+
+    seen_shapes: list[tuple[int, ...]] = []
+
+    def _fake_encode(batch_uint8, **_kwargs):  # type: ignore[no-untyped-def]
+        seen_shapes.append(tuple(batch_uint8.shape))
+        out = np.zeros((len(batch_uint8), 1152), dtype=np.float32)
+        out[:, 0] = 1.0
+        return out
+
+    monkeypatch.setattr("takeout_rater.scoring.scorers.siglip2_backbone.is_available", lambda: True)
+    monkeypatch.setattr(
+        "takeout_rater.scoring.scorers.siglip2_backbone.get_siglip2_trt_session",
+        lambda **_kw: (object(), lambda x: x),
+    )
+    monkeypatch.setattr(
+        "takeout_rater.scoring.scorers.siglip2_backbone.encode_siglip2_uint8_batch",
+        _fake_encode,
+    )
+
+    progress = run_index(
+        photos_root,
+        conn,
+        db_root=db_root,
+        clip_accelerator="tensorrt",
+        compute_siglip2=True,
+    )
+    assert progress.diagnostics["siglip2_embeddings_computed"] == 3
+    assert count_image_embeddings(conn, SIGLIP2_MODEL_KEY) == 3
+    ids, mat = load_embedding_matrix(conn, SIGLIP2_MODEL_KEY)
+    assert len(ids) == 3
+    assert mat.shape == (3, 1152)
+    assert all(shape[1:] == (256, 256, 3) for shape in seen_shapes)
+    conn.close()
 
 
 def test_slow_onnx_guard_needs_consecutive_strikes() -> None:
