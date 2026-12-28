@@ -66,6 +66,84 @@
     padding-top: 0;
     border-top: none;
   }
+  /* ── Deletion Queue card ───────────────────────────────────────────── */
+  .delete-queue-list {
+    max-height: 360px;
+    overflow-y: auto;
+    border: 1px solid #e5e7eb;
+    border-radius: 6px;
+    background: #fafafa;
+    margin-bottom: 0.9rem;
+  }
+  .delete-queue-empty {
+    padding: 1rem 1.25rem;
+    color: #666;
+    font-size: 0.875rem;
+  }
+  .delete-queue-item {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    padding: 0.5rem 0.75rem;
+    border-bottom: 1px solid #ececec;
+    background: #fff;
+  }
+  .delete-queue-item:last-child { border-bottom: none; }
+  .delete-queue-thumb {
+    width: 48px;
+    height: 48px;
+    border-radius: 4px;
+    object-fit: cover;
+    background: #e5e7eb;
+    flex-shrink: 0;
+    display: block;
+  }
+  .delete-queue-info {
+    flex: 1;
+    min-width: 0;
+  }
+  .delete-queue-name {
+    font-size: 0.875rem;
+    font-weight: 600;
+    color: #1f2937;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .delete-queue-meta {
+    font-size: 0.78rem;
+    color: #6b7280;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .delete-queue-remove {
+    flex-shrink: 0;
+    font-size: 0.78rem;
+    padding: 0.2rem 0.55rem;
+  }
+  .delete-physical-box {
+    padding: 0.55rem 0.75rem;
+    border-radius: 6px;
+    border: 1px solid #e5e7eb;
+    background: #f9fafb;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  .delete-physical-box.armed {
+    background: #fef2f2;
+    border-color: #fca5a5;
+  }
+  .delete-physical-label {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.5rem;
+    cursor: pointer;
+    line-height: 1.4;
+  }
+  .delete-physical-label input[type="checkbox"] {
+    margin-top: 0.22rem;
+    flex-shrink: 0;
+  }
 </style>
 {% endblock %}
 
@@ -76,6 +154,38 @@
     Trigger background operations on your library. Each job runs in the background — you can
     navigate away and return to check progress.
   </p>
+
+  <!-- ── Deletion Queue ────────────────────────────────────────────────── -->
+  <div class="job-card" id="card-delete">
+    <div class="job-card-header">
+      <h2>🗑 Deletion Queue <span id="delete-queue-count" class="muted"></span></h2>
+      <span class="badge-running" id="badge-delete" style="display:none;">Running…</span>
+      <button class="btn" id="btn-clear-delete-queue" onclick="clearDeleteQueue()" style="display:none;">Clear list</button>
+      <button class="btn btn-danger btn-run" id="btn-delete" onclick="startDeleteJob()" disabled>Run Deletion</button>
+      <button class="btn btn-cancel" id="btn-cancel-delete" style="display:none;" onclick="cancelJob('delete')">✕ Cancel</button>
+    </div>
+    <p class="desc">
+      Review and edit photos queued for deletion from any photo list. By default, running
+      deletion removes entries from the database and clears cached thumbnails while leaving
+      files on disk untouched. Enable <em>Physical deletion</em> below to also move the
+      original files, duplicate copies, and sidecar JSONs to the OS Recycle Bin / Trash.
+    </p>
+    <div class="delete-queue-list" id="delete-queue-list">
+      <div class="delete-queue-empty">Loading deletion queue…</div>
+    </div>
+    <div class="job-options delete-physical-box" id="delete-physical-box">
+      <label class="delete-physical-label">
+        <input type="checkbox" id="delete-physical" onchange="onDeletePhysicalChange()">
+        <span>
+          <strong>Physical deletion</strong> — also move original files (and duplicate copies / sidecar JSONs)
+          from the photo library to the OS Recycle Bin / Trash
+        </span>
+      </label>
+    </div>
+    <div class="progress-bar-wrap" id="prog-wrap-delete"><div class="progress-bar" id="prog-bar-delete"></div></div>
+    <div class="job-current-item" id="current-item-delete"></div>
+    <div class="job-status" id="status-delete"></div>
+  </div>
 
   <!-- ── Rescan library ─────────────────────────────────────────────────── -->
   <div class="job-card" id="card-rescan">
@@ -172,6 +282,217 @@
   // ── Poll all job statuses on page load and after each action ──
   var _pollers = {};  // job_type -> interval handle
   var _jobStats = {}; // job_type -> {startTime, startProcessed}
+  var _deleteQueueItems = [];
+  var _deleteJobRunning = false;
+  var _wasDeleteRunning = false;
+
+  function formatBytes(n) {
+    if (n == null || !isFinite(n)) return '';
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+    return (n / (1024 * 1024)).toFixed(1) + ' MB';
+  }
+
+  function formatEpochDate(ts) {
+    if (!ts) return '';
+    try {
+      return new Date(Number(ts) * 1000).toISOString().slice(0, 10);
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function syncDeleteControls() {
+    var count = _deleteQueueItems.length;
+    var countEl = document.getElementById('delete-queue-count');
+    var clearBtn = document.getElementById('btn-clear-delete-queue');
+    var runBtn = document.getElementById('btn-delete');
+    if (countEl) {
+      countEl.textContent = count > 0 ? '(' + count + ')' : '';
+    }
+    if (clearBtn) {
+      clearBtn.style.display = count > 0 ? '' : 'none';
+      clearBtn.disabled = _deleteJobRunning;
+    }
+    if (runBtn) {
+      runBtn.disabled = _deleteJobRunning || count === 0;
+    }
+    document.querySelectorAll('#delete-queue-list .delete-queue-remove').forEach(function (btn) {
+      btn.disabled = _deleteJobRunning;
+    });
+    if (typeof window.updateDeletionCandidatesBadge === 'function') {
+      window.updateDeletionCandidatesBadge(count);
+    }
+  }
+
+  function renderDeleteQueue(items) {
+    _deleteQueueItems = items || [];
+    var listEl = document.getElementById('delete-queue-list');
+    if (!listEl) return;
+    listEl.textContent = '';
+
+    if (!_deleteQueueItems.length) {
+      var empty = document.createElement('div');
+      empty.className = 'delete-queue-empty';
+      empty.textContent =
+        'No photos queued for deletion. Hover over any thumbnail in a photo list, check the upper-left box, and click Delete to add candidates here.';
+      listEl.appendChild(empty);
+      syncDeleteControls();
+      return;
+    }
+
+    _deleteQueueItems.forEach(function (item) {
+      var row = document.createElement('div');
+      row.className = 'delete-queue-item';
+      row.setAttribute('data-asset-id', String(item.asset_id));
+
+      var link = document.createElement('a');
+      link.href = '/assets/' + item.asset_id;
+      link.title = 'Open photo details';
+      var img = document.createElement('img');
+      img.className = 'delete-queue-thumb';
+      img.src = '/thumbs/' + item.asset_id;
+      img.alt = item.filename;
+      img.loading = 'lazy';
+      link.appendChild(img);
+
+      var info = document.createElement('div');
+      info.className = 'delete-queue-info';
+      var nameLink = document.createElement('a');
+      nameLink.className = 'delete-queue-name';
+      nameLink.href = '/assets/' + item.asset_id;
+      nameLink.textContent = item.filename;
+      var meta = document.createElement('div');
+      meta.className = 'delete-queue-meta';
+      var parts = [item.relpath];
+      var takenStr = formatEpochDate(item.taken_at);
+      if (takenStr) parts.push(takenStr);
+      var sizeStr = formatBytes(item.size_bytes);
+      if (sizeStr) parts.push(sizeStr);
+      meta.textContent = parts.join(' \u00b7 ');
+      meta.title = parts.join(' \u00b7 ');
+      info.appendChild(nameLink);
+      info.appendChild(meta);
+
+      var rmBtn = document.createElement('button');
+      rmBtn.type = 'button';
+      rmBtn.className = 'btn delete-queue-remove';
+      rmBtn.textContent = '\u2715 Remove';
+      rmBtn.disabled = _deleteJobRunning;
+      rmBtn.addEventListener('click', function () {
+        removeDeleteCandidate(item.asset_id);
+      });
+
+      row.appendChild(link);
+      row.appendChild(info);
+      row.appendChild(rmBtn);
+      listEl.appendChild(row);
+    });
+
+    syncDeleteControls();
+  }
+
+  function loadDeleteQueue() {
+    fetch('/api/deletion-candidates')
+      .then(function (r) {
+        if (!r.ok) throw new Error(r.statusText);
+        return r.json();
+      })
+      .then(function (data) {
+        renderDeleteQueue(data.items || []);
+      })
+      .catch(function () {
+        renderDeleteQueue([]);
+      });
+  }
+
+  function removeDeleteCandidate(assetId) {
+    fetch('/api/deletion-candidates/' + assetId, { method: 'DELETE' })
+      .then(function (r) {
+        if (!r.ok) throw new Error(r.statusText);
+        return r.json();
+      })
+      .then(function () {
+        renderDeleteQueue(
+          _deleteQueueItems.filter(function (it) { return it.asset_id !== assetId; })
+        );
+      })
+      .catch(function (err) {
+        showError('Failed to remove candidate: ' + err.message);
+      });
+  }
+
+  window.clearDeleteQueue = function () {
+    if (!_deleteQueueItems.length) return;
+    if (!confirm('Clear all ' + _deleteQueueItems.length + ' photo(s) from the deletion queue? Nothing will be deleted.')) {
+      return;
+    }
+    fetch('/api/deletion-candidates', { method: 'DELETE' })
+      .then(function (r) {
+        if (!r.ok) throw new Error(r.statusText);
+        return r.json();
+      })
+      .then(function () {
+        renderDeleteQueue([]);
+      })
+      .catch(function (err) {
+        showError('Failed to clear deletion queue: ' + err.message);
+      });
+  };
+
+  window.onDeletePhysicalChange = function () {
+    var cb = document.getElementById('delete-physical');
+    var box = document.getElementById('delete-physical-box');
+    if (cb && box) {
+      box.classList.toggle('armed', !!cb.checked);
+    }
+  };
+
+  window.startDeleteJob = function () {
+    var count = _deleteQueueItems.length;
+    if (!count) return;
+    var physical = !!(document.getElementById('delete-physical') && document.getElementById('delete-physical').checked);
+    var msg = physical
+      ? 'Move original files (and sidecars) for ' + count + ' queued photo' + (count === 1 ? '' : 's')
+        + ' to the OS Recycle Bin / Trash and remove them from the database?'
+      : 'Remove ' + count + ' queued photo' + (count === 1 ? '' : 's')
+        + ' from the database and thumbnail cache? Original files on disk will NOT be touched.';
+    if (!confirm(msg)) return;
+
+    _deleteJobRunning = true;
+    _wasDeleteRunning = true;
+    syncDeleteControls();
+    setJobBadge('delete', false);
+    setJobStatus('delete', 'Starting\u2026', 'info');
+    setJobProgress('delete', 0);
+    setJobCurrentItem('delete', '');
+    delete _jobStats['delete'];
+
+    fetch('/api/jobs/delete/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ physical: physical })
+    })
+      .then(function (r) {
+        if (!r.ok) {
+          return r.json().then(function (d) {
+            throw new Error(d.detail || r.statusText);
+          });
+        }
+        return r.json();
+      })
+      .then(function () {
+        setJobBadge('delete', true);
+        startPolling('delete');
+      })
+      .catch(function (err) {
+        _deleteJobRunning = false;
+        _wasDeleteRunning = false;
+        setJobStatus('delete', '✗ ' + err.message, 'error');
+        setJobProgress('delete', null);
+        syncDeleteControls();
+      });
+  };
 
   function formatDiagSeconds(value) {
     var n = Number(value || 0);
@@ -413,6 +734,15 @@
     if (jt === 'index') {
       renderIndexDiagnostics(data.diagnostics || {});
     }
+    if (jt === 'delete') {
+      var finishedNow = _wasDeleteRunning && !data.running;
+      _deleteJobRunning = !!data.running;
+      _wasDeleteRunning = !!data.running;
+      syncDeleteControls();
+      if (finishedNow) {
+        loadDeleteQueue();
+      }
+    }
 
     if (data.running) {
       // Re-anchor the throughput baseline whenever no new items have been
@@ -471,7 +801,8 @@
     _pollers[jobType] = setInterval(function() { pollJob(jobType); }, 1000);
   }
 
-  // Load initial state for all jobs
+  // Load initial deletion queue and job statuses
+  loadDeleteQueue();
   fetch('/api/jobs/status')
     .then(function(r) { return r.json(); })
     .then(function(list) {

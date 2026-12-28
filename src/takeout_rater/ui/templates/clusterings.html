@@ -31,7 +31,7 @@
                 onclick="onClusterMethodChange('phash')">🔑 pHash</button>
         <button class="seg-tab" id="cluster-method-clip" role="tab"
                 aria-selected="false" data-method="clip"
-                onclick="onClusterMethodChange('clip')">🧠 CLIP</button>
+                onclick="onClusterMethodChange('clip')">🫟 CLIP</button>
         <button class="seg-tab" id="cluster-method-siglip2" role="tab"
                 aria-selected="false" data-method="siglip2"
                 onclick="onClusterMethodChange('siglip2')">✨ SigLIP 2</button>
@@ -80,7 +80,7 @@
         <strong>Distance:</strong>
         <label for="clip-threshold"
                title="Minimum cosine similarity (0–1, higher = stricter). Two photos are grouped when cosine similarity ≥ this value.">
-          Min cosine sim:
+          Min cosine similarity:
         </label>
         <input type="number" id="clip-threshold" value="0.90" min="0" max="1" step="0.01" style="width:4.4rem;"
                oninput="onClipCosineInput()"
@@ -162,7 +162,7 @@
         <select id="export-category-backbone">
           <option value="auto" selected>Auto (SigLIP 2 if computed, else CLIP)</option>
           <option value="siglip2">✨ SigLIP 2</option>
-          <option value="clip">🧠 CLIP</option>
+          <option value="clip">🫟 CLIP</option>
         </select>
         <label for="export-min-confidence" style="margin-left:0.5rem;"
                title="Minimum softmax probability of the best category. Lower puts fewer photos into Other.">
@@ -217,7 +217,7 @@
           </span>
           {% endif %}
           {% if run.method == "clip_embedding" %}
-          <span class="run-badge run-badge-params" title="CLIP semantic embedding clustering">🧠 CLIP</span>
+          <span class="run-badge run-badge-params" title="CLIP semantic embedding clustering">🫟 CLIP</span>
           {% elif run.method == "siglip2_embedding" %}
           <span class="run-badge run-badge-params" title="SigLIP 2 semantic embedding clustering">✨ SigLIP 2</span>
           {% else %}

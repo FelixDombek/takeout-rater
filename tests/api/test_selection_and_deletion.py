@@ -1,0 +1,459 @@
+"""Tests for multi-select photo actions, deletion candidate queue, and delete job."""
+
+from __future__ import annotations
+
+import sqlite3
+import time
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from takeout_rater.db.connection import open_db, open_library_db
+from takeout_rater.db.schema import CURRENT_SCHEMA_VERSION, migrate
+from takeout_rater.indexing.prune import delete_assets
+from takeout_rater.indexing.run import run_index
+from takeout_rater.indexing.thumbnailer import thumb_path_for_id
+from takeout_rater.ui.app import create_app
+
+
+@pytest.fixture(autouse=True)
+def _disable_embedding_backbones(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("takeout_rater.scoring.scorers.clip_backbone.is_available", lambda: False)
+    monkeypatch.setattr(
+        "takeout_rater.scoring.scorers.siglip2_backbone.is_available", lambda: False
+    )
+
+
+def _write_photo(path: Path, shade: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (40 + shade, 30), (shade * 23 % 256, 40, 80)).save(path, "JPEG")
+
+
+def _indexed_library(tmp_path: Path, count: int = 4) -> tuple[Path, Path, sqlite3.Connection]:
+    photos = tmp_path / "photos"
+    for i in range(count):
+        _write_photo(photos / "AlbumA" / f"img{i}.jpg", i + 1)
+    db_root = tmp_path / "state"
+    conn = open_library_db(db_root)
+    run_index(photos, conn, db_root=db_root)
+    return photos, db_root, conn
+
+
+def _ids_by_name(conn: sqlite3.Connection) -> dict[str, int]:
+    return {str(r[1]): int(r[0]) for r in conn.execute("SELECT id, filename FROM assets")}
+
+
+# ---------------------------------------------------------------------------
+# Schema migration v24 -> v25
+# ---------------------------------------------------------------------------
+
+
+def test_migration_v24_to_v25_creates_deletion_candidates_with_cascade(tmp_path: Path) -> None:
+    db_path = tmp_path / "legacy.sqlite"
+    conn = open_db(db_path)
+    migrate(conn)
+    # Simulate a pre-v25 database without deletion_candidates.
+    conn.execute("DROP TABLE deletion_candidates")
+    conn.execute("PRAGMA user_version = 24")
+    conn.commit()
+
+    migrate(conn)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
+    tables = {
+        r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    assert "deletion_candidates" in tables
+
+    # Insert an asset and a candidate, then verify ON DELETE CASCADE.
+    conn.execute(
+        "INSERT INTO assets (sha256, relpath, filename, ext, size_bytes, indexed_at)"
+        " VALUES ('abc', 'a/p.jpg', 'p.jpg', '.jpg', 100, 1)"
+    )
+    aid = int(conn.execute("SELECT id FROM assets WHERE sha256 = 'abc'").fetchone()[0])
+    conn.execute("INSERT INTO deletion_candidates (asset_id, added_at) VALUES (?, 1)", (aid,))
+    conn.commit()
+    conn.execute("DELETE FROM assets WHERE id = ?", (aid,))
+    conn.commit()
+    assert conn.execute("SELECT COUNT(*) FROM deletion_candidates").fetchone()[0] == 0
+    conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Selection actions: favorite & add to album
+# ---------------------------------------------------------------------------
+
+
+def test_selection_favorite_and_unfavorite(tmp_path: Path) -> None:
+    photos, db_root, conn = _indexed_library(tmp_path, count=3)
+    ids = _ids_by_name(conn)
+    app = create_app(photos, conn, db_root=db_root)
+    client = TestClient(app)
+
+    r_empty = client.post("/api/selection/favorite", json={"asset_ids": [], "favorited": True})
+    assert r_empty.status_code == 400
+
+    target = [ids["img0.jpg"], ids["img2.jpg"]]
+    r_fav = client.post("/api/selection/favorite", json={"asset_ids": target, "favorited": True})
+    assert r_fav.status_code == 200
+    assert r_fav.json() == {"updated": 2, "favorited": True}
+
+    rows = dict(conn.execute("SELECT id, favorited FROM assets").fetchall())
+    assert rows[ids["img0.jpg"]] == 1
+    assert rows[ids["img1.jpg"]] in (None, 0)
+    assert rows[ids["img2.jpg"]] == 1
+
+    r_unfav = client.post(
+        "/api/selection/favorite", json={"asset_ids": [ids["img0.jpg"]], "favorited": False}
+    )
+    assert r_unfav.status_code == 200
+    assert r_unfav.json() == {"updated": 1, "favorited": False}
+    rows = dict(conn.execute("SELECT id, favorited FROM assets").fetchall())
+    assert rows[ids["img0.jpg"]] == 0
+    assert rows[ids["img2.jpg"]] == 1
+    conn.close()
+
+
+def test_selection_add_to_new_and_existing_album(tmp_path: Path) -> None:
+    photos, db_root, conn = _indexed_library(tmp_path, count=3)
+    ids = _ids_by_name(conn)
+    app = create_app(photos, conn, db_root=db_root)
+    client = TestClient(app)
+
+    # Create a new manual album via selection endpoint.
+    r_new = client.post(
+        "/api/selection/album",
+        json={"asset_ids": [ids["img0.jpg"], ids["img1.jpg"]], "new_album_name": "Summer Picks"},
+    )
+    assert r_new.status_code == 200
+    payload = r_new.json()
+    assert payload["album_name"] == "Summer Picks"
+    assert payload["added"] == 2
+    album_id = payload["album_id"]
+
+    # Listing albums returns photo_count matching the created album.
+    r_list = client.get("/api/albums")
+    assert r_list.status_code == 200
+    albums_by_name = {a["name"]: a for a in r_list.json()["albums"]}
+    assert "Summer Picks" in albums_by_name
+    assert albums_by_name["Summer Picks"]["photo_count"] == 2
+
+    # Case-insensitive reuse when creating with same name in different casing.
+    r_reuse = client.post(
+        "/api/selection/album",
+        json={"asset_ids": [ids["img2.jpg"]], "new_album_name": "summer picks"},
+    )
+    assert r_reuse.status_code == 200
+    assert r_reuse.json()["album_id"] == album_id
+
+    # Adding by explicit album_id works; non-existent album returns 404.
+    r_add = client.post(
+        "/api/selection/album",
+        json={"asset_ids": [ids["img0.jpg"]], "album_id": album_id},
+    )
+    assert r_add.status_code == 200
+    assert r_add.json()["album_id"] == album_id
+
+    r_missing = client.post(
+        "/api/selection/album",
+        json={"asset_ids": [ids["img0.jpg"]], "album_id": 99999},
+    )
+    assert r_missing.status_code == 404
+
+    member_ids = {
+        int(r[0])
+        for r in conn.execute(
+            "SELECT asset_id FROM album_assets WHERE album_id = ?", (album_id,)
+        ).fetchall()
+    }
+    assert member_ids == {ids["img0.jpg"], ids["img1.jpg"], ids["img2.jpg"]}
+    conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Deletion candidates CRUD + library status badge count
+# ---------------------------------------------------------------------------
+
+
+def test_deletion_candidates_crud_and_library_status(tmp_path: Path) -> None:
+    photos, db_root, conn = _indexed_library(tmp_path, count=3)
+    ids = _ids_by_name(conn)
+    app = create_app(photos, conn, db_root=db_root)
+    client = TestClient(app)
+
+    assert client.get("/api/library/status").json()["deletion_candidates_count"] == 0
+    assert client.get("/api/deletion-candidates").json() == {"count": 0, "items": []}
+
+    r_add = client.post(
+        "/api/deletion-candidates",
+        json={"asset_ids": [ids["img0.jpg"], ids["img1.jpg"]]},
+    )
+    assert r_add.status_code == 200
+    assert r_add.json() == {"added": 2, "count": 2}
+    assert client.get("/api/library/status").json()["deletion_candidates_count"] == 2
+
+    listing = client.get("/api/deletion-candidates").json()
+    assert listing["count"] == 2
+    assert {it["asset_id"] for it in listing["items"]} == {ids["img0.jpg"], ids["img1.jpg"]}
+
+    # Remove one candidate.
+    r_rm = client.delete(f"/api/deletion-candidates/{ids['img0.jpg']}")
+    assert r_rm.status_code == 200
+    assert r_rm.json() == {"removed": 1, "count": 1}
+    assert client.get("/api/library/status").json()["deletion_candidates_count"] == 1
+
+    # Clear remaining candidates.
+    r_clear = client.delete("/api/deletion-candidates")
+    assert r_clear.status_code == 200
+    assert r_clear.json() == {"removed": 1, "count": 0}
+    assert client.get("/api/library/status").json()["deletion_candidates_count"] == 0
+    conn.close()
+
+
+# ---------------------------------------------------------------------------
+# delete_assets engine: DB-only vs physical trash + safety
+# ---------------------------------------------------------------------------
+
+
+def test_delete_assets_db_only_keeps_files_on_disk(tmp_path: Path) -> None:
+    photos, db_root, conn = _indexed_library(tmp_path, count=3)
+    ids = _ids_by_name(conn)
+    thumbs_dir = db_root / "takeout-rater" / "thumbs"
+    gone = ids["img1.jpg"]
+    kept = ids["img0.jpg"]
+
+    now = int(time.time())
+    conn.execute("INSERT INTO deletion_candidates (asset_id, added_at) VALUES (?, ?)", (gone, now))
+    conn.execute(
+        "INSERT INTO asset_scores (asset_id, scorer_id, variant_id, metric_key, value,"
+        " scorer_version, scored_at) VALUES (?, 's', 'v', 'm', 0.5, '1', ?)",
+        (gone, now),
+    )
+    conn.commit()
+    assert thumb_path_for_id(thumbs_dir, gone).exists()
+
+    result = delete_assets(conn, [gone], thumbs_dir, photos_root=photos, physical=False)
+
+    assert result.assets_deleted == 1
+    assert result.files_trashed == 0
+    assert result.errors == []
+    # Original file remains untouched on disk.
+    assert (photos / "AlbumA" / "img1.jpg").exists()
+    # DB rows, thumbnail, and deletion_candidates entry are gone.
+    assert conn.execute("SELECT COUNT(*) FROM assets WHERE id = ?", (gone,)).fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM assets WHERE id = ?", (kept,)).fetchone()[0] == 1
+    assert (
+        conn.execute("SELECT COUNT(*) FROM asset_scores WHERE asset_id = ?", (gone,)).fetchone()[0]
+        == 0
+    )
+    assert conn.execute("SELECT COUNT(*) FROM deletion_candidates").fetchone()[0] == 0
+    assert not thumb_path_for_id(thumbs_dir, gone).exists()
+    assert thumb_path_for_id(thumbs_dir, kept).exists()
+    assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    conn.close()
+
+
+def test_delete_assets_physical_trashes_originals_aliases_sidecars_and_handles_errors(
+    tmp_path: Path,
+) -> None:
+    photos, db_root, conn = _indexed_library(tmp_path, count=3)
+    ids = _ids_by_name(conn)
+    thumbs_dir = db_root / "takeout-rater" / "thumbs"
+    ok_id = ids["img0.jpg"]
+    fail_id = ids["img1.jpg"]
+
+    # Add a duplicate alias path and a sidecar JSON for img0.jpg.
+    alias_rel = "AlbumB/img0_copy.jpg"
+    sidecar_rel = "AlbumA/img0.jpg.json"
+    _write_photo(photos / alias_rel, 1)
+    (photos / sidecar_rel).write_text('{"title": "img0.jpg"}', encoding="utf-8")
+    now = int(time.time())
+    conn.execute(
+        "INSERT INTO asset_paths (asset_id, relpath, indexed_at) VALUES (?, ?, ?)",
+        (ok_id, alias_rel, now),
+    )
+    conn.execute(
+        "UPDATE assets SET sidecar_relpath = ? WHERE id = ?",
+        (sidecar_rel, ok_id),
+    )
+    conn.executemany(
+        "INSERT INTO deletion_candidates (asset_id, added_at) VALUES (?, ?)",
+        [(ok_id, now), (fail_id, now)],
+    )
+    conn.commit()
+
+    trashed: list[Path] = []
+
+    def fake_trash(path_str: str) -> None:
+        p = Path(path_str)
+        if p.name == "img1.jpg":
+            raise OSError("locked file")
+        trashed.append(p.resolve())
+        p.unlink()
+
+    result = delete_assets(
+        conn,
+        [ok_id, fail_id],
+        thumbs_dir,
+        photos_root=photos,
+        physical=True,
+        trash_fn=fake_trash,
+    )
+
+    assert result.assets_deleted == 1
+    assert result.files_trashed == 3
+    assert result.failed_assets == 1
+    assert len(result.errors) == 1
+    assert "locked file" in result.errors[0]
+    assert set(trashed) == {
+        (photos / "AlbumA" / "img0.jpg").resolve(),
+        (photos / alias_rel).resolve(),
+        (photos / sidecar_rel).resolve(),
+    }
+    # ok_id was removed; fail_id stayed in assets & deletion_candidates.
+    assert conn.execute("SELECT COUNT(*) FROM assets WHERE id = ?", (ok_id,)).fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM assets WHERE id = ?", (fail_id,)).fetchone()[0] == 1
+    remaining_q = [
+        int(r[0]) for r in conn.execute("SELECT asset_id FROM deletion_candidates").fetchall()
+    ]
+    assert remaining_q == [fail_id]
+    assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    conn.close()
+
+
+def test_delete_assets_physical_refuses_path_outside_root(tmp_path: Path) -> None:
+    photos, db_root, conn = _indexed_library(tmp_path, count=1)
+    ids = _ids_by_name(conn)
+    thumbs_dir = db_root / "takeout-rater" / "thumbs"
+    aid = ids["img0.jpg"]
+
+    outside = tmp_path / "secret.jpg"
+    _write_photo(outside, 9)
+    conn.execute("UPDATE assets SET relpath = ? WHERE id = ?", ("../secret.jpg", aid))
+    conn.commit()
+
+    trashed: list[str] = []
+    result = delete_assets(
+        conn,
+        [aid],
+        thumbs_dir,
+        photos_root=photos,
+        physical=True,
+        trash_fn=trashed.append,
+    )
+
+    assert result.assets_deleted == 0
+    assert result.failed_assets == 1
+    assert trashed == []
+    assert outside.exists()
+    assert len(result.errors) == 1
+    assert "outside library" in result.errors[0]
+    assert conn.execute("SELECT COUNT(*) FROM assets WHERE id = ?", (aid,)).fetchone()[0] == 1
+    conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Background delete job API + UI smoke checks
+# ---------------------------------------------------------------------------
+
+
+def _wait_for_job(client: TestClient, job_type: str, timeout: float = 5.0) -> dict:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        data = client.get(f"/api/jobs/status?job_type={job_type}").json()
+        if not data["running"]:
+            return data
+        time.sleep(0.02)
+    raise AssertionError(f"Job {job_type!r} did not finish within {timeout}s")
+
+
+def test_delete_job_empty_queue_completes_cleanly(tmp_path: Path) -> None:
+    photos, db_root, conn = _indexed_library(tmp_path, count=1)
+    app = create_app(photos, conn, db_root=db_root)
+    client = TestClient(app)
+
+    resp = client.post("/api/jobs/delete/start", json={"physical": False})
+    assert resp.status_code == 200
+    st = _wait_for_job(client, "delete")
+    assert st["done"] is True
+    assert st["error"] is None
+    assert "empty" in st["message"].lower()
+    conn.close()
+
+
+def test_delete_job_runs_db_only_and_physical_modes(tmp_path: Path) -> None:
+    photos, db_root, conn = _indexed_library(tmp_path, count=3)
+    ids = _ids_by_name(conn)
+    app = create_app(photos, conn, db_root=db_root)
+    trashed: list[str] = []
+
+    def fake_trash(path_str: str) -> None:
+        trashed.append(Path(path_str).name)
+        Path(path_str).unlink()
+
+    app.state.delete_trash_fn = fake_trash
+    client = TestClient(app)
+
+    # 1) DB-only delete of img0.jpg
+    client.post("/api/deletion-candidates", json={"asset_ids": [ids["img0.jpg"]]})
+    r1 = client.post("/api/jobs/delete/start", json={"physical": False})
+    assert r1.status_code == 200
+    st1 = _wait_for_job(client, "delete")
+    assert st1["done"] is True
+    assert st1["error"] is None
+    assert (photos / "AlbumA" / "img0.jpg").exists()
+    assert trashed == []
+    assert client.get("/api/deletion-candidates").json()["count"] == 0
+
+    # 2) Physical delete of img1.jpg
+    client.post("/api/deletion-candidates", json={"asset_ids": [ids["img1.jpg"]]})
+    r2 = client.post("/api/jobs/delete/start", json={"physical": True})
+    assert r2.status_code == 200
+    st2 = _wait_for_job(client, "delete")
+    assert st2["done"] is True
+    assert st2["error"] is None
+    assert "Trash" in st2["message"]
+    assert trashed == ["img1.jpg"]
+    assert not (photos / "AlbumA" / "img1.jpg").exists()
+    assert client.get("/api/deletion-candidates").json()["count"] == 0
+    conn.close()
+
+
+def test_delete_job_cancel_endpoint(tmp_path: Path) -> None:
+    from takeout_rater.api.jobs import JobProgress
+
+    photos, db_root, conn = _indexed_library(tmp_path, count=1)
+    app = create_app(photos, conn, db_root=db_root)
+    client = TestClient(app)
+
+    # Not running -> 404
+    assert client.post("/api/jobs/delete/cancel").status_code == 404
+
+    # Running -> 200 and sets cancel_event
+    prog = JobProgress(job_type="delete", running=True, message="Running…")
+    app.state.jobs["delete"] = prog
+    resp = client.post("/api/jobs/delete/cancel")
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "cancelling"}
+    assert prog.cancel_event.is_set()
+    conn.close()
+
+
+def test_ui_includes_selection_mode_and_deletion_queue(tmp_path: Path) -> None:
+    photos, db_root, conn = _indexed_library(tmp_path, count=2)
+    app = create_app(photos, conn, db_root=db_root)
+    client = TestClient(app)
+
+    r_assets = client.get("/assets")
+    assert r_assets.status_code == 200
+    assert "selection-mode.css" in r_assets.text
+    assert "selection-mode.js" in r_assets.text
+    assert 'id="nav-delete-pill"' in r_assets.text
+
+    r_jobs = client.get("/jobs")
+    assert r_jobs.status_code == 200
+    assert 'id="card-delete"' in r_jobs.text
+    assert 'id="delete-queue-list"' in r_jobs.text
+    assert 'id="delete-physical"' in r_jobs.text
+    conn.close()

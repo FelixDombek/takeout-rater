@@ -4071,3 +4071,152 @@ def search_ocr_text(
         for r in rows
     ]
     return results, int(total)
+
+
+# ---------------------------------------------------------------------------
+# Selection actions: favourites, manual albums, deletion candidates
+# ---------------------------------------------------------------------------
+
+
+def set_assets_favorited(conn: sqlite3.Connection, asset_ids: list[int], favorited: bool) -> int:
+    """Set ``assets.favorited`` for *asset_ids*; return count of updated rows."""
+    unique_ids = sorted({int(aid) for aid in asset_ids})
+    if not unique_ids:
+        return 0
+    val = 1 if favorited else 0
+    updated = 0
+    for start in range(0, len(unique_ids), 900):
+        chunk = unique_ids[start : start + 900]
+        marks = ",".join("?" * len(chunk))
+        cur = conn.execute(
+            f"UPDATE assets SET favorited = ? WHERE id IN ({marks})",  # noqa: S608
+            [val, *chunk],
+        )
+        updated += cur.rowcount
+    conn.commit()
+    return updated
+
+
+def create_manual_album(conn: sqlite3.Connection, name: str) -> dict[str, Any]:
+    """Create (or return existing by name) a user-created album in ``albums``."""
+    clean = name.strip()
+    if not clean:
+        raise ValueError("Album name must not be empty.")
+    existing = conn.execute(
+        "SELECT id, name, relpath FROM albums WHERE LOWER(name) = LOWER(?) ORDER BY id LIMIT 1",
+        (clean,),
+    ).fetchone()
+    if existing is not None:
+        return {"id": int(existing[0]), "name": str(existing[1]), "relpath": str(existing[2])}
+
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", clean).strip(".-_") or "album"
+    relpath = f"manual/{slug}"
+    suffix = 2
+    while conn.execute("SELECT 1 FROM albums WHERE relpath = ?", (relpath,)).fetchone() is not None:
+        relpath = f"manual/{slug}-{suffix}"
+        suffix += 1
+    album_id = upsert_album(conn, clean, relpath)
+    return {"id": album_id, "name": clean, "relpath": relpath}
+
+
+def add_assets_to_album(conn: sqlite3.Connection, album_id: int, asset_ids: list[int]) -> int:
+    """Link existing *asset_ids* to *album_id*; return number of links ensured."""
+    unique_ids = sorted({int(aid) for aid in asset_ids})
+    if not unique_ids:
+        return 0
+    existing_ids: list[int] = []
+    for start in range(0, len(unique_ids), 900):
+        chunk = unique_ids[start : start + 900]
+        marks = ",".join("?" * len(chunk))
+        rows = conn.execute(
+            f"SELECT id FROM assets WHERE id IN ({marks})",  # noqa: S608
+            chunk,
+        ).fetchall()
+        existing_ids.extend(int(r[0]) for r in rows)
+    if not existing_ids:
+        return 0
+    conn.executemany(
+        "INSERT OR IGNORE INTO album_assets (album_id, asset_id) VALUES (?, ?)",
+        [(int(album_id), aid) for aid in existing_ids],
+    )
+    conn.commit()
+    return len(existing_ids)
+
+
+def add_deletion_candidates(conn: sqlite3.Connection, asset_ids: list[int]) -> int:
+    """Queue *asset_ids* as deletion candidates; return number of valid assets queued."""
+    unique_ids = sorted({int(aid) for aid in asset_ids})
+    if not unique_ids:
+        return 0
+    existing_ids: list[int] = []
+    for start in range(0, len(unique_ids), 900):
+        chunk = unique_ids[start : start + 900]
+        marks = ",".join("?" * len(chunk))
+        rows = conn.execute(
+            f"SELECT id FROM assets WHERE id IN ({marks})",  # noqa: S608
+            chunk,
+        ).fetchall()
+        existing_ids.extend(int(r[0]) for r in rows)
+    if not existing_ids:
+        return 0
+    now = int(time.time())
+    conn.executemany(
+        "INSERT OR IGNORE INTO deletion_candidates (asset_id, added_at) VALUES (?, ?)",
+        [(aid, now) for aid in existing_ids],
+    )
+    conn.commit()
+    return len(existing_ids)
+
+
+def remove_deletion_candidates(conn: sqlite3.Connection, asset_ids: list[int]) -> int:
+    """Remove *asset_ids* from ``deletion_candidates``; return count removed."""
+    unique_ids = sorted({int(aid) for aid in asset_ids})
+    if not unique_ids:
+        return 0
+    removed = 0
+    for start in range(0, len(unique_ids), 900):
+        chunk = unique_ids[start : start + 900]
+        marks = ",".join("?" * len(chunk))
+        cur = conn.execute(
+            f"DELETE FROM deletion_candidates WHERE asset_id IN ({marks})",  # noqa: S608
+            chunk,
+        )
+        removed += cur.rowcount
+    conn.commit()
+    return removed
+
+
+def clear_deletion_candidates(conn: sqlite3.Connection) -> int:
+    """Remove all entries from ``deletion_candidates``; return count removed."""
+    cur = conn.execute("DELETE FROM deletion_candidates")
+    conn.commit()
+    return cur.rowcount
+
+
+def count_deletion_candidates(conn: sqlite3.Connection) -> int:
+    """Return the number of assets currently queued in ``deletion_candidates``."""
+    row = conn.execute(
+        "SELECT COUNT(*) FROM deletion_candidates dc JOIN assets a ON a.id = dc.asset_id"
+    ).fetchone()
+    return int(row[0]) if row else 0
+
+
+def list_deletion_candidates(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Return queued deletion candidates with asset metadata, newest first."""
+    rows = conn.execute(
+        "SELECT a.id, a.filename, a.relpath, a.taken_at, a.size_bytes, dc.added_at"
+        " FROM deletion_candidates dc"
+        " JOIN assets a ON a.id = dc.asset_id"
+        " ORDER BY dc.added_at DESC, a.id DESC"
+    ).fetchall()
+    return [
+        {
+            "asset_id": int(r[0]),
+            "filename": str(r[1]),
+            "relpath": str(r[2]),
+            "taken_at": r[3],
+            "size_bytes": r[4],
+            "added_at": int(r[5]),
+        }
+        for r in rows
+    ]

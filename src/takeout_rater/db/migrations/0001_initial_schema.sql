@@ -345,4 +345,13 @@ CREATE TABLE IF NOT EXISTS face_attributes (
 CREATE INDEX IF NOT EXISTS idx_face_attributes_asset ON face_attributes (asset_id);
 CREATE INDEX IF NOT EXISTS idx_face_attributes_face  ON face_attributes (face_id);
 
-PRAGMA user_version = 24;
+-- Deletion candidate queue for batch review and removal (added in schema v25, see 0019_deletion_candidates.sql)
+CREATE TABLE IF NOT EXISTS deletion_candidates (
+    asset_id    INTEGER PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+    added_at    INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_deletion_candidates_added_at
+    ON deletion_candidates (added_at DESC, asset_id DESC);
+
+PRAGMA user_version = 25;

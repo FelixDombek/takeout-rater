@@ -12,6 +12,7 @@ POST /api/config/open-picker   – open a native OS directory picker (Tkinter)
 from __future__ import annotations
 
 import shutil
+import sqlite3
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
@@ -112,22 +113,35 @@ def library_status(request: Request) -> JSONResponse:
     db_path = request.app.state.db_path
     photos_root = request.app.state.photos_root
     db_schema_version: int | None = None
+    deletion_candidates_count = 0
     if db_path is not None:
         from takeout_rater.db.connection import open_db
+        from takeout_rater.db.queries import count_deletion_candidates
 
         conn = open_db(db_path)
         try:
             db_schema_version = conn.execute("PRAGMA user_version").fetchone()[0]
+            try:
+                deletion_candidates_count = count_deletion_candidates(conn)
+            except sqlite3.OperationalError:
+                deletion_candidates_count = 0
         finally:
             conn.close()
     elif request.app.state.db_conn is not None:
+        from takeout_rater.db.queries import count_deletion_candidates
+
         # Fallback for in-memory databases (used in tests).
         db_schema_version = request.app.state.db_conn.execute("PRAGMA user_version").fetchone()[0]
+        try:
+            deletion_candidates_count = count_deletion_candidates(request.app.state.db_conn)
+        except sqlite3.OperationalError:
+            deletion_candidates_count = 0
     return JSONResponse(
         {
             "photos_root": str(photos_root) if photos_root else None,
             "db_schema_version": db_schema_version,
             "db_scan_version": CURRENT_INDEXER_VERSION,
+            "deletion_candidates_count": deletion_candidates_count,
         }
     )
 

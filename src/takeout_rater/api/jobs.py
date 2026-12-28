@@ -70,6 +70,7 @@ _JOB_TYPES = (
     "trips",
     "smart_albums",
     "embedding_map",
+    "delete",
 )
 
 
@@ -3242,5 +3243,127 @@ def cancel_smart_albums_job(request: Request) -> JSONResponse:
     p = _get_jobs(request.app).get("smart_albums")
     if p is None or not p.running:
         raise HTTPException(status_code=404, detail="No album suggestion job is running.")
+    p.cancel_event.set()
+    return JSONResponse({"status": "cancelling"})
+
+
+# ---------------------------------------------------------------------------
+# POST /api/jobs/delete/start  ·  POST /api/jobs/delete/cancel
+# ---------------------------------------------------------------------------
+
+
+class _DeleteStartBody(BaseModel):
+    physical: bool = False
+
+
+@router.post("/api/jobs/delete/start")
+def start_delete_job(
+    request: Request,
+    body: _DeleteStartBody | None = None,
+) -> JSONResponse:
+    """Delete all queued deletion candidates from the DB (and optionally Trash files).
+
+    When ``body.physical`` is ``True``, original photo files, duplicate alias
+    copies, and sidecar JSONs are moved to the OS Recycle Bin / Trash via
+    ``send2trash`` before removing their database records.  When ``False``
+    (default), only database rows and cached thumbnails are removed.
+
+    Returns ``409`` if a delete job is already running.
+    """
+    _require_db(request)
+    jobs = _get_jobs(request.app)
+
+    existing = jobs.get("delete")
+    if existing is not None and existing.running:
+        raise HTTPException(status_code=409, detail="A deletion job is already running.")
+
+    physical = bool(body.physical) if body is not None else False
+    if physical:
+        _require_photos_root(request)
+
+    progress = JobProgress(job_type="delete", running=True, message="Starting deletion…")
+    jobs["delete"] = progress
+    trash_fn = getattr(request.app.state, "delete_trash_fn", None)  # injectable for tests
+
+    def _worker() -> None:
+        from takeout_rater.api.search import invalidate_search_indexes
+        from takeout_rater.db.queries import list_deletion_candidates
+        from takeout_rater.indexing.prune import delete_assets
+
+        worker_conn = _open_worker_conn(request.app)
+        try:
+            candidates = list_deletion_candidates(worker_conn)
+            asset_ids = [int(c["asset_id"]) for c in candidates]
+            total = len(asset_ids)
+            progress.total = total
+            if total == 0:
+                progress.message = "Deletion queue is empty."
+                progress.running = False
+                progress.done = True
+                return
+
+            photos_root = _configured_photos_root(request.app)
+            thumbs_dir = _configured_thumbs_dir(request.app)
+            action_verb = "Trashing & deleting" if physical else "Deleting from database"
+            progress.message = f"{action_verb} {total} photo(s)…"
+
+            def _cb(done_n: int, tot: int, relpath: str) -> None:
+                progress.processed = done_n
+                progress.total = tot
+                progress.current_item = relpath
+                progress.message = f"{action_verb}… {done_n}\u202f/\u202f{tot}"
+
+            res = delete_assets(
+                worker_conn,
+                asset_ids,
+                thumbs_dir,
+                photos_root=photos_root,
+                physical=physical,
+                trash_fn=trash_fn,
+                on_progress=_cb,
+                cancel_check=progress.cancel_event.is_set,
+            )
+
+            parts = [f"Deleted {res.assets_deleted} photo(s) from database"]
+            if physical:
+                parts.append(f"moved {res.files_trashed} file(s) to Recycle Bin / Trash")
+            if res.failed_assets:
+                parts.append(f"{res.failed_assets} failed (kept in queue)")
+            if res.cancelled:
+                progress.message = f"Deletion cancelled — {'; '.join(parts)}."
+            else:
+                progress.message = f"Deletion complete — {'; '.join(parts)}."
+            if res.errors:
+                progress.diagnostics = {
+                    "assets_deleted": res.assets_deleted,
+                    "files_trashed": res.files_trashed,
+                    "failed_assets": res.failed_assets,
+                    "errors": res.errors[:20],
+                }
+            progress.current_item = ""
+            progress.running = False
+            progress.done = True
+        except Exception as exc:  # noqa: BLE001
+            _log.exception("Deletion job failed")
+            progress.error = str(exc)
+            progress.message = f"Error: {exc}"
+            progress.current_item = ""
+            progress.running = False
+            progress.done = True
+        finally:
+            worker_conn.close()
+            _invalidate_clip_caches(request.app.state)
+            invalidate_search_indexes(request.app.state)
+
+    threading.Thread(target=_worker, daemon=True, name="takeout-rater-delete").start()
+    return JSONResponse({"status": "started"})
+
+
+@router.post("/api/jobs/delete/cancel")
+def cancel_delete_job(request: Request) -> JSONResponse:
+    """Request cancellation of a running deletion job."""
+    p = _get_jobs(request.app).get("delete")
+    if p is None or not p.running:
+        raise HTTPException(status_code=404, detail="No deletion job is running.")
     p.cancel_event.set()
     return JSONResponse({"status": "cancelling"})

@@ -24,9 +24,11 @@
   {% block head %}{% endblock %}
   <link rel="stylesheet" href="{{ static_url('sidebar.css') }}">
   <link rel="stylesheet" href="{{ static_url('jobs-shared.css') }}">
+  <link rel="stylesheet" href="{{ static_url('selection-mode.css') }}">
   <script src="{{ static_url('jobs-shared.js') }}"></script>
   <script src="{{ static_url('exclude-folder.js') }}"></script>
   <script src="{{ static_url('face-overlay.js') }}"></script>
+  <script src="{{ static_url('selection-mode.js') }}"></script>
 </head>
 <body>
   <div id="error-toast" role="alert" onclick="this.classList.remove('visible')"></div>
@@ -39,17 +41,33 @@
     <a href="/moods">🎭 Moods</a>
     <a href="/clusterings">🫧 Clustering</a>
     <a href="/faces">🙂 Faces</a>
-    <a href="/clip">🧠 Semantics</a>
+    <a href="/clip">🫟 Semantics</a>
     <a href="/scoring">⭐ Scoring</a>
-    <a href="/jobs">⚙️ Jobs</a>
+    <a href="/jobs">⚙️ Jobs<span id="nav-delete-pill" class="nav-delete-pill" style="display:none;" title="Photos queued for deletion"></span></a>
     <span id="lib-status" class="muted">local photo library</span>
     <a href="/setup" class="nav-setup" title="Change Takeout folder">📁 Setup</a>
   </header>
   <script>
+    window.updateDeletionCandidatesBadge = function (count) {
+      var pill = document.getElementById('nav-delete-pill');
+      if (!pill) return;
+      var n = parseInt(count, 10) || 0;
+      if (n > 0) {
+        pill.textContent = String(n);
+        pill.title = n + ' photo' + (n === 1 ? '' : 's') + ' queued for deletion';
+        pill.style.display = '';
+      } else {
+        pill.textContent = '';
+        pill.style.display = 'none';
+      }
+    };
     (function () {
       fetch('/api/library/status')
         .then(function (r) { return r.json(); })
         .then(function (d) {
+          if (typeof d.deletion_candidates_count === 'number') {
+            window.updateDeletionCandidatesBadge(d.deletion_candidates_count);
+          }
           var el = document.getElementById('lib-status');
           if (!el) return;
           if (!d.photos_root) {
