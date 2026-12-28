@@ -1543,3 +1543,66 @@ def test_rescan_skips_thumbnail_decompression_bomb_without_aborting(
     row = check_conn.execute("SELECT indexer_version FROM assets WHERE id = ?", (aid,)).fetchone()
     check_conn.close()
     assert row is not None and row[0] == CURRENT_INDEXER_VERSION
+
+
+def test_rescan_keeps_failed_siglip2_batch_eligible_for_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Failed SigLIP 2 batch during rescan must remain eligible for missing_only rescan."""
+    import time  # noqa: E402
+
+    from PIL import Image  # noqa: E402
+
+    from takeout_rater.db.connection import open_library_db  # noqa: E402
+    from takeout_rater.db.queries import (  # noqa: E402
+        CURRENT_INDEXER_VERSION,
+        list_asset_ids_needing_rescan,
+        upsert_asset,
+    )
+
+    album_dir = tmp_path / "Album"
+    album_dir.mkdir()
+    path = album_dir / "photo.jpg"
+    Image.new("RGB", (64, 64), color=(10, 20, 30)).save(path, "JPEG")
+    conn = open_library_db(tmp_path)
+    aid = upsert_asset(
+        conn,
+        {
+            "relpath": "Album/photo.jpg",
+            "filename": "photo.jpg",
+            "ext": ".jpg",
+            "mime": "image/jpeg",
+            "size_bytes": path.stat().st_size,
+        },
+    )
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setattr(
+        "takeout_rater.scoring.scorers.clip_backbone.get_clip_model",
+        lambda: (_ for _ in ()).throw(ImportError("clip unavailable in test")),
+    )
+    monkeypatch.setattr(
+        "takeout_rater.scoring.scorers.siglip2_backbone.is_available",
+        lambda: True,
+    )
+    monkeypatch.setattr(
+        "takeout_rater.scoring.scorers.siglip2_backbone.encode_siglip2_uint8_batch",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("CUDA OOM")),
+    )
+    app = create_app(tmp_path, open_library_db(tmp_path), db_root=tmp_path)
+    client = TestClient(app, follow_redirects=False)
+
+    assert client.post("/api/jobs/rescan/start", json={"mode": "missing_only"}).status_code == 200
+    deadline = time.monotonic() + 10
+    while app.state.jobs["rescan"].running and time.monotonic() < deadline:
+        time.sleep(0.05)
+    progress = app.state.jobs["rescan"]
+    assert progress.done and not progress.error
+
+    check_conn = open_library_db(tmp_path)
+    row = check_conn.execute("SELECT indexer_version FROM assets WHERE id = ?", (aid,)).fetchone()
+    needing = [r[0] for r in list_asset_ids_needing_rescan(check_conn, full=False)]
+    check_conn.close()
+    assert row is not None and row[0] < CURRENT_INDEXER_VERSION
+    assert aid in needing

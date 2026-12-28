@@ -1574,10 +1574,21 @@ def start_rescan_job(body: _RescanStartBody, request: Request) -> JSONResponse:
             _siglip2_pending_u8: list[Any] = []
             _SIGLIP2_BATCH_SIZE = 64
 
+            def _mark_siglip2_retry_needed(ids: list[int]) -> None:
+                if not ids:
+                    return
+                placeholders = ",".join("?" * len(ids))
+                worker_conn.execute(
+                    "UPDATE assets SET indexer_version = ?"
+                    f" WHERE id IN ({placeholders}) AND indexer_version = ?",
+                    [CURRENT_INDEXER_VERSION - 1, *ids, CURRENT_INDEXER_VERSION],
+                )
+
             def _flush_siglip2() -> None:
                 nonlocal siglip2_ok
                 if not _siglip2_pending_ids:
                     return
+                batch_ids = list(_siglip2_pending_ids)
                 try:
                     import numpy as np
 
@@ -1593,15 +1604,15 @@ def start_rescan_job(body: _RescanStartBody, request: Request) -> JSONResponse:
                         fp16=_rescan_fp16,
                     )
                     db_rows = [
-                        (aid, embs[j].astype("<f4").tobytes())
-                        for j, aid in enumerate(_siglip2_pending_ids)
+                        (aid, embs[j].astype("<f4").tobytes()) for j, aid in enumerate(batch_ids)
                     ]
                     bulk_upsert_image_embeddings(worker_conn, SIGLIP2_MODEL_KEY, db_rows)
                     siglip2_ok += len(db_rows)
                 except ImportError:
-                    pass
+                    _mark_siglip2_retry_needed(batch_ids)
                 except Exception:  # noqa: BLE001
                     _log.warning("SigLIP 2 batch embedding failed during rescan", exc_info=True)
+                    _mark_siglip2_retry_needed(batch_ids)
                 finally:
                     _siglip2_pending_ids.clear()
                     _siglip2_pending_u8.clear()
@@ -1854,7 +1865,12 @@ def start_rescan_job(body: _RescanStartBody, request: Request) -> JSONResponse:
                 if processed % 100 == 0:
                     worker_conn.commit()
 
-            _flush_siglip2()
+            if progress.cancel_event.is_set():
+                _mark_siglip2_retry_needed(list(_siglip2_pending_ids))
+                _siglip2_pending_ids.clear()
+                _siglip2_pending_u8.clear()
+            else:
+                _flush_siglip2()
             worker_conn.commit()
             progress.processed = processed
             progress.current_item = ""

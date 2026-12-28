@@ -260,6 +260,8 @@ def encode_siglip2_uint8_batch(
         pass
 
     def _run_pt(sub: Any) -> Any:
+        oom = False
+        batch_t: Any = None
         try:
             batch_t = normalize_siglip2_uint8_batch(sub, device, dtype)
             with torch.inference_mode():
@@ -269,10 +271,17 @@ def encode_siglip2_uint8_batch(
         except RuntimeError as exc:
             if len(sub) <= 1 or "out of memory" not in str(exc).lower():
                 raise
+            oom = True
+        finally:
+            del batch_t
+        if oom:
+            # Run outside the except block after dropping batch_t so traceback
+            # frames and failed inputs release CUDA allocations before retrying.
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
             mid = len(sub) // 2
             return np.concatenate([_run_pt(sub[:mid]), _run_pt(sub[mid:])], axis=0)
+        raise AssertionError("unreachable")
 
     return _run_pt(batch_uint8)
 
