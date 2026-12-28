@@ -15,6 +15,7 @@ Usage::
 from __future__ import annotations
 
 import functools
+import gc
 import logging
 import threading
 from typing import Any
@@ -33,6 +34,55 @@ _preprocess: Any = None
 _tokenizer: Any = None
 _device: Any = None
 _trt_sessions: dict[tuple[int, bool], tuple[Any, Any]] = {}
+
+
+def preprocess_siglip2_uint8(img: Any) -> Any:
+    """Resize a PIL image to ``(256, 256, 3)`` ``uint8`` matching SigLIP 2's preprocess.
+
+    Matches ``open_clip``'s ``ViT-SO400M-16-SigLIP2-256`` (``webli``) config:
+    squash-resize to 256×256 with PIL bicubic resampling (no center-crop).
+    Normalisation ``x / 127.5 - 1.0`` (mean=0.5, std=0.5) is applied on the
+    target device by :func:`normalize_siglip2_uint8_batch`, keeping host→GPU
+    transfers 4× smaller than float32.
+    """
+    import numpy as np
+    from PIL import Image
+
+    rgb = img if getattr(img, "mode", None) == "RGB" else img.convert("RGB")
+    resized = rgb.resize(
+        (SIGLIP2_IMAGE_SIZE, SIGLIP2_IMAGE_SIZE),
+        resample=Image.Resampling.BICUBIC,
+    )
+    return np.array(resized, dtype=np.uint8)
+
+
+def preprocess_siglip2_fast(img: Any) -> Any:
+    """Preprocess a single PIL image to a ``(3, 256, 256)`` float32 tensor in ``[-1, 1]``."""
+    import torch
+
+    arr = preprocess_siglip2_uint8(img)
+    tensor = torch.from_numpy(arr).permute(2, 0, 1).float()
+    return tensor.div_(127.5).sub_(1.0)
+
+
+def normalize_siglip2_uint8_batch(batch_uint8: Any, device: Any, dtype: Any) -> Any:
+    """Transfer an ``(N, 256, 256, 3)`` ``uint8`` array to *device* and normalise on-device.
+
+    Returns a contiguous ``(N, 3, 256, 256)`` tensor of *dtype* in ``[-1, 1]``.
+    """
+    import torch
+
+    tensor = batch_uint8 if isinstance(batch_uint8, torch.Tensor) else torch.from_numpy(batch_uint8)
+    is_cuda = getattr(device, "type", str(device)) == "cuda"
+    if is_cuda and tensor.device.type == "cpu":
+        tensor = tensor.pin_memory().to(device, non_blocking=True)
+    else:
+        tensor = tensor.to(device)
+    x = tensor.permute(0, 3, 1, 2).float()
+    x.div_(127.5).sub_(1.0)
+    if dtype != torch.float32:
+        x = x.to(dtype)
+    return x.contiguous()
 
 
 def get_siglip2_model() -> tuple[Any, Any, Any, Any]:
@@ -69,13 +119,18 @@ def get_siglip2_model() -> tuple[Any, Any, Any, Any]:
     return _model, _preprocess, _tokenizer, _device
 
 
-def get_siglip2_trt_session(max_batch_size: int = 64) -> tuple[Any, Any] | None:
+def get_siglip2_trt_session(
+    max_batch_size: int = 64,
+    *,
+    fp16: bool | None = None,
+) -> tuple[Any, Any] | None:
     """Return ``(ort_session, preprocess)`` for TensorRT FP16 SigLIP 2 image encoding.
 
     Exports the SigLIP 2 vision tower to ONNX once under
     ``~/.takeout_rater/cache/onnxruntime-siglip2`` and builds/caches a TensorRT
-    FP16 engine for batch sizes ``1..max_batch_size``.  Returns ``None`` when
-    TensorRT is unavailable or disabled.
+    engine for batch sizes ``1..max_batch_size``.  Never loads the 4.5 GB
+    PyTorch vision+text checkpoint onto CUDA, keeping VRAM lean.  Returns
+    ``None`` when TensorRT is unavailable or disabled.
     """
     from takeout_rater.config import get_model_cache_dir
     from takeout_rater.scoring.scorers.trt_utils import (
@@ -89,14 +144,10 @@ def get_siglip2_trt_session(max_batch_size: int = 64) -> tuple[Any, Any] | None:
         return None
 
     max_bs = max(1, int(max_batch_size))
-    fp16 = use_fp16()
-    cache_key = (max_bs, fp16)
+    use_half = use_fp16() if fp16 is None else fp16
+    cache_key = (max_bs, use_half)
     if cache_key in _trt_sessions:
         return _trt_sessions[cache_key]
-
-    # Initialize the shared singleton outside ``_lock`` so we never reacquire
-    # the non-reentrant lock inside ``get_siglip2_model()``.
-    _model_obj, preprocess, _tokenizer_obj, _device_obj = get_siglip2_model()
 
     with _lock:
         if cache_key in _trt_sessions:
@@ -135,6 +186,7 @@ def get_siglip2_trt_session(max_batch_size: int = 64) -> tuple[Any, Any] | None:
                     output_name=SIGLIP2_IMAGE_OUTPUT_NAME,
                 )
                 del cpu_model
+                gc.collect()
             except Exception:  # noqa: BLE001
                 _log.warning(
                     "Could not export SigLIP 2 to ONNX for TensorRT; falling back to PyTorch",
@@ -148,13 +200,90 @@ def get_siglip2_trt_session(max_batch_size: int = 64) -> tuple[Any, Any] | None:
             input_name=SIGLIP2_IMAGE_INPUT_NAME,
             input_shape_chw=(3, SIGLIP2_IMAGE_SIZE, SIGLIP2_IMAGE_SIZE),
             max_batch_size=max_bs,
-            fp16=fp16,
+            fp16=use_half,
         )
         if session_info is None:
             return None
         session, _active = session_info
-        _trt_sessions[cache_key] = (session, preprocess)
+        _trt_sessions[cache_key] = (session, preprocess_siglip2_fast)
         return _trt_sessions[cache_key]
+
+
+def encode_siglip2_uint8_batch(
+    batch_uint8: Any,
+    *,
+    max_batch_size: int = 64,
+    accelerator: str | None = None,
+    fp16: bool | None = None,
+) -> Any:
+    """Encode an ``(N, 256, 256, 3)`` ``uint8`` batch to L2-normalised float32 embeddings.
+
+    Uses the standalone TensorRT engine when enabled (without loading PyTorch
+    weights into GPU VRAM), falling back to PyTorch CUDA/CPU with automatic
+    sub-batch halving on CUDA OOM.
+    """
+    import numpy as np
+    import torch
+
+    n = len(batch_uint8)
+    if n == 0:
+        return np.empty((0, SIGLIP2_EMBEDDING_DIM), dtype=np.float32)
+
+    allow_trt = accelerator not in {"torch", "cuda", "cpu"}
+    if allow_trt:
+        from takeout_rater.scoring.scorers.trt_utils import run_trt_session
+
+        trt_bundle = get_siglip2_trt_session(
+            max_batch_size=max(max_batch_size, n),
+            fp16=fp16,
+        )
+        if trt_bundle is not None:
+            session, _preprocess = trt_bundle
+            target_dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            batch_t = normalize_siglip2_uint8_batch(batch_uint8, target_dev, torch.float32)
+            out = np.asarray(
+                run_trt_session(
+                    session, SIGLIP2_IMAGE_INPUT_NAME, SIGLIP2_IMAGE_OUTPUT_NAME, batch_t
+                ),
+                dtype=np.float32,
+            )
+            norms = np.linalg.norm(out, axis=-1, keepdims=True)
+            return out / np.maximum(norms, 1e-12)
+
+    model, _preprocess, _tokenizer, device = get_siglip2_model()
+    try:
+        dtype = next(model.parameters()).dtype
+    except (StopIteration, AttributeError):
+        dtype = torch.float32
+    if fp16 is False and getattr(device, "type", str(device)) == "cuda":
+        # Respect explicit FP32 override if caller asked for it
+        pass
+
+    def _run_pt(sub: Any) -> Any:
+        oom = False
+        batch_t: Any = None
+        try:
+            batch_t = normalize_siglip2_uint8_batch(sub, device, dtype)
+            with torch.inference_mode():
+                feats = model.encode_image(batch_t).float()
+                feats = feats / feats.norm(dim=-1, keepdim=True).clamp(min=1e-12)
+            return feats.cpu().numpy()
+        except RuntimeError as exc:
+            if len(sub) <= 1 or "out of memory" not in str(exc).lower():
+                raise
+            oom = True
+        finally:
+            del batch_t
+        if oom:
+            # Run outside the except block after dropping batch_t so traceback
+            # frames and failed inputs release CUDA allocations before retrying.
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            mid = len(sub) // 2
+            return np.concatenate([_run_pt(sub[:mid]), _run_pt(sub[mid:])], axis=0)
+        raise AssertionError("unreachable")
+
+    return _run_pt(batch_uint8)
 
 
 def clear_siglip2_trt_sessions() -> None:

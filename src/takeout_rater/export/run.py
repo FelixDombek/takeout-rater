@@ -98,6 +98,7 @@ def export_picks(
     folder_mode: str = "flat",
     categories: Sequence[Category] | None = None,
     min_confidence: float = DEFAULT_MIN_CONFIDENCE,
+    category_backbone: str = "auto",
     on_copied: Callable[[int, str], None] | None = None,
 ) -> ExportResult:
     """Copy the picked assets into *export_dir*, sorted into folders by *folder_mode*.
@@ -115,6 +116,7 @@ def export_picks(
         folder_mode,
         categories=categories,
         min_confidence=min_confidence,
+        category_backbone=category_backbone,
     )
     result = ExportResult()
     result.removed = _remove_previous_export(export_dir)

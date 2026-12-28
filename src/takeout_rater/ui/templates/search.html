@@ -167,18 +167,6 @@
     font-size: 0.875rem;
     color: #24406f;
   }
-  .backbone-card p { margin: 0 0 0.6rem; }
-  .backbone-card .actions { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; }
-  .embed-progress {
-    flex: 1;
-    min-width: 180px;
-    height: 8px;
-    background: #d6e2fa;
-    border-radius: 4px;
-    overflow: hidden;
-  }
-  .embed-progress > div { height: 100%; width: 0; background: #1a5cdb; transition: width 0.3s; }
-  .embed-msg { font-size: 0.8rem; color: #4a5f86; }
 
   /* Highlight active card when lightbox is open */
   .card.card--active { box-shadow: 0 0 0 3px #7ec8e3, 0 4px 10px rgba(0,0,0,.2); }
@@ -188,7 +176,7 @@
 
 {% block content %}
 <div class="search-page">
-  <h1>🔍 Search</h1>
+  <h1>🔎 Search</h1>
   <p class="subtitle">
     Search your photos by describing what you're looking for (matched against image
     content with SigLIP 2 when computed, or CLIP), or by words that appear in them,
@@ -243,13 +231,7 @@
   </details>
 
   <div id="backbone-card" class="backbone-card visual-only" style="display:none">
-    <p id="backbone-card-text"></p>
-    <div class="actions">
-      <button type="button" id="btn-siglip-compute" class="btn btn-primary">Compute SigLIP 2 embeddings</button>
-      <button type="button" id="btn-siglip-cancel" class="btn" style="display:none">Cancel</button>
-      <div class="embed-progress" id="embed-progress" style="display:none"><div></div></div>
-      <span class="embed-msg" id="embed-msg"></span>
-    </div>
+    <p id="backbone-card-text" style="margin:0"></p>
   </div>
 
   <div class="search-bar">
@@ -293,15 +275,9 @@
   var modelSel = document.getElementById('search-model');
   var card = document.getElementById('backbone-card');
   var cardText = document.getElementById('backbone-card-text');
-  var btnCompute = document.getElementById('btn-siglip-compute');
-  var btnCancel = document.getElementById('btn-siglip-cancel');
-  var progEl = document.getElementById('embed-progress');
-  var progBar = progEl.firstElementChild;
-  var embedMsg = document.getElementById('embed-msg');
   var SIGLIP_KEY = 'siglip2-so400m-16-256';
   var backboneLabels = {};
   var backbonesLoaded = false;
-  var pollTimer = null;
 
   function fmt(n) { return Number(n).toLocaleString(); }
 
@@ -337,22 +313,16 @@
         var missing = Math.max(0, data.total_assets - sig.count);
         if (!sig.available && searchMode !== 'text') {
           card.style.display = '';
-          cardText.textContent = 'SigLIP 2 search needs open-clip-torch 2.31 or newer. ' +
+          cardText.textContent = 'SigLIP 2 embeddings need open-clip-torch 2.31 or newer. ' +
             'Update the environment (run.bat reinstalls dependencies) to enable it.';
-          btnCompute.style.display = 'none';
         } else if (searchMode === 'text') {
           card.style.display = 'none';
-        } else if (missing > 0 || pollTimer) {
+        } else if (missing > 0) {
           card.style.display = '';
-          cardText.textContent = sig.description + ' ' + fmt(sig.count) + ' of ' +
-            fmt(data.total_assets) + ' photos have SigLIP 2 embeddings.' +
-            (data.auto !== SIGLIP_KEY && sig.count > 0
-              ? ' Auto switches to SigLIP 2 once it covers ' +
-                Math.round(100 * data.auto_min_coverage) + '% of your photos.'
-              : '');
-          btnCompute.textContent = sig.count > 0
-            ? 'Embed remaining ' + fmt(missing) + ' photos'
-            : 'Compute SigLIP 2 embeddings';
+          cardText.innerHTML = fmt(sig.count) + ' of ' + fmt(data.total_assets) +
+            ' photos have SigLIP 2 embeddings (computed automatically during indexing and rescan). ' +
+            'Run <strong>Rescan</strong> on the <a href="/jobs">Jobs page</a> to compute the remaining ' +
+            fmt(missing) + ' photo' + (missing === 1 ? '' : 's') + '.';
         } else {
           card.style.display = 'none';
         }
@@ -368,65 +338,12 @@
     doSearch(currentQuery, 1);
   }
 
-  function setRunning(running) {
-    btnCompute.disabled = running;
-    btnCancel.style.display = running ? '' : 'none';
-    progEl.style.display = running ? '' : 'none';
-  }
-
-  function pollEmbed() {
-    fetch('/api/jobs/status?job_type=embed')
-      .then(function(r) { return r.json(); })
-      .then(function(st) {
-        var isSiglip = st.diagnostics && st.diagnostics.model === SIGLIP_KEY;
-        if (st.running && isSiglip) {
-          setRunning(true);
-          card.style.display = '';
-          var pct = st.total ? Math.round(100 * st.processed / st.total) : 0;
-          progBar.style.width = pct + '%';
-          embedMsg.textContent = st.message;
-          pollTimer = setTimeout(pollEmbed, 2000);
-          return;
-        }
-        var wasPolling = pollTimer !== null;
-        pollTimer = null;
-        setRunning(false);
-        if (isSiglip && st.done) embedMsg.textContent = st.error ? ('✗ ' + st.error) : st.message;
-        if (wasPolling) {
-          loadBackbones().then(restartSearch);
-        }
-      })
-      .catch(function() { pollTimer = null; setRunning(false); });
-  }
-
-  btnCompute.addEventListener('click', function() {
-    btnCompute.disabled = true;
-    embedMsg.textContent = 'Starting… (first run downloads the model, about 4.5 GB)';
-    fetch('/api/jobs/embed/start', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: SIGLIP_KEY }),
-    })
-      .then(function(r) {
-        if (!r.ok) return r.json().then(function(d) { throw new Error(d.detail || 'Failed to start'); });
-        pollTimer = setTimeout(pollEmbed, 500);
-        setRunning(true);
-      })
-      .catch(function(err) { btnCompute.disabled = false; embedMsg.textContent = '✗ ' + err.message; });
-  });
-
-  btnCancel.addEventListener('click', function() {
-    fetch('/api/jobs/embed/cancel', { method: 'POST' });
-    embedMsg.textContent = 'Cancelling…';
-  });
-
   modelSel.addEventListener('change', function() {
     try { localStorage.setItem('search-model', modelSel.value); } catch (e) { /* ignore */ }
     restartSearch();
   });
 
   loadBackbones();
-  pollEmbed();
 
   var MODES = {
     visual: {

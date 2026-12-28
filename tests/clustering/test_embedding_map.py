@@ -284,3 +284,53 @@ class TestEmbeddingMapEndpoint:
             time.sleep(0.01)
         assert not job.running
         assert app.state.clip_embedding_map is None
+
+    def test_siglip2_embedding_map_build_and_dim_inference(
+        self, client_with_db: TestClient, tmp_path: Path
+    ) -> None:
+        import numpy as np
+
+        from takeout_rater.clustering.embedding_map import build_embedding_map
+        from takeout_rater.db.connection import open_library_db
+        from takeout_rater.db.queries import bulk_upsert_image_embeddings, upsert_asset
+        from takeout_rater.embeddings.search_backbones import SIGLIP2_MODEL_KEY
+
+        rng = np.random.default_rng(7)
+        rows = []
+        db_rows = []
+        conn = open_library_db(tmp_path)
+        try:
+            for i in range(6):
+                aid = upsert_asset(
+                    conn,
+                    {
+                        "relpath": f"Photos/s2_{i}.jpg",
+                        "filename": f"s2_{i}.jpg",
+                        "ext": ".jpg",
+                        "size_bytes": 100,
+                        "sha256": f"{i:064x}",
+                    },
+                )
+                vec = rng.standard_normal(1152).astype("<f4")
+                vec /= np.linalg.norm(vec)
+                blob = vec.tobytes()
+                rows.append((aid, blob, f"Photos/s2_{i}.jpg"))
+                db_rows.append((aid, blob))
+            bulk_upsert_image_embeddings(conn, SIGLIP2_MODEL_KEY, db_rows)
+        finally:
+            conn.close()
+
+        direct = build_embedding_map(rows, clustering_method="kmeans", max_clusters=2)
+        assert direct["total"] == 6
+        assert len(direct["points"]) == 6
+
+        resp = client_with_db.post(
+            "/api/clip/embedding-map/build",
+            json={"clustering_method": "kmeans", "max_clusters": 2, "embedding_model": "siglip2"},
+        )
+        assert resp.status_code == 202
+        state = _wait_until_idle(client_with_db)
+        assert state["error"] is None
+        data = client_with_db.get("/api/clip/embedding-map").json()
+        assert data["total"] == 6
+        assert data["embedding_model"] == "siglip2"

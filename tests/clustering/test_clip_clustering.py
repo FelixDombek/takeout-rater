@@ -569,3 +569,157 @@ def test_build_clip_single_linkage_mode() -> None:
 
     # Single-linkage should produce at least as large (or equal) clusters
     assert n_sl >= n_cl
+
+
+# ---------------------------------------------------------------------------
+# SigLIP 2 embedding clustering
+# ---------------------------------------------------------------------------
+
+
+def _make_siglip2_embedding(seed: int, dim: int = 1152) -> bytes:
+    rng = np.random.RandomState(seed)
+    vec = rng.randn(dim).astype(np.float32)
+    vec /= np.linalg.norm(vec)
+    return vec.tobytes()
+
+
+def test_build_siglip2_clusters_empty_db() -> None:
+    from takeout_rater.clustering.clip_builder import build_siglip2_clusters
+
+    conn = _open_in_memory()
+    assert build_siglip2_clusters(conn) == (0, 0)
+
+
+def test_build_siglip2_clusters_groups_similar_and_stores_method() -> None:
+    from takeout_rater.clustering.clip_builder import build_siglip2_clusters
+    from takeout_rater.db.queries import bulk_upsert_image_embeddings, list_clustering_runs
+    from takeout_rater.embeddings.search_backbones import SIGLIP2_MODEL_KEY
+
+    conn = _open_in_memory()
+    a1 = upsert_asset(
+        conn,
+        {
+            "relpath": "p/a1.jpg",
+            "filename": "a1.jpg",
+            "ext": ".jpg",
+            "size_bytes": 100,
+            "mime": "image/jpeg",
+            "indexed_at": 1000,
+        },
+    )
+    a2 = upsert_asset(
+        conn,
+        {
+            "relpath": "p/a2.jpg",
+            "filename": "a2.jpg",
+            "ext": ".jpg",
+            "size_bytes": 100,
+            "mime": "image/jpeg",
+            "indexed_at": 1000,
+        },
+    )
+    a3 = upsert_asset(
+        conn,
+        {
+            "relpath": "p/a3.jpg",
+            "filename": "a3.jpg",
+            "ext": ".jpg",
+            "size_bytes": 100,
+            "mime": "image/jpeg",
+            "indexed_at": 1000,
+        },
+    )
+    emb_same = _make_siglip2_embedding(42)
+    emb_diff = _make_siglip2_embedding(999)
+    bulk_upsert_image_embeddings(
+        conn,
+        SIGLIP2_MODEL_KEY,
+        [(a1, emb_same), (a2, emb_same), (a3, emb_diff)],
+    )
+
+    n_clusters, n_skipped = build_siglip2_clusters(conn, metric="cosine", threshold=0.85)
+    assert (n_clusters, n_skipped) == (1, 0)
+
+    runs = list_clustering_runs(conn)
+    assert len(runs) == 1
+    assert runs[0]["method"] == "siglip2_embedding"
+    info = get_cluster_info(conn, 1)
+    assert info is not None
+    assert info["method"] == "siglip2_embedding"
+    assert abs(info["diameter"]) < 1e-4
+
+    members = get_cluster_members(conn, 1)
+    assert {a.id for a, _d, _r in members} == {a1, a2}
+
+
+def test_siglip2_cluster_job_api_and_ui_rendering(tmp_path: Path) -> None:
+    import threading
+
+    from fastapi.testclient import TestClient
+
+    import takeout_rater.api.jobs as jobs_mod
+    from takeout_rater.db.connection import open_library_db
+    from takeout_rater.db.queries import bulk_upsert_image_embeddings
+    from takeout_rater.embeddings.search_backbones import SIGLIP2_MODEL_KEY
+    from takeout_rater.ui.app import create_app
+
+    photos_dir = tmp_path / "photos"
+    photos_dir.mkdir()
+    db_root = tmp_path / "state"
+    conn = open_library_db(db_root)
+    ids = [
+        upsert_asset(
+            conn,
+            {
+                "relpath": f"p/img{i}.jpg",
+                "filename": f"img{i}.jpg",
+                "ext": ".jpg",
+                "size_bytes": 100,
+                "mime": "image/jpeg",
+                "indexed_at": 1000,
+            },
+        )
+        for i in range(2)
+    ]
+    emb = _make_siglip2_embedding(7)
+    bulk_upsert_image_embeddings(conn, SIGLIP2_MODEL_KEY, [(aid, emb) for aid in ids])
+    conn.commit()
+
+    app = create_app(photos_dir, conn, db_root=db_root)
+    client = TestClient(app, follow_redirects=False)
+
+    # /clusterings UI exposes the SigLIP 2 method tab.
+    page = client.get("/clusterings")
+    assert page.status_code == 200
+    assert 'id="cluster-method-siglip2"' in page.text
+
+    threads: list[threading.Thread] = []
+    orig_thread = threading.Thread
+
+    class _Track(orig_thread):
+        def start(self) -> None:
+            threads.append(self)
+            super().start()
+
+    jobs_mod.threading.Thread = _Track  # type: ignore[assignment]
+    try:
+        resp = client.post(
+            "/api/jobs/cluster/start",
+            json={"method": "siglip2", "clip_metric": "cosine", "clip_threshold": 0.85},
+        )
+        assert resp.status_code == 200
+    finally:
+        jobs_mod.threading.Thread = orig_thread  # type: ignore[assignment]
+
+    threads[0].join(timeout=10)
+    job = app.state.jobs["cluster"]  # type: ignore[union-attr]
+    assert job.error is None and job.done is True
+    assert "SigLIP 2 clustering complete" in job.message
+
+    # Verify list, run detail, and cluster detail pages render SigLIP 2 badges & cosine sim.
+    assert "SigLIP 2" in client.get("/clusterings").text
+    assert "SigLIP 2" in client.get("/clusterings/1").text
+    detail_html = client.get("/clusters/1").text
+    assert "cos-dist" in detail_html
+    assert "sim=" in detail_html
+    conn.close()

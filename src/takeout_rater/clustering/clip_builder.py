@@ -61,10 +61,12 @@ from takeout_rater.db.queries import (
     insert_cluster,
     insert_clustering_run,
     load_all_clip_embeddings,
+    load_embedding_matrix,
     update_clustering_run_n_skipped,
 )
 
 _METHOD = "clip_embedding"
+_SIGLIP2_METHOD = "siglip2_embedding"
 _DIM = 768
 _BATCH = 512  # rows processed at once in the pairwise similarity pass
 
@@ -268,11 +270,14 @@ def _compute_diameter_clip(
 # ---------------------------------------------------------------------------
 
 
-def build_clip_clusters(
+def _build_embedding_clusters(
     conn: sqlite3.Connection,
     *,
-    metric: str = "cosine",
-    threshold: float = 0.90,
+    valid_ids: list[int],
+    emb_matrix: Any,
+    method: str,
+    metric: str,
+    threshold: float,
     min_cluster_size: int = 2,
     max_cluster_size: int | None = None,
     single_linkage: bool = False,
@@ -280,75 +285,16 @@ def build_clip_clusters(
     on_post_progress: Callable[[int, int], None] | None = None,
     on_save_progress: Callable[[int, int], None] | None = None,
 ) -> tuple[int, int]:
-    """Build CLIP-embedding clusters and persist them to the DB.
-
-    Each call creates a new clustering run.  Existing runs are left
-    untouched (runs are independent and accumulate over time).
-
-    Args:
-        conn: Open library database connection.
-        metric: Distance metric — one of:
-
-            * ``"cosine"`` — threshold is the **minimum cosine similarity**
-              in [0, 1].  Two images are similar when
-              ``cosine_similarity >= threshold``.  Default: 0.90.
-            * ``"euclidean"`` — threshold is the **maximum L2 distance**
-              in [0, 2] (for unit vectors).  Default: 0.45.
-            * ``"combined"`` — threshold is the **maximum angular distance**
-              in radians in [0, π].  Default: 0.46 (≈ 26 °).
-
-        threshold: Similarity / distance threshold for the chosen metric.
-        min_cluster_size: Minimum number of members for a group to be
-            stored as a cluster (default 2).
-        max_cluster_size: Maximum number of members allowed in a cluster.
-            Components larger than this are skipped entirely and counted in
-            the returned *n_skipped* value.  ``None`` means no upper limit.
-        single_linkage: When ``True``, skip complete-linkage
-            post-processing.  Two images can be in the same cluster even if
-            they are far apart, as long as a chain of step-by-step similar
-            embeddings connects them.  When ``False`` (default), every pair
-            in a cluster must satisfy the threshold — this is complete-linkage
-            and prevents spurious "chaining" of dissimilar images.
-        on_progress: Optional callback called periodically with
-            ``(processed_so_far, total)`` integers during the pairwise
-            similarity pass.
-        on_post_progress: Optional callback called with
-            ``(processed_components, total_components)`` after each
-            multi-member connected component has been post-processed
-            (complete-linkage splitting).
-        on_save_progress: Optional callback called with
-            ``(saved_so_far, total_to_save)`` after each cluster is written
-            to the database.
-
-    Returns:
-        ``(n_persisted, n_skipped)`` — the number of clusters stored in the
-        DB and the number of components that were skipped (due to
-        *max_cluster_size* or a :class:`MemoryError` during processing).
-
-    Raises:
-        ValueError: When *metric* is not one of the supported values.
-        ImportError: When NumPy is not installed.
-    """
-    if metric not in ("cosine", "euclidean", "combined"):
-        raise ValueError(
-            f"Unsupported metric {metric!r}. Must be 'cosine', 'euclidean', or 'combined'."
-        )
-
+    """Core pairwise clustering over an already-loaded, L2-normalised embedding matrix."""
     import numpy as np
+
+    if not valid_ids:
+        return 0, 0
 
     params: dict[str, float | str | bool] = {"metric": metric, "threshold": threshold}
     if single_linkage:
         params["single_linkage"] = True
     params_json = json.dumps(params, separators=(",", ":"), sort_keys=True)
-
-    # Load all embeddings
-    raw_rows = load_all_clip_embeddings(conn)
-    if not raw_rows:
-        return 0, 0
-
-    valid_ids, emb_matrix = _load_embeddings(raw_rows)
-    if not valid_ids:
-        return 0, 0
 
     n = len(valid_ids)
     aid_to_idx: dict[int, int] = {aid: i for i, aid in enumerate(valid_ids)}
@@ -360,7 +306,7 @@ def build_clip_clusters(
     # Pairwise similarity pass in row batches
     for i_start in range(0, n, _BATCH):
         i_end = min(i_start + _BATCH, n)
-        batch = emb_matrix[i_start:i_end]  # (batch, 768)
+        batch = emb_matrix[i_start:i_end]  # (batch, D)
         # sims[j, bi] = cosine_sim(emb_matrix[j], batch[bi])
         sims_block = emb_matrix @ batch.T  # (n, batch)
 
@@ -415,7 +361,7 @@ def build_clip_clusters(
     if not final_clusters and n_skipped == 0:
         return 0, 0
 
-    run_id = insert_clustering_run(conn, _METHOD, params_json, n_skipped=n_skipped)
+    run_id = insert_clustering_run(conn, method, params_json, n_skipped=n_skipped)
 
     total_to_save = len(final_clusters)
     n_persisted = 0
@@ -428,7 +374,7 @@ def build_clip_clusters(
             n_skipped_save += 1
             continue
 
-        cluster_id = insert_cluster(conn, _METHOD, params_json, diameter=diameter, run_id=run_id)
+        cluster_id = insert_cluster(conn, method, params_json, diameter=diameter, run_id=run_id)
 
         rep_emb = emb_matrix[aid_to_idx[rep_id]]
         rows_to_insert: list[tuple[int, float | None, int]] = []
@@ -447,3 +393,120 @@ def build_clip_clusters(
         update_clustering_run_n_skipped(conn, run_id, n_skipped + n_skipped_save)
 
     return n_persisted, n_skipped + n_skipped_save
+
+
+def build_clip_clusters(
+    conn: sqlite3.Connection,
+    *,
+    metric: str = "cosine",
+    threshold: float = 0.90,
+    min_cluster_size: int = 2,
+    max_cluster_size: int | None = None,
+    single_linkage: bool = False,
+    on_progress: Callable[[int, int], None] | None = None,
+    on_post_progress: Callable[[int, int], None] | None = None,
+    on_save_progress: Callable[[int, int], None] | None = None,
+) -> tuple[int, int]:
+    """Build CLIP-embedding clusters and persist them to the DB.
+
+    Each call creates a new clustering run.  Existing runs are left
+    untouched (runs are independent and accumulate over time).
+
+    Args:
+        conn: Open library database connection.
+        metric: Distance metric — one of ``"cosine"``, ``"euclidean"``, or
+            ``"combined"``.
+        threshold: Similarity / distance threshold for the chosen metric.
+        min_cluster_size: Minimum number of members for a group to be
+            stored as a cluster (default 2).
+        max_cluster_size: Maximum number of members allowed in a cluster.
+        single_linkage: When ``True``, skip complete-linkage post-processing.
+        on_progress: Optional progress callback during pairwise similarity pass.
+        on_post_progress: Optional progress callback during post-processing.
+        on_save_progress: Optional progress callback during DB writes.
+
+    Returns:
+        ``(n_persisted, n_skipped)``.
+    """
+    if metric not in ("cosine", "euclidean", "combined"):
+        raise ValueError(
+            f"Unsupported metric {metric!r}. Must be 'cosine', 'euclidean', or 'combined'."
+        )
+
+    raw_rows = load_all_clip_embeddings(conn)
+    if not raw_rows:
+        return 0, 0
+
+    valid_ids, emb_matrix = _load_embeddings(raw_rows)
+    if not valid_ids:
+        return 0, 0
+
+    return _build_embedding_clusters(
+        conn,
+        valid_ids=valid_ids,
+        emb_matrix=emb_matrix,
+        method=_METHOD,
+        metric=metric,
+        threshold=threshold,
+        min_cluster_size=min_cluster_size,
+        max_cluster_size=max_cluster_size,
+        single_linkage=single_linkage,
+        on_progress=on_progress,
+        on_post_progress=on_post_progress,
+        on_save_progress=on_save_progress,
+    )
+
+
+def build_siglip2_clusters(
+    conn: sqlite3.Connection,
+    *,
+    metric: str = "cosine",
+    threshold: float = 0.85,
+    min_cluster_size: int = 2,
+    max_cluster_size: int | None = None,
+    single_linkage: bool = False,
+    on_progress: Callable[[int, int], None] | None = None,
+    on_post_progress: Callable[[int, int], None] | None = None,
+    on_save_progress: Callable[[int, int], None] | None = None,
+) -> tuple[int, int]:
+    """Build SigLIP 2 embedding clusters from ``image_embeddings`` and persist them.
+
+    Uses the 1152-d SigLIP 2 embeddings stored under :data:`SIGLIP2_MODEL_KEY`.
+    Because SigLIP 2 squashes rather than center-crops, portraits and wide
+    shots retain edge details that OpenAI CLIP crops out.
+    """
+    if metric not in ("cosine", "euclidean", "combined"):
+        raise ValueError(
+            f"Unsupported metric {metric!r}. Must be 'cosine', 'euclidean', or 'combined'."
+        )
+
+    import numpy as np
+
+    from takeout_rater.embeddings.search_backbones import SIGLIP2_MODEL_KEY
+
+    asset_ids, matrix = load_embedding_matrix(conn, SIGLIP2_MODEL_KEY)
+    if len(asset_ids) == 0:
+        return 0, 0
+
+    norms = np.linalg.norm(matrix, axis=1)
+    valid_mask = norms > 1e-9
+    if not bool(np.any(valid_mask)):
+        return 0, 0
+
+    valid_ids = [int(aid) for aid in asset_ids[valid_mask]]
+    emb_matrix = matrix[valid_mask] / norms[valid_mask, None]
+
+    return _build_embedding_clusters(
+        conn,
+        valid_ids=valid_ids,
+        emb_matrix=emb_matrix,
+        method=_SIGLIP2_METHOD,
+        metric=metric,
+        threshold=threshold,
+        min_cluster_size=min_cluster_size,
+        max_cluster_size=max_cluster_size,
+        single_linkage=single_linkage,
+        on_progress=on_progress,
+        on_post_progress=on_post_progress,
+        on_save_progress=on_save_progress,
+    )

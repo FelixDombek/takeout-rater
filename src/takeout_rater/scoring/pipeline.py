@@ -110,11 +110,11 @@ def _score_pairs(
     variant_id: str,
     embeddings: dict[int, bytes] | None = None,
 ) -> tuple[list[dict[str, float]], int]:
-    """Score ``(asset_id, thumb_path)`` pairs, using stored CLIP embeddings when possible.
+    """Score ``(asset_id, thumb_path)`` pairs, using stored embeddings when possible.
 
-    For scorers with :attr:`~BaseScorer.consumes_clip_embeddings`, assets
-    that have a row in ``clip_embeddings`` are scored from that vector (no
-    image decode, no CLIP forward pass); the rest go through
+    For scorers whose :meth:`~BaseScorer.embedding_model_key` is non-``None``,
+    assets with a stored embedding for that model are scored directly from
+    that vector (no image decode, no vision forward pass); the rest go through
     :meth:`~BaseScorer.score_batch` on their thumbnails as before.
 
     Args:
@@ -123,29 +123,32 @@ def _score_pairs(
     Returns:
         ``(score_dicts, n_from_embeddings)`` with one dict per pair, in order.
     """
-    if not scorer.consumes_clip_embeddings:
+    model_key = scorer.embedding_model_key()
+    if model_key is None:
         paths = [p for _, p in pairs]
         return _score_batch_with_context(scorer, paths, scorer_id, variant_id), 0
 
-    from takeout_rater.db.queries import blobs_to_matrix, get_clip_embeddings_for_assets
+    from takeout_rater.db.queries import blobs_to_matrix, get_image_embeddings_for_assets
 
+    dim = scorer.embedding_dim()
+    expected_bytes = dim * 4
     if embeddings is None:
-        embeddings = get_clip_embeddings_for_assets(conn, [aid for aid, _ in pairs])
+        embeddings = get_image_embeddings_for_assets(conn, model_key, [aid for aid, _ in pairs])
     emb_idx = [
-        i for i, (aid, _) in enumerate(pairs) if len(embeddings.get(aid, b"")) == _CLIP_BLOB_BYTES
+        i for i, (aid, _) in enumerate(pairs) if len(embeddings.get(aid, b"")) == expected_bytes
     ]
     img_idx = sorted(set(range(len(pairs))) - set(emb_idx))
     results: list[dict[str, float]] = [{} for _ in pairs]
 
     if emb_idx:
-        matrix = blobs_to_matrix([embeddings[pairs[i][0]] for i in emb_idx], dim=_CLIP_DIM)
+        matrix = blobs_to_matrix([embeddings[pairs[i][0]] for i in emb_idx], dim=dim)
         try:
             emb_scores = scorer.score_clip_embeddings(matrix)
         except ScoringCancelled:
             raise
         except Exception as exc:  # noqa: BLE001
             _logger.error(
-                "Scorer %r (variant %r) failed on %d stored CLIP embedding(s): %s",
+                "Scorer %r (variant %r) failed on %d stored embedding(s): %s",
                 scorer_id,
                 variant_id,
                 len(emb_idx),
@@ -153,7 +156,7 @@ def _score_pairs(
             )
             raise RuntimeError(
                 f"Scorer {scorer_id!r} (variant {variant_id!r}) failed on "
-                f"{len(emb_idx)} stored CLIP embedding(s): {exc}"
+                f"{len(emb_idx)} stored embedding(s): {exc}"
             ) from exc
         for i, score in zip(emb_idx, emb_scores, strict=True):
             results[i] = score
@@ -737,7 +740,7 @@ def run_scorer_group(
     """
     from concurrent.futures import Future, ThreadPoolExecutor
 
-    from takeout_rater.db.queries import get_clip_embeddings_for_assets
+    from takeout_rater.db.queries import get_image_embeddings_for_assets
     from takeout_rater.scoring.shared_decode import shared_images
 
     # Whole-library scorers have no per-image score_batch: run each on its own.
@@ -834,7 +837,8 @@ def run_scorer_group(
     if not union:
         return counts
 
-    any_embedding_scorer = any(s.consumes_clip_embeddings for s in scorers)
+    scorer_emb_keys = [s.embedding_model_key() for s in scorers]
+    any_embedding_scorer = any(k is not None for k in scorer_emb_keys)
     several_gpu_models = sum(1 for s in scorers if s.gpu_memory_estimate_mb(s.variant_id) > 0) > 1
 
     def _release_cuda_cache() -> None:
@@ -845,7 +849,9 @@ def run_scorer_group(
 
     def _plan(
         batch_ids: list[int], pool: ThreadPoolExecutor
-    ) -> tuple[list[list[tuple[int, Path]]], dict[int, bytes], dict[str, Future[Any]], int]:
+    ) -> tuple[
+        list[list[tuple[int, Path]]], dict[str, dict[int, bytes]], dict[str, Future[Any]], int
+    ]:
         exists_start = time.perf_counter()
         thumbs: dict[int, Path] = {}
         for aid in batch_ids:
@@ -858,36 +864,44 @@ def run_scorer_group(
             [(aid, thumbs[aid]) for aid in batch_ids if aid in thumbs and aid in target]
             for target in targets
         ]
-        embeddings: dict[int, bytes] = {}
+        embeddings_by_model: dict[str, dict[int, bytes]] = {}
         if any_embedding_scorer:
-            wanted = sorted(
-                {
-                    aid
-                    for s, pairs in zip(scorers, per_scorer, strict=True)
-                    if s.consumes_clip_embeddings
-                    for aid, _ in pairs
-                }
-            )
-            embeddings = get_clip_embeddings_for_assets(conn, wanted)
+            wanted_by_model: dict[str, set[int]] = {}
+            for mkey, pairs in zip(scorer_emb_keys, per_scorer, strict=True):
+                if mkey is not None:
+                    wanted_by_model.setdefault(mkey, set()).update(aid for aid, _ in pairs)
+            for mkey, wanted in wanted_by_model.items():
+                if wanted:
+                    embeddings_by_model[mkey] = get_image_embeddings_for_assets(
+                        conn, mkey, sorted(wanted)
+                    )
         to_decode: dict[str, Path] = {}
-        for s, pairs in zip(scorers, per_scorer, strict=True):
+        for s, mkey, pairs in zip(scorers, scorer_emb_keys, per_scorer, strict=True):
             if not s.uses_shared_decode:
                 continue
+            expected_bytes = s.embedding_dim() * 4
+            model_embs = embeddings_by_model.get(mkey, {}) if mkey is not None else {}
             for aid, path in pairs:
-                if s.consumes_clip_embeddings and len(embeddings.get(aid, b"")) == _CLIP_BLOB_BYTES:
+                if mkey is not None and len(model_embs.get(aid, b"")) == expected_bytes:
                     continue
                 to_decode[str(path)] = path
         futures = {
             key: pool.submit(_decode_or_none, path, cancel_check) for key, path in to_decode.items()
         }
-        return per_scorer, embeddings, futures, len(thumbs)
+        return per_scorer, embeddings_by_model, futures, len(thumbs)
 
     batches = [union[i : i + batch_size] for i in range(0, total, batch_size)]
     processed = 0
     cancelled = False
     pool = ThreadPoolExecutor(max_workers=_decode_workers(), thread_name_prefix="score-decode")
     planned: (
-        tuple[list[list[tuple[int, Path]]], dict[int, bytes], dict[str, Future[Any]], int] | None
+        tuple[
+            list[list[tuple[int, Path]]],
+            dict[str, dict[int, bytes]],
+            dict[str, Future[Any]],
+            int,
+        ]
+        | None
     ) = None
     try:
         with scoring_cancel_scope(cancel_check):
@@ -897,7 +911,7 @@ def run_scorer_group(
                     cancelled = True
                     break
                 assert planned is not None
-                per_scorer, embeddings, futures, n_thumbs = planned
+                per_scorer, embeddings_by_model, futures, n_thumbs = planned
                 # Queue the next batch's decodes before scoring this one.
                 if b_idx + 1 < len(batches) and not (cancel_check is not None and cancel_check()):
                     planned = _plan(batches[b_idx + 1], pool)
@@ -921,7 +935,9 @@ def run_scorer_group(
                 _add("score_shared_decodes", len(images))
 
                 with shared_images(images):
-                    for scorer, key, pairs in zip(scorers, keys, per_scorer, strict=True):
+                    for scorer, mkey, key, pairs in zip(
+                        scorers, scorer_emb_keys, keys, per_scorer, strict=True
+                    ):
                         if cancel_check is not None and cancel_check():
                             cancelled = True
                             break
@@ -930,8 +946,11 @@ def run_scorer_group(
                         sid, vid = key
                         score_start = time.perf_counter()
                         try:
+                            scorer_embs = (
+                                embeddings_by_model.get(mkey, {}) if mkey is not None else None
+                            )
                             score_dicts, from_emb = _score_pairs(
-                                conn, scorer, pairs, sid, vid, embeddings=embeddings
+                                conn, scorer, pairs, sid, vid, embeddings=scorer_embs
                             )
                         except ScoringCancelled:
                             cancelled = True

@@ -406,7 +406,7 @@ class TestJobsPageEmbedCard:
         resp = client_with_db.get("/jobs")
         assert resp.status_code == 200
         assert b"/clip" in resp.content
-        assert b"CLIP" in resp.content
+        assert b"Semantics" in resp.content
 
 
 # ---------------------------------------------------------------------------

@@ -12,6 +12,9 @@ from takeout_rater.db.connection import open_library_db
 @pytest.fixture(autouse=True)
 def disable_clip_warmup(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("takeout_rater.scoring.scorers.clip_backbone.is_available", lambda: False)
+    monkeypatch.setattr(
+        "takeout_rater.scoring.scorers.siglip2_backbone.is_available", lambda: False
+    )
 
 
 def _make_photos(root: Path, n: int) -> None:

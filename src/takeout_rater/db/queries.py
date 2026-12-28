@@ -38,8 +38,9 @@ import regex
 #: that requires existing assets to be re-processed.  Version 1 is the
 #: baseline introduced with the "Rescan library" feature.  Version 2 adds
 #: thumbnail regeneration to the rescan pipeline (HEIC/orientation fixes).
-#: Version 3 finds the sidecars of edited and numbered photos.
-CURRENT_INDEXER_VERSION: int = 3
+#: Version 3 finds the sidecars of edited and numbered photos.  Version 4
+#: computes SigLIP 2 embeddings alongside CLIP during indexing and rescan.
+CURRENT_INDEXER_VERSION: int = 4
 
 
 @dataclass
@@ -2593,6 +2594,70 @@ def list_asset_ids_without_image_embedding(conn: sqlite3.Connection, model_key: 
         (model_key,),
     ).fetchall()
     return [r[0] for r in rows]
+
+
+def get_image_embedding_for_asset(
+    conn: sqlite3.Connection, model_key: str, asset_id: int
+) -> bytes | None:
+    """Return the stored embedding blob for *(model_key, asset_id)*, or ``None``."""
+    if model_key == CLIP_L14_MODEL_KEY:
+        return get_clip_embedding_for_asset(conn, asset_id)
+    row = conn.execute(
+        "SELECT embedding FROM image_embeddings WHERE model_key = ? AND asset_id = ?",
+        (model_key, asset_id),
+    ).fetchone()
+    return row[0] if row else None
+
+
+def get_image_embeddings_for_assets(
+    conn: sqlite3.Connection, model_key: str, asset_ids: list[int]
+) -> dict[int, bytes]:
+    """Return ``{asset_id: embedding_blob}`` for *model_key* across *asset_ids*."""
+    if model_key == CLIP_L14_MODEL_KEY:
+        return get_clip_embeddings_for_assets(conn, asset_ids)
+    out: dict[int, bytes] = {}
+    chunk_size = 900
+    for start in range(0, len(asset_ids), chunk_size):
+        chunk = asset_ids[start : start + chunk_size]
+        placeholders = ",".join("?" * len(chunk))
+        rows = conn.execute(
+            "SELECT asset_id, embedding FROM image_embeddings"
+            f" WHERE model_key = ? AND asset_id IN ({placeholders})",
+            [model_key, *chunk],
+        ).fetchall()
+        out.update((int(row[0]), row[1]) for row in rows)
+    return out
+
+
+def list_image_embedding_asset_ids(conn: sqlite3.Connection, model_key: str) -> list[int]:
+    """Return ordered asset IDs that have a stored embedding for *model_key*."""
+    if model_key == CLIP_L14_MODEL_KEY:
+        return list_clip_embedding_asset_ids(conn)
+    rows = conn.execute(
+        "SELECT ie.asset_id FROM image_embeddings ie"
+        " JOIN assets a ON a.id = ie.asset_id"
+        " WHERE ie.model_key = ?"
+        " ORDER BY ie.asset_id",
+        (model_key,),
+    )
+    return [row[0] for row in rows]
+
+
+def load_image_embeddings_with_relpaths(
+    conn: sqlite3.Connection, model_key: str
+) -> list[tuple[int, bytes, str]]:
+    """Load ``(asset_id, embedding_blob, relpath)`` tuples for *model_key*."""
+    if model_key == CLIP_L14_MODEL_KEY:
+        return load_clip_embeddings_with_relpaths(conn)
+    rows = conn.execute(
+        "SELECT ie.asset_id, ie.embedding, a.relpath"
+        " FROM image_embeddings ie"
+        " JOIN assets a ON a.id = ie.asset_id"
+        " WHERE ie.model_key = ?"
+        " ORDER BY ie.asset_id",
+        (model_key,),
+    ).fetchall()
+    return [(row[0], row[1], row[2]) for row in rows]
 
 
 # ---------------------------------------------------------------------------

@@ -48,12 +48,14 @@ from takeout_rater.clustering.embedding_map_progress import (
     save_timings,
 )
 from takeout_rater.db.queries import (
+    CLIP_L14_MODEL_KEY,
     delete_clip_user_tag,
     insert_clip_user_tag,
-    list_clip_embedding_asset_ids,
     list_clip_user_tags,
-    load_clip_embeddings_with_relpaths,
+    list_image_embedding_asset_ids,
+    load_image_embeddings_with_relpaths,
 )
+from takeout_rater.embeddings.search_backbones import SIGLIP2_MODEL_KEY
 
 router = APIRouter()
 _log = logging.getLogger(__name__)
@@ -114,8 +116,9 @@ def add_tag(
     if not inserted:
         raise HTTPException(status_code=409, detail=f"Tag '{term}' already exists.")
 
-    # Invalidate the in-memory user-tag embedding cache
+    # Invalidate the in-memory user-tag embedding caches
     request.app.state.clip_user_tags_matrix = None
+    request.app.state.siglip2_user_tags_matrix = None
 
     tags = list_clip_user_tags(conn)
     return JSONResponse({"tags": tags}, status_code=201)
@@ -136,8 +139,9 @@ def remove_tag(
     if not deleted:
         raise HTTPException(status_code=404, detail=f"Tag '{term}' not found.")
 
-    # Invalidate the in-memory user-tag embedding cache
+    # Invalidate the in-memory user-tag embedding caches
     request.app.state.clip_user_tags_matrix = None
+    request.app.state.siglip2_user_tags_matrix = None
 
     tags = list_clip_user_tags(conn)
     return JSONResponse({"tags": tags})
@@ -146,6 +150,7 @@ def remove_tag(
 class _BuildMapRequest(BaseModel):
     clustering_method: Literal["kmeans", "hdbscan"] = "kmeans"
     max_clusters: int = Field(default=24, ge=1, le=200)
+    embedding_model: Literal["clip", "siglip2"] = "clip"
 
 
 @router.post("/api/clip/embedding-map/build", status_code=202)
@@ -187,10 +192,19 @@ def start_embedding_map_build(
         conn: sqlite3.Connection | None = None
         try:
             conn = _open_worker_conn(app)
-            asset_ids = list_clip_embedding_asset_ids(conn)
-            same_photos = previous is not None and asset_ids == [
-                p["asset_id"] for p in previous["points"]
-            ]
+            model_key = (
+                SIGLIP2_MODEL_KEY if body.embedding_model == "siglip2" else CLIP_L14_MODEL_KEY
+            )
+            asset_ids = list_image_embedding_asset_ids(conn, model_key)
+            same_model = (
+                previous is not None
+                and previous.get("embedding_model", "clip") == body.embedding_model
+            )
+            same_photos = (
+                same_model
+                and previous is not None
+                and asset_ids == [p["asset_id"] for p in previous["points"]]
+            )
             progress = BuildProgress(
                 CLUSTER_ONLY if same_photos else FULL_BUILD,
                 n=len(asset_ids),
@@ -207,10 +221,11 @@ def start_embedding_map_build(
                 )
             else:
                 progress.begin(STAGE_LOAD)
-                rows = load_clip_embeddings_with_relpaths(conn)
+                rows = load_image_embeddings_with_relpaths(conn, model_key)
                 result = build_embedding_map(
                     rows, progress, body.clustering_method, body.max_clusters
                 )
+            result = {**result, "embedding_model": body.embedding_model}
             if job.cancel_event.is_set():
                 raise BuildCancelled
             timings = progress.finish()

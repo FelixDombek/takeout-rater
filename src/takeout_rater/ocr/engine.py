@@ -189,6 +189,9 @@ def load_image_bgr(path: Path, max_side: int | None = None) -> Any | None:
     except ImportError:
         pass
 
+    from takeout_rater.indexing.thumbnailer import allow_large_local_images
+
+    allow_large_local_images()
     try:
         with Image.open(path) as img:
             if max_side is not None:

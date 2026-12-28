@@ -452,6 +452,8 @@
         <label><strong>Method:</strong></label>
         <button class="mlt-tab-btn active" data-role="method" data-value="clip"
                 onclick="mltOnMethodTab(this)">🧠 CLIP</button>
+        <button class="mlt-tab-btn" data-role="method" data-value="siglip2"
+                onclick="mltOnMethodTab(this)">✨ SigLIP 2</button>
         <button class="mlt-tab-btn" data-role="method" data-value="phash"
                 onclick="mltOnMethodTab(this)">🔑 pHash</button>
       </div>
@@ -467,22 +469,20 @@
       <span class="mlt-threshold-hint">range 1–128, default 20</span>
     </div>
 
-    {# Row 2b: CLIP options (shown only when CLIP selected) #}
-    <div class="mlt-row" id="mlt-clip-opts">
-      <label for="mlt-clip-metric"><strong>Distance metric:</strong></label>
-      <select id="mlt-clip-metric" onchange="mltOnMetricChange()">
-        <option value="cosine">Cosine similarity (min similarity threshold)</option>
-        <option value="euclidean">Euclidean distance (max L2 distance)</option>
-        <option value="combined">Angular distance (max angle, radians)</option>
-      </select>
-    </div>
-    <div class="mlt-row" id="mlt-clip-threshold-row">
-      <label for="mlt-clip-threshold" id="mlt-clip-threshold-label"
-             title="Cosine similarity threshold: images with similarity ≥ this value are shown.">
-        Min cosine similarity:
+    {# Row 2b: Embedding distance options (shown for CLIP & SigLIP 2) #}
+    <div class="mlt-row" id="mlt-clip-opts" style="flex-wrap:wrap; gap:0.4rem 0.6rem;">
+      <strong>Distance:</strong>
+      <label for="mlt-clip-threshold"
+             title="Minimum cosine similarity (0–1, higher = stricter).">
+        Min cosine sim:
       </label>
-      <input type="number" id="mlt-clip-threshold" value="0.85" min="0" max="1" step="0.01">
-      <span class="mlt-threshold-hint" id="mlt-clip-threshold-hint">range 0–1, default 0.85</span>
+      <input type="number" id="mlt-clip-threshold" value="0.85" min="0" max="1" step="0.01" style="width:4.4rem;">
+      <span style="color:#aaa;">↔</span>
+      <label for="mlt-clip-angle"
+             title="Equivalent maximum angular distance in radians (0–π, lower = stricter; arccos of cosine similarity).">
+        Max angle (rad):
+      </label>
+      <input type="number" id="mlt-clip-angle" value="0.555" min="0" max="3.142" step="0.01" style="width:4.4rem;">
     </div>
 
     {# Row 3: Sort controls #}
@@ -581,28 +581,14 @@ var _detailFaceOverlay = window.FaceOverlay
 })();
 
 function loadClipWords(panel) {
-  if (panel.dataset.loaded === '1' || panel.dataset.loading === '1') return;
-  panel.dataset.loading = '1';
-  var assetId = panel.dataset.assetId;
-  panel.querySelector('.lb-clip-loading').style.display = '';
-  panel.querySelector('.lb-clip-empty').style.display = 'none';
-  fetch('/api/assets/' + assetId + '/clip-words?top_k=30')
-    .then(function (r) { return r.json(); })
-    .then(function (data) {
-      delete panel.dataset.loading;
-      panel.querySelector('.lb-clip-loading').style.display = 'none';
-      if (!data.words || data.words.length === 0) {
-        panel.querySelector('.lb-clip-empty').style.display = '';
-        return;
-      }
-      panel.dataset.loaded = '1';
-      buildClipCloud(panel, data.words);
-    })
-    .catch(function () {
-      delete panel.dataset.loading;
-      panel.querySelector('.lb-clip-loading').style.display = 'none';
-      panel.querySelector('.lb-clip-empty').style.display = '';
+  if (window.FaceOverlay && window.FaceOverlay.loadTagClouds) {
+    window.FaceOverlay.loadTagClouds(panel, null, {
+      minOpacity: 0.45,
+      opacitySpan: 0.55,
+      minFontRem: 0.72,
+      fontSpanRem: 0.36,
     });
+  }
 }
 
 // ── Full-screen image overlay ──────────────────────────────────────────────
@@ -792,9 +778,9 @@ var _mltPanel = SimilarityPanel.init({ assetId: {{ asset.id }} });
   }
 
   function drawEmbedFromValues(values, rawValues) {
-    var clipPanel = tabsEl.querySelector('.lb-tab-panel[data-panel="clip"]');
-    if (!clipPanel) return;
-    var wrap = clipPanel.querySelector('.lb-embed-wrap');
+    var clipSection = tabsEl.querySelector('.lb-tab-panel[data-panel="clip"] .lb-tags-section[data-model="clip"]');
+    if (!clipSection) return;
+    var wrap = clipSection.querySelector('.lb-embed-wrap');
     var canvas = wrap && wrap.querySelector('.lb-embed-canvas');
     if (!canvas) return;
     if (window.FaceOverlay && window.FaceOverlay.drawEmbedCanvas(canvas, values, rawValues)) {
@@ -872,9 +858,12 @@ var _mltPanel = SimilarityPanel.init({ assetId: {{ asset.id }} });
     var clipPanel = tabsEl.querySelector('.lb-tab-panel[data-panel="clip"]');
     clipPanel.dataset.loaded = '1';   // prevent the lazy-load click handler
     clipPanel.querySelectorAll('.lb-clip-cloud').forEach(function (el) { el.remove(); });
+    var clipSection = clipPanel.querySelector('.lb-tags-section[data-model="clip"]') || clipPanel;
+    var siglip2Section = clipPanel.querySelector('.lb-tags-section[data-model="siglip2"]');
+    if (siglip2Section) siglip2Section.style.display = 'none';
     drawEmbedFromValues(data.clip_embedding, data.clip_embedding_raw);
-    var clipLoading = clipPanel.querySelector('.lb-clip-loading');
-    var clipEmpty = clipPanel.querySelector('.lb-clip-empty');
+    var clipLoading = clipSection.querySelector('.lb-clip-loading');
+    var clipEmpty = clipSection.querySelector('.lb-clip-empty');
     if (clipLoading) clipLoading.style.display = 'none';
     if (data.clip_words === null) {
       if (clipEmpty) {
@@ -883,7 +872,7 @@ var _mltPanel = SimilarityPanel.init({ assetId: {{ asset.id }} });
       }
     } else if (data.clip_words && data.clip_words.length > 0) {
       if (clipEmpty) clipEmpty.style.display = 'none';
-      buildClipCloud(clipPanel, data.clip_words);
+      buildClipCloud(clipSection, data.clip_words);
     } else {
       if (clipEmpty) {
         clipEmpty.textContent = 'No CLIP tags found.';

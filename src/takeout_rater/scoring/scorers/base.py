@@ -366,13 +366,32 @@ class BaseScorer(ABC):
             those declared by the active :class:`VariantSpec`.
         """
 
-    def score_clip_embeddings(self, embeddings: Any) -> list[dict[str, float]]:
-        """Score assets from their stored, L2-normalised CLIP ViT-L/14 embeddings.
+    def embedding_model_key(self) -> str | None:
+        """Storage key of the stored image embeddings consumed by this scorer.
 
-        Only called when :attr:`consumes_clip_embeddings` is ``True``.
+        Returns ``None`` when the scorer always reads thumbnails.  Defaults to
+        ``"clip-vit-l-14"`` when :attr:`consumes_clip_embeddings` is ``True``.
+        Subclasses that consume another backbone's stored embeddings (e.g.
+        SigLIP 2) override this method and :meth:`embedding_dim`.
+        """
+        if not self.consumes_clip_embeddings:
+            return None
+        from takeout_rater.db.queries import CLIP_L14_MODEL_KEY
+
+        return CLIP_L14_MODEL_KEY
+
+    def embedding_dim(self) -> int:
+        """Expected float32 dimension of embeddings returned for :meth:`embedding_model_key`."""
+        return 768
+
+    def score_clip_embeddings(self, embeddings: Any) -> list[dict[str, float]]:
+        """Score assets from their stored, L2-normalised image embeddings.
+
+        Only called when :meth:`embedding_model_key` returns a non-``None`` key.
 
         Args:
-            embeddings: ``numpy`` float32 array of shape ``(N, 768)``.
+            embeddings: ``numpy`` float32 array of shape ``(N, D)`` where
+                ``D == self.embedding_dim()``.
 
         Returns:
             One metric dict per row, like :meth:`score_batch`.

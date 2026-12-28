@@ -901,6 +901,9 @@ def test_full_pipeline_sidecar_and_exif_shown_in_detail_page(
     from takeout_rater.indexing.run import run_index
 
     monkeypatch.setattr("takeout_rater.scoring.scorers.clip_backbone.is_available", lambda: False)
+    monkeypatch.setattr(
+        "takeout_rater.scoring.scorers.siglip2_backbone.is_available", lambda: False
+    )
 
     photos_root = tmp_path / "photos"
     db_root = tmp_path / "state"
@@ -1624,15 +1627,18 @@ def test_detail_and_partial_show_phash_in_metadata_and_faces_tab(tmp_path: Path)
         assert 'data-tab="phash"' not in body
         assert "0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef" in body
 
-        # Tab order: Scores -> Faces -> Text -> JSON -> EXIF -> CLIP
+        # Tab order: Scores -> Faces -> Text -> JSON -> EXIF -> Tags (data-tab="clip")
         tabs = re.findall(r'role="tab"[^>]*data-tab="([^"]+)"', body)
         assert tabs == ["scores", "faces", "ocr", "json", "exif", "clip"]
+        assert ">Tags</button>" in body
 
-        # CLIP embedding canvas lives inside the CLIP tab above the loading/empty elements.
+        # Tags tab renders both CLIP and SigLIP 2 sections (SigLIP 2 below CLIP).
         clip_panel_pos = body.index('data-panel="clip"')
+        clip_sec_pos = body.index('data-model="clip"', clip_panel_pos)
+        siglip2_sec_pos = body.index('data-model="siglip2"', clip_panel_pos)
         embed_pos = body.index("lb-embed-wrap", clip_panel_pos)
         clip_loading_pos = body.index("lb-clip-loading", clip_panel_pos)
-        assert clip_panel_pos < embed_pos < clip_loading_pos
+        assert clip_panel_pos < clip_sec_pos < embed_pos < clip_loading_pos < siglip2_sec_pos
 
         # Faces tab renders the face row, age/gender, quality stats, and normalized overlay JSON.
         assert "Female · ~27 y" in body

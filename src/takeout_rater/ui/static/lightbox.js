@@ -61,48 +61,9 @@ window.SharedLightbox = (function () {
     }
 
     function lbLoadClipWords(panel) {
-      if (panel.dataset.loaded === '1' || panel.dataset.loading === '1') return;
-      panel.dataset.loading = '1';
-      var assetId = panel.dataset.assetId;
-      var loadingEl = panel.querySelector('.lb-clip-loading');
-      var emptyEl   = panel.querySelector('.lb-clip-empty');
-      if (loadingEl) loadingEl.style.display = '';
-      if (emptyEl)   emptyEl.style.display   = 'none';
-      var fetchOpts = lbDetailAbort ? { signal: lbDetailAbort.signal } : {};
-      fetch('/api/assets/' + assetId + '/clip-words?top_k=30', fetchOpts)
-        .then(function (r) { return r.json(); })
-        .then(function (data) {
-          delete panel.dataset.loading;
-          if (!panel.isConnected) return;
-          if (loadingEl) loadingEl.style.display = 'none';
-          if (!data.words || data.words.length === 0) {
-            if (emptyEl) emptyEl.style.display = '';
-            return;
-          }
-          panel.dataset.loaded = '1';
-          panel.querySelectorAll('.lb-clip-cloud').forEach(function (el) { el.remove(); });
-          var maxScore = data.words[0].score || 1;
-          var cloud = document.createElement('div');
-          cloud.className = 'lb-clip-cloud';
-          data.words.forEach(function (w) {
-            var tag = document.createElement('span');
-            tag.className = 'lb-clip-tag' + (w.user_tag ? ' lb-clip-tag--user' : '');
-            var rel = w.score / maxScore;
-            tag.style.opacity    = (0.4 + 0.6 * rel).toFixed(2);
-            tag.style.fontSize   = (0.65 + 0.3 * rel).toFixed(2) + 'rem';
-            tag.title            = (w.user_tag ? 'custom tag — ' : '') + 'score: ' + w.score.toFixed(4);
-            tag.textContent      = w.word;
-            cloud.appendChild(tag);
-          });
-          panel.appendChild(cloud);
-        })
-        .catch(function (err) {
-          delete panel.dataset.loading;
-          if (err && err.name === 'AbortError') return;
-          if (!panel.isConnected) return;
-          if (loadingEl) loadingEl.style.display = 'none';
-          if (emptyEl)   emptyEl.style.display   = '';
-        });
+      if (window.FaceOverlay && window.FaceOverlay.loadTagClouds) {
+        window.FaceOverlay.loadTagClouds(panel, lbDetailAbort ? lbDetailAbort.signal : null);
+      }
     }
 
     function loadDetails(assetId) {

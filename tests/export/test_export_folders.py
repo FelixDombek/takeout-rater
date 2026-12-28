@@ -159,6 +159,48 @@ def test_category_folders_uses_embeddings(conn) -> None:
     }
 
 
+def test_category_folders_siglip2_backbone(conn) -> None:
+    from takeout_rater.db.queries import bulk_upsert_image_embeddings
+    from takeout_rater.embeddings.search_backbones import SIGLIP2_MODEL_KEY
+
+    a, b, c = (_add_asset(conn, i) for i in range(3))
+    e0 = np.zeros(1152, dtype="<f4")
+    e0[0] = 1.0
+    e1 = np.zeros(1152, dtype="<f4")
+    e1[1] = 1.0
+    bulk_upsert_image_embeddings(
+        conn,
+        SIGLIP2_MODEL_KEY,
+        [(a, e0.tobytes()), (b, e1.tobytes())],
+    )
+
+    def _fake_encode(texts):
+        out = []
+        for t in texts:
+            v = np.zeros(1152, dtype=np.float32)
+            v[0 if "beach" in t else 1] = 1.0
+            out.append(v)
+        return np.stack(out)
+
+    cats = [
+        Category("Nature/Beach", ("beach",)),
+        Category("Food & Drink", ("food",)),
+    ]
+    folders = category_folders(
+        conn,
+        [a, b, c],
+        cats,
+        min_confidence=0.6,
+        encode_texts=_fake_encode,
+        backbone="siglip2",
+    )
+    assert folders == {
+        a: "Nature/Beach",
+        b: "Food & Drink",
+        c: UNCLASSIFIED_FOLDER,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Trips and places
 # ---------------------------------------------------------------------------

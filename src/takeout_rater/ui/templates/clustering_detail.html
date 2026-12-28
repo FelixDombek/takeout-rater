@@ -16,6 +16,8 @@
   </span>
   {% if run.method == "clip_embedding" %}
   <span class="badge badge-params" title="CLIP semantic embedding clustering">🧠 CLIP</span>
+  {% elif run.method == "siglip2_embedding" %}
+  <span class="badge badge-params" title="SigLIP 2 semantic embedding clustering">✨ SigLIP 2</span>
   {% else %}
   <span class="badge badge-params" title="Perceptual hash clustering">🔑 pHash</span>
   {% endif %}
@@ -43,7 +45,7 @@
         <div class="cluster-body">
           <span class="cluster-chip cluster-chip-primary">{{ cluster.member_count }} photos</span>
           {% if cluster.diameter is not none %}
-            {% if run.method == "clip_embedding" %}
+            {% if run.method in ("clip_embedding", "siglip2_embedding") %}
               {% set clip_metric = run.params.get("metric", "cosine") %}
               {% if clip_metric == "cosine" %}
               <span class="cluster-chip cluster-chip-warning" title="Max pairwise cosine distance">⌀ {{ "%.3f" | format(cluster.diameter) }}</span>
