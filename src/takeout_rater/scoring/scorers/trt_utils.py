@@ -282,12 +282,17 @@ def run_trt_session(
     is_torch_cuda = hasattr(tensor, "is_cuda") and bool(tensor.is_cuda)
     if is_torch_cuda:
         try:
+            import torch
+
             cuda_t = tensor.contiguous()
+            # Synchronize PyTorch's producer stream before handing the raw
+            # device pointer to ONNX Runtime's separate compute stream.
+            torch.cuda.current_stream(cuda_t.device).synchronize()
             io_binding = session.io_binding()
             io_binding.bind_input(
                 name=input_name,
                 device_type="cuda",
-                device_id=0,
+                device_id=int(cuda_t.device.index or 0),
                 element_type=np.float32,
                 shape=tuple(cuda_t.shape),
                 buffer_ptr=cuda_t.data_ptr(),
@@ -364,8 +369,9 @@ def load_hf_classifier_trt(
             model.eval()
 
             do_crop = bool(getattr(processor, "do_center_crop", False))
-            if do_crop and getattr(processor, "crop_size", None):
-                w, h = _extract_hw(processor.crop_size)
+            crop_size = getattr(processor, "crop_size", None)
+            if do_crop and crop_size:
+                w, h = _extract_hw(crop_size)
             else:
                 w, h = _extract_hw(getattr(processor, "size", 224))
 

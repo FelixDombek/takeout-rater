@@ -401,8 +401,10 @@ def benchmark_imports(
                     flush=True,
                 )
 
-            db_root = work_dir / f"import_{accel_spec}_bs{batch_size}"
-            db_root.mkdir(parents=True, exist_ok=True)
+            work_dir.mkdir(parents=True, exist_ok=True)
+            db_root = Path(
+                tempfile.mkdtemp(prefix=f"import_{accel_spec}_bs{batch_size}_", dir=work_dir)
+            )
             conn = open_library_db(db_root)
             progress = _LiveProgress(f"{prefix}{accel_spec}/bs{batch_size}", enabled=verbose)
 

@@ -100,3 +100,21 @@ def test_run_benchmark_end_to_end_small_fast(
     assert len(data["shared_passes"]) == 1
     assert data["shared_passes"][0]["images"] == 6
     assert data["shared_passes"][0]["error"] is None
+
+
+def test_benchmark_imports_uses_fresh_db_when_reusing_work_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench = _load_benchmark_module()
+    monkeypatch.setattr("takeout_rater.scoring.scorers.clip_backbone.is_available", lambda: False)
+
+    photos_dir = tmp_path / "photos"
+    work_dir = tmp_path / "work"
+    bench.generate_synthetic_library(photos_dir, count=4, image_size=(128, 128), seed=7, workers=1)
+
+    res1, db1 = bench.benchmark_imports(photos_dir, work_dir, ("torch",), (4,), verbose=False)
+    res2, db2 = bench.benchmark_imports(photos_dir, work_dir, ("torch",), (4,), verbose=False)
+
+    assert db1 is not None and db2 is not None
+    assert db1 != db2
+    assert res1[0].images == 4 and res2[0].images == 4

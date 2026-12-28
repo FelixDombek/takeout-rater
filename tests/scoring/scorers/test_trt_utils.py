@@ -162,3 +162,101 @@ def test_face_quality_onnx_providers_prefers_tensorrt(
 
     cuda_only = face_quality._onnx_providers(use_tensorrt=False)
     assert cuda_only == ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
+
+def test_run_trt_session_synchronizes_cuda_stream_before_iobinding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    events: list[str] = []
+
+    class _FakeStream:
+        def synchronize(self) -> None:
+            events.append("sync")
+
+    fake_torch = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(
+            current_stream=lambda dev: (events.append(f"stream:{dev.index}"), _FakeStream())[1]
+        )
+    )
+    monkeypatch.setitem(__import__("sys").modules, "torch", fake_torch)
+
+    class _FakeBinding:
+        def bind_input(self, **kwargs: Any) -> None:
+            events.append(f"bind_input:dev{kwargs['device_id']}")
+
+        def bind_output(self, name: str, device: str) -> None:
+            events.append(f"bind_output:{name}:{device}")
+
+        def copy_outputs_to_cpu(self) -> list[np.ndarray]:
+            return [np.array([[1.0, 2.0]], dtype=np.float32)]
+
+    class _FakeSession:
+        def io_binding(self) -> _FakeBinding:
+            return _FakeBinding()
+
+        def run_with_iobinding(self, _binding: Any) -> None:
+            events.append("run")
+
+    class _FakeCudaTensor:
+        is_cuda = True
+        shape = (1, 3, 224, 224)
+        device = types.SimpleNamespace(index=0)
+
+        def contiguous(self) -> _FakeCudaTensor:
+            return self
+
+        def data_ptr(self) -> int:
+            return 123456
+
+    out = trt_utils.run_trt_session(_FakeSession(), "x", "y", _FakeCudaTensor())
+    assert out.shape == (1, 2)
+    assert events.index("sync") < events.index("run")
+
+
+def test_siglip2_trt_session_does_not_deadlock_when_singleton_uninitialized(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import types
+
+    from takeout_rater.scoring.scorers import siglip2_backbone
+
+    monkeypatch.setattr(siglip2_backbone, "_model", None)
+    monkeypatch.setattr(siglip2_backbone, "_preprocess", None)
+    monkeypatch.setattr(siglip2_backbone, "_tokenizer", None)
+    monkeypatch.setattr(siglip2_backbone, "_device", None)
+    monkeypatch.setattr(siglip2_backbone, "_trt_sessions", {})
+
+    fake_open_clip = types.SimpleNamespace(
+        create_model_and_transforms=lambda *_a, **_kw: (
+            types.SimpleNamespace(eval=lambda: None, half=lambda: None, to=lambda _d: None),
+            None,
+            object(),
+        ),
+        get_tokenizer=lambda *_a, **_kw: object(),
+    )
+    fake_torch = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(is_available=lambda: False),
+        device=lambda name: types.SimpleNamespace(type=name),
+    )
+    monkeypatch.setitem(__import__("sys").modules, "open_clip", fake_open_clip)
+    monkeypatch.setitem(__import__("sys").modules, "torch", fake_torch)
+    monkeypatch.setattr(trt_utils, "scorer_accelerator", lambda: "tensorrt")
+
+    onnx_dir = tmp_path / "onnxruntime-siglip2"
+    onnx_dir.mkdir(parents=True, exist_ok=True)
+    (onnx_dir / "siglip2_so400m_256_image_encoder_opset18.onnx").write_bytes(b"fake-onnx")
+    monkeypatch.setattr("takeout_rater.config.get_model_cache_dir", lambda _sub: onnx_dir)
+
+    fake_session = object()
+    monkeypatch.setattr(
+        trt_utils,
+        "create_trt_session",
+        lambda *_a, **_kw: (fake_session, ["TensorrtExecutionProvider"]),
+    )
+
+    res = siglip2_backbone.get_siglip2_trt_session(max_batch_size=16)
+    assert res is not None
+    assert res[0] is fake_session
+    siglip2_backbone.clear_siglip2_trt_sessions()

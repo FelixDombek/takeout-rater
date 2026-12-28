@@ -91,13 +91,16 @@ def get_siglip2_trt_session(max_batch_size: int = 64) -> tuple[Any, Any] | None:
     if max_bs in _trt_sessions:
         return _trt_sessions[max_bs]
 
+    # Initialize the shared singleton outside ``_lock`` so we never reacquire
+    # the non-reentrant lock inside ``get_siglip2_model()``.
+    _model_obj, preprocess, _tokenizer_obj, _device_obj = get_siglip2_model()
+
     with _lock:
         if max_bs in _trt_sessions:
             return _trt_sessions[max_bs]
 
         cache_dir = get_model_cache_dir("onnxruntime-siglip2")
         onnx_path = cache_dir / "siglip2_so400m_256_image_encoder_opset18.onnx"
-        model, preprocess, _tokenizer, _device = get_siglip2_model()
 
         if not (onnx_path.is_file() and onnx_path.stat().st_size > 0):
             try:
