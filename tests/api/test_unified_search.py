@@ -436,3 +436,67 @@ def test_empty_ocr_and_caption_indexes_link_to_jobs(tmp_path: Path) -> None:
     assert 'id="card-caption"' in r_jobs.text
     assert 'href="/search"' not in r_jobs.text
     conn.close()
+
+
+def test_text_search_deduplicates_after_applying_filters(tmp_path: Path) -> None:
+    """A non-matching earlier duplicate copy must not hide a matching later copy."""
+    photos, db_root, conn, ids = _make_library(tmp_path)
+    # Give beach.jpg (id=1, non-matching filename 'beach.jpg', favorited=1) and a new copy
+    # 'special_copy.jpg' (higher id, favorited=1) the exact same sha256 hash.
+    shared_hash = "deadbeef" * 8
+    conn.execute(
+        "UPDATE assets SET sha256 = ?, favorited = 0 WHERE id = ?", (shared_hash, ids["beach.jpg"])
+    )
+    cur = conn.execute(
+        "INSERT INTO assets (relpath, filename, ext, size_bytes, mime, sha256, favorited, indexed_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            "Work/special_copy.jpg",
+            "special_copy.jpg",
+            ".jpg",
+            1234,
+            "image/jpeg",
+            shared_hash,
+            1,
+            int(time.time()),
+        ),
+    )
+    copy_id = int(cur.lastrowid or 0)
+    conn.commit()
+
+    app = create_app(photos, conn, db_root=db_root)
+    client = TestClient(app)
+
+    # Searching for "special_copy" with dedupe=1 (default) must find copy_id!
+    r = client.get(
+        "/assets",
+        params={"q": "special_copy", "search_mode": "text", "search_fields": "filename"},
+    )
+    assert r.status_code == 200
+    assert _shown_ids(r.text) == [copy_id]
+
+    # Searching with favorited=1 (only copy_id is favorited) must also find copy_id!
+    r_fav = client.get(
+        "/assets",
+        params={
+            "q": "special_copy|beach",
+            "search_mode": "text",
+            "search_fields": "filename",
+            "favorited": "1",
+        },
+    )
+    assert r_fav.status_code == 200
+    assert _shown_ids(r_fav.text) == [ids["beach_note.jpg"], copy_id]
+
+    # When BOTH copies match the active filters, dedupe collapses them to the lowest matching id.
+    r_both = client.get(
+        "/assets",
+        params={
+            "q": "special_copy|beach\\.jpg",
+            "search_mode": "text",
+            "search_fields": "filename",
+        },
+    )
+    assert r_both.status_code == 200
+    assert _shown_ids(r_both.text) == [ids["beach.jpg"]]
+    conn.close()

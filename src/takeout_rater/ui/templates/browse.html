@@ -1388,6 +1388,7 @@ const _TEXT_FIELD_LABELS = {
 };
 let _activeSearchMode = {{ search_mode | tojson }};
 let _searchBackbonesLoaded = false;
+let _searchBackbonesReady = false;
 let _searchOcrLoaded = false;
 let _searchCaptionLoaded = false;
 const _searchModelLabels = {};
@@ -1436,9 +1437,15 @@ function syncTextFieldPills() {
   }
 }
 
-function _currentSearchModelShort() {
+function _effectiveSearchModelValue() {
   const sel = document.getElementById("search-model");
-  const val = sel ? sel.value : {{ search_model | tojson }};
+  if (_searchBackbonesReady && sel) return sel.value;
+  const urlModel = new URLSearchParams(window.location.search).get("search_model");
+  return urlModel || {{ search_model | tojson }};
+}
+
+function _currentSearchModelShort() {
+  const val = _effectiveSearchModelValue();
   if (!val || val === "auto") {
     const used = {{ search_used_model | tojson }};
     if (used && _searchModelLabels[used]) return "Auto (" + _searchModelLabels[used] + ")";
@@ -1522,6 +1529,7 @@ function _loadSearchBackbonesOnce() {
         return o.value === desired && !o.disabled;
       });
       sel.value = ok ? desired : "auto";
+      _searchBackbonesReady = true;
       renderSearchSummary();
       const sig = data.backbones.filter(function (b) { return b.key === "siglip2-so400m-16-256"; })[0];
       if (sig && covEl) {
@@ -1892,8 +1900,7 @@ function readFilterInputs(params) {
     params.set("search_mode", _activeSearchMode);
     set("search_invert", isInv ? "1" : "");
     if (_activeSearchMode === "visual") {
-      const modelSel = document.getElementById("search-model");
-      const modelVal = modelSel ? modelSel.value : {{ search_model | tojson }};
+      const modelVal = _effectiveSearchModelValue();
       set("search_model", modelVal && modelVal !== "auto" ? modelVal : "");
       const minSim = document.getElementById("search-min-sim");
       set("min_sim", minSim ? minSim.value.trim() : "");
@@ -1956,7 +1963,10 @@ window.addEventListener("pageshow", function (e) {
 function reloadBrowse() {
   const top = window._vs && window._vs.topCard();
   const params = new URLSearchParams(window.location.search);
-  if (!top || !top.ts || params.get("sort_by")) { window.location.reload(); return; }
+  if (!top || !top.ts || params.get("sort_by") || params.get("q") || params.get("name")) {
+    window.location.reload();
+    return;
+  }
   const query = new URLSearchParams({ timestamp: top.ts });
   copyFilterParams(params, query);
   if (params.get("dedupe")) query.set("dedupe", params.get("dedupe"));
@@ -2049,12 +2059,13 @@ function savePreset() {
   const START_PAGE   = {{ page }};
   const TOTAL        = {{ total or 0 }};
   const sortByParam  = {{ (sort_by | tojson) if sort_by else "null" }};
+  const SEARCH_ACTIVE = {{ 'true' if search_active else 'false' }};
   const RANKED_SEARCH = {{ 'true' if ranked_search_active else 'false' }};
   const SHOW_DAY_HDR = (!sortByParam && !RANKED_SEARCH) || sortByParam === 'date';  // day headers only for date-ordered views
   // Keyset paging: a page next to an already loaded one is fetched by the
   // neighbouring card's sort key + id instead of by OFFSET.  Not available
-  // for multi-level sorts or ranked search views.
-  const USE_CURSOR   = {{ 'false' if (extra_sort_criteria or ranked_search_active or sort_by == 'date') else 'true' }};
+  // for multi-level sorts or search views.
+  const USE_CURSOR   = {{ 'false' if (extra_sort_criteria or search_active or sort_by == 'date') else 'true' }};
 
   // The browser's own scroll anchoring would fight the manual compensation
   // in keepScroll(), so it is switched off for this page.
@@ -2062,7 +2073,7 @@ function savePreset() {
   // Reserve the timeline's gutter up front in date views: adding it after the
   // /api/timeline round trip would reflow the grid to fewer columns and move
   // everything on screen.  The timeline code removes it again if unused.
-  if (SHOW_DAY_HDR) document.body.classList.add('has-timeline');
+  if (SHOW_DAY_HDR && !SEARCH_ACTIVE) document.body.classList.add('has-timeline');
   if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
 
   // ── State ──────────────────────────────────────────────────────────────
@@ -2852,10 +2863,10 @@ function savePreset() {
   if (favParam)               apiParams.set('favorited', favParam);
   if (dedupeParam !== '1')    apiParams.set('dedupe', dedupeParam);
 
-  // The timeline is only meaningful when browsing by date (no score sort or ranked search).
-  // Skip it for score-sorted or search views so the page numbers remain accurate.
-  const rankedSearchActive = {{ 'true' if ranked_search_active else 'false' }};
-  if (sortByParam || rankedSearchActive) return;
+  // The timeline is only meaningful when browsing by date without an active search
+  // or score sort; /api/timeline/seek does not apply unified search filters.
+  const searchActive = {{ 'true' if search_active else 'false' }};
+  if (sortByParam || searchActive) return;
 
   fetch('/api/timeline?' + apiParams.toString())
     .then(function (r) { return r.json(); })

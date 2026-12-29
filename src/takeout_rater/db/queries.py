@@ -4888,11 +4888,6 @@ def search_text_composed(
     if "filename" in enabled:
         match_clauses.append("text_matches(a.filename)")
 
-    if dedupe and not score_order:
-        conds.append(
-            "(a.sha256 IS NULL OR a.id IN"
-            " (SELECT MIN(id) FROM assets WHERE sha256 IS NOT NULL GROUP BY sha256))"
-        )
     if favorited is not None:
         conds.append("a.favorited = ?")
         where_params.append(1 if favorited else 0)
@@ -4914,12 +4909,31 @@ def search_text_composed(
     where_sql = f" WHERE {' AND '.join(conds)}"
     all_params = [*score_join_params, *where_params]
 
-    total = int(
-        conn.execute(
-            f"SELECT COUNT(*) FROM assets a{join_sql}{where_sql}",  # noqa: S608
-            all_params,
-        ).fetchone()[0]
-    )
+    apply_dedupe = bool(dedupe and not score_order)
+    if apply_dedupe:
+        # Apply active filters BEFORE picking one representative per sha256 so a
+        # non-matching earlier copy never hides a matching later copy.
+        dedupe_cte = (
+            f"WITH matched AS (SELECT a.id, a.sha256 FROM assets a{join_sql}{where_sql}),"
+            " deduped AS ("
+            "   SELECT id FROM matched WHERE sha256 IS NULL"
+            "   UNION ALL"
+            "   SELECT MIN(id) AS id FROM matched WHERE sha256 IS NOT NULL GROUP BY sha256"
+            " )"
+        )
+        total = int(
+            conn.execute(
+                f"{dedupe_cte} SELECT COUNT(*) FROM deduped",  # noqa: S608
+                all_params,
+            ).fetchone()[0]
+        )
+    else:
+        total = int(
+            conn.execute(
+                f"SELECT COUNT(*) FROM assets a{join_sql}{where_sql}",  # noqa: S608
+                all_params,
+            ).fetchone()[0]
+        )
     if total == 0:
         return [], 0, {}, {}
 
@@ -4932,12 +4946,25 @@ def search_text_composed(
         score_select = ""
 
     extra_select = (", " + ", ".join(select_cols)) if select_cols else ""
-    rows = conn.execute(
-        f"SELECT a.*{extra_select}{score_select}"  # noqa: S608
-        f" FROM assets a{join_sql}{where_sql}"
-        f" ORDER BY {order_sql} LIMIT ? OFFSET ?",
-        [*all_params, limit, offset],
-    ).fetchall()
+    if apply_dedupe:
+        outer_text_joins = (" " + " ".join(text_joins)) if text_joins else ""
+        rows = conn.execute(
+            f"{dedupe_cte},"  # noqa: S608
+            f" page_rows AS ("
+            f"   SELECT a.* FROM deduped d JOIN assets a ON a.id = d.id"
+            f"   ORDER BY {order_sql} LIMIT ? OFFSET ?"
+            f" )"
+            f" SELECT a.*{extra_select} FROM page_rows a{outer_text_joins}"
+            f" ORDER BY {order_sql}",
+            [*all_params, limit, offset],
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            f"SELECT a.*{extra_select}{score_select}"  # noqa: S608
+            f" FROM assets a{join_sql}{where_sql}"
+            f" ORDER BY {order_sql} LIMIT ? OFFSET ?",
+            [*all_params, limit, offset],
+        ).fetchall()
 
     multi_source = len(enabled) > 1
     assets: list[AssetRow] = []
