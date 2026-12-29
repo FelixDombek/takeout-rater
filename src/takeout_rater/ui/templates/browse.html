@@ -1985,6 +1985,7 @@ function savePreset() {
             id: cards[i].dataset.lbId,
             ts: cards[i].dataset.ts,
             top: Math.round(rect.top),
+            page: q,
           };
         }
       }
@@ -1993,9 +1994,11 @@ function savePreset() {
   }
 
   function restoreTopCard(anchor) {
-    if (!anchor) return;
+    if (!anchor) return false;
     const card = grid.querySelector('.card[data-lb-id="' + anchor.id + '"]');
-    if (card) window.scrollBy(0, card.getBoundingClientRect().top - anchor.top);
+    if (!card) return false;
+    window.scrollBy(0, card.getBoundingClientRect().top - anchor.top);
+    return true;
   }
 
   let anchorRaf = false;
@@ -2009,10 +2012,10 @@ function savePreset() {
   function syncUrl() {
     clearTimeout(urlTimer);
     urlTimer = setTimeout(function () {
-      const p = firstVisiblePage();
       // Remember the first card on screen and where it sits; restoring by
       // card is immune to day headers appearing or vanishing above it.
       const card = topCard();
+      const p = (card && card.page) ? card.page : firstVisiblePage();
       const url = new URL(window.location.href);
       if (p > 1) url.searchParams.set('page', p); else url.searchParams.delete('page');
       const state = Object.assign({}, history.state, {
@@ -2143,11 +2146,13 @@ function savePreset() {
   const st = history.state;
   if (st && st.vsPage === START_PAGE && st.vsCard) {
     // Returning via back/forward or reload: put the remembered card back
-    // where it was.  It may sit on the next page, so re-apply once that page
-    // has loaded.
-    const restore = function () { restoreTopCard({ id: st.vsCard, top: st.vsCardTop }); };
-    restore();
-    ensurePage(START_PAGE + 1, restore);
+    // where it was.  On a shared boundary row it may sit on an adjacent page,
+    // so retry once either neighbour has loaded if not yet present.
+    const restore = function () { return restoreTopCard({ id: st.vsCard, top: st.vsCardTop }); };
+    if (!restore()) {
+      if (START_PAGE > 1) ensurePage(START_PAGE - 1, restore);
+      ensurePage(START_PAGE + 1, restore);
+    }
     scheduleBuffer();
   }
   viewAnchor = topCard();
