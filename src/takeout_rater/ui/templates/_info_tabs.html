@@ -105,12 +105,12 @@
     <p class="lb-empty-note">
       {{ ocr.n_lines }} line{{ 's' if ocr.n_lines != 1 else '' }} read from the {{ ocr.source }}
       {%- if ocr.mean_score is not none %} · mean confidence {{ "%.2f"|format(ocr.mean_score) }}{% endif %}
-      · <a href="/search?mode=text">Search text</a>
+      · <a href="/assets?search_mode=text">Search text</a>
     </p>
     {% elif ocr %}
     <p class="lb-empty-note">No text was found in this photo.</p>
     {% else %}
-    <p class="lb-empty-note">Not read yet. Run OCR on the <a href="/search?mode=text">Search page</a> to find text in photos.</p>
+    <p class="lb-empty-note">Not read yet. Run OCR on the <a href="/jobs#card-ocr">Jobs page</a> to find text in photos.</p>
     {% endif %}
   </div>
 

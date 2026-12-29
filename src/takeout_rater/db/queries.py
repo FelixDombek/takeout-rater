@@ -4651,6 +4651,500 @@ def search_captions_text(
 
 
 # ---------------------------------------------------------------------------
+# Composable search helpers (browse + search unification)
+# ---------------------------------------------------------------------------
+
+_FTS_MODE_TABLES: dict[str, tuple[str, str, str, str]] = {
+    "text": ("ocr_text", "ocr_text_fts", "text", "text_folded"),
+    "captions": ("asset_captions", "asset_captions_fts", "caption", "caption_folded"),
+    "metadata": ("asset_metadata", "asset_metadata_fts", "search_text", "search_text_folded"),
+}
+
+
+def get_assets_by_ids(conn: sqlite3.Connection, asset_ids: list[int]) -> dict[int, AssetRow]:
+    """Fetch ``{asset_id: AssetRow}`` for *asset_ids* in chunked queries."""
+    unique_ids = list(dict.fromkeys(int(aid) for aid in asset_ids))
+    out: dict[int, AssetRow] = {}
+    for start in range(0, len(unique_ids), 900):
+        chunk = unique_ids[start : start + 900]
+        marks = ",".join("?" * len(chunk))
+        rows = conn.execute(
+            f"SELECT * FROM assets WHERE id IN ({marks})",  # noqa: S608
+            chunk,
+        ).fetchall()
+        for row in rows:
+            a = _row_to_asset(row)
+            out[a.id] = a
+    return out
+
+
+def _score_joins_and_filters(
+    score_criteria: list[SortCriterion] | None,
+) -> tuple[list[str], list[Any], list[str], list[Any], list[str]]:
+    """Build JOIN clauses, WHERE range filters, and ORDER BY terms for *score_criteria*."""
+    joins: list[str] = []
+    join_params: list[Any] = []
+    conds: list[str] = []
+    where_params: list[Any] = []
+    order_cols: list[str] = []
+    if not score_criteria:
+        return joins, join_params, conds, where_params, order_cols
+
+    c0 = score_criteria[0]
+    joins.append(
+        "INNER JOIN asset_scores s1"
+        " ON s1.asset_id = a.id"
+        " AND s1.scorer_id = ?"
+        " AND s1.variant_id = ?"
+        " AND s1.metric_key = ?"
+    )
+    join_params.extend([c0.scorer_id, c0.variant_id, c0.metric_key])
+    order_cols.append(f"s1.value {'DESC' if c0.descending else 'ASC'}")
+    if c0.min_score is not None:
+        conds.append("s1.value >= ?")
+        where_params.append(c0.min_score)
+    if c0.max_score is not None:
+        conds.append("s1.value <= ?")
+        where_params.append(c0.max_score)
+
+    for i, c in enumerate(score_criteria[1:], start=2):
+        alias = f"s{i}"
+        joins.append(
+            f"LEFT JOIN asset_scores {alias}"
+            f" ON {alias}.asset_id = a.id"
+            f" AND {alias}.scorer_id = ?"
+            f" AND {alias}.variant_id = ?"
+            f" AND {alias}.metric_key = ?"
+        )
+        join_params.extend([c.scorer_id, c.variant_id, c.metric_key])
+        order_cols.append(f"{alias}.value {'DESC' if c.descending else 'ASC'} NULLS LAST")
+        if c.min_score is not None:
+            conds.append(f"{alias}.value >= ?")
+            where_params.append(c.min_score)
+        if c.max_score is not None:
+            conds.append(f"{alias}.value <= ?")
+            where_params.append(c.max_score)
+
+    return joins, join_params, conds, where_params, order_cols
+
+
+def list_matching_asset_ids(
+    conn: sqlite3.Connection,
+    *,
+    favorited: bool | None = None,
+    place: PlaceFilter | None = None,
+    files: FileFilter | None = None,
+    score_criteria: list[SortCriterion] | None = None,
+) -> set[int]:
+    """Return IDs of assets matching all active browse filters and score ranges."""
+    joins, join_params, conds, where_params, _ = _score_joins_and_filters(score_criteria)
+    if favorited is not None:
+        conds.append("a.favorited = ?")
+        where_params.append(1 if favorited else 0)
+    if place is not None:
+        p_sql, p_params = place.sql_condition("a.id")
+        conds.append(p_sql)
+        where_params.extend(p_params)
+    if files is not None:
+        f_sql, f_params = files.sql_condition(conn, "a")
+        conds.append(f_sql)
+        where_params.extend(f_params)
+
+    join_sql = (" " + " ".join(joins)) if joins else ""
+    where_sql = f" WHERE {' AND '.join(conds)}" if conds else ""
+    sql = f"SELECT a.id FROM assets a{join_sql}{where_sql}"  # noqa: S608
+    rows = conn.execute(sql, [*join_params, *where_params]).fetchall()
+    return {int(r[0]) for r in rows}
+
+
+ALL_TEXT_SEARCH_FIELDS: tuple[str, ...] = ("ocr", "captions", "metadata", "filename")
+
+_TEXT_FIELD_LABELS: dict[str, str] = {
+    "ocr": "OCR",
+    "captions": "Caption",
+    "metadata": "Metadata",
+    "filename": "Filename",
+}
+
+
+def _text_regex_matcher(pattern: str) -> Callable[[str | None], bool]:
+    """Return a timeout-guarded case-insensitive multiline regex matcher for SQLite."""
+    compiled = regex.compile(pattern, regex.IGNORECASE | regex.MULTILINE)
+    deadline: float | None = None
+
+    def matches(value: str | None) -> bool:
+        nonlocal deadline
+        if not value:
+            return False
+        now = time.monotonic()
+        if deadline is None:
+            deadline = now + NAME_REGEX_TIMEOUT
+        try:
+            remaining = deadline - now
+            if remaining <= 0:
+                raise TimeoutError
+            return compiled.search(value, timeout=remaining, concurrent=True) is not None
+        except TimeoutError:
+            _slow_name_regexes.add(pattern)
+            raise
+
+    return matches
+
+
+def _highlight_regex(text: str, compiled: Any, context: int = 60) -> str:
+    """Return an excerpt of *text* around the first regex match with matches wrapped."""
+    spans: list[tuple[int, int]] = []
+    for m in compiled.finditer(text):
+        start, end = m.span()
+        if end > start:
+            spans.append((start, end))
+        if len(spans) >= 200:
+            break
+    if not spans:
+        return ""
+    first = spans[0][0]
+    lo = max(0, first - context)
+    hi = min(len(text), first + context)
+    parts: list[str] = []
+    pos = lo
+    for start, end in spans:
+        if end <= lo or start >= hi:
+            continue
+        start, end = max(start, lo), min(end, hi)
+        if start < pos:
+            continue
+        parts.append(text[pos:start])
+        parts.append(OCR_SNIPPET_START + text[start:end] + OCR_SNIPPET_END)
+        pos = end
+    parts.append(text[pos:hi])
+    return ("…" if lo > 0 else "") + "".join(parts) + ("…" if hi < len(text) else "")
+
+
+def search_text_composed(
+    conn: sqlite3.Connection,
+    pattern: str,
+    fields: tuple[str, ...] = ALL_TEXT_SEARCH_FIELDS,
+    *,
+    invert: bool = False,
+    dedupe: bool = False,
+    favorited: bool | None = None,
+    place: PlaceFilter | None = None,
+    files: FileFilter | None = None,
+    sort_desc: bool = True,
+    score_criteria: list[SortCriterion] | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> tuple[list[AssetRow], int, dict[int, float], dict[int, str]]:
+    """Run a case-insensitive regex search across any subset of text sources.
+
+    Supported *fields*: ``"ocr"``, ``"captions"``, ``"metadata"``, ``"filename"``.
+    When *invert* is ``False`` (default), matches assets where **any** enabled
+    source matches *pattern*.  When *invert* is ``True``, returns assets where
+    **none** of the enabled sources match *pattern*.
+
+    Returns ``(assets, total, score_map, snippets)`` where *snippets* maps
+    ``asset_id`` → raw highlighted text (containing ``OCR_SNIPPET_START/END``).
+    """
+    enabled = tuple(f for f in ALL_TEXT_SEARCH_FIELDS if f in fields)
+    if not enabled or not pattern:
+        return [], 0, {}, {}
+
+    compiled = regex.compile(pattern, regex.IGNORECASE | regex.MULTILINE)
+    conn.create_function("text_matches", 1, _text_regex_matcher(pattern))
+
+    score_joins, score_join_params, conds, where_params, score_order = _score_joins_and_filters(
+        score_criteria
+    )
+
+    single_field = enabled[0] if len(enabled) == 1 else None
+    text_joins: list[str] = []
+    match_clauses: list[str] = []
+    select_cols: list[str] = []
+
+    if "ocr" in enabled:
+        join_kw = "INNER JOIN" if (single_field == "ocr" and not invert) else "LEFT JOIN"
+        text_joins.append(f"{join_kw} ocr_text _ocr ON _ocr.asset_id = a.id")
+        if single_field == "ocr" and not invert:
+            conds.append("_ocr.text != ''")
+        match_clauses.append("text_matches(_ocr.text)")
+        select_cols.append("_ocr.text AS _ocr_text")
+
+    if "captions" in enabled:
+        join_kw = "INNER JOIN" if (single_field == "captions" and not invert) else "LEFT JOIN"
+        text_joins.append(f"{join_kw} asset_captions _cap ON _cap.asset_id = a.id")
+        if single_field == "captions" and not invert:
+            conds.append("_cap.caption != ''")
+        match_clauses.append("text_matches(_cap.caption)")
+        select_cols.append("_cap.caption AS _cap_text")
+
+    if "metadata" in enabled:
+        join_kw = "INNER JOIN" if (single_field == "metadata" and not invert) else "LEFT JOIN"
+        text_joins.append(f"{join_kw} asset_metadata _meta ON _meta.asset_id = a.id")
+        if single_field == "metadata" and not invert:
+            conds.append("_meta.search_text != ''")
+        match_clauses.append("text_matches(_meta.search_text)")
+        select_cols.append("_meta.search_text AS _meta_text")
+
+    if "filename" in enabled:
+        match_clauses.append("text_matches(a.filename)")
+
+    if dedupe and not score_order:
+        conds.append(
+            "(a.sha256 IS NULL OR a.id IN"
+            " (SELECT MIN(id) FROM assets WHERE sha256 IS NOT NULL GROUP BY sha256))"
+        )
+    if favorited is not None:
+        conds.append("a.favorited = ?")
+        where_params.append(1 if favorited else 0)
+    if place is not None:
+        p_sql, p_params = place.sql_condition("a.id")
+        conds.append(p_sql)
+        where_params.extend(p_params)
+    if files is not None:
+        f_sql, f_params = files.sql_condition(conn, "a")
+        conds.append(f_sql)
+        where_params.extend(f_params)
+
+    # Evaluate the Python regex predicate after indexed SQL filters.
+    combined_match = "(" + " OR ".join(match_clauses) + ")"
+    conds.append(f"NOT {combined_match}" if invert else combined_match)
+
+    all_joins = [*score_joins, *text_joins]
+    join_sql = (" " + " ".join(all_joins)) if all_joins else ""
+    where_sql = f" WHERE {' AND '.join(conds)}"
+    all_params = [*score_join_params, *where_params]
+
+    total = int(
+        conn.execute(
+            f"SELECT COUNT(*) FROM assets a{join_sql}{where_sql}",  # noqa: S608
+            all_params,
+        ).fetchone()[0]
+    )
+    if total == 0:
+        return [], 0, {}, {}
+
+    if score_order:
+        order_sql = ", ".join([*score_order, "a.id DESC"])
+        score_select = ", s1.value AS _primary_score"
+    else:
+        direction = "DESC" if sort_desc else "ASC"
+        order_sql = f"a.taken_at IS NULL, a.taken_at {direction}, a.id {direction}"
+        score_select = ""
+
+    extra_select = (", " + ", ".join(select_cols)) if select_cols else ""
+    rows = conn.execute(
+        f"SELECT a.*{extra_select}{score_select}"  # noqa: S608
+        f" FROM assets a{join_sql}{where_sql}"
+        f" ORDER BY {order_sql} LIMIT ? OFFSET ?",
+        [*all_params, limit, offset],
+    ).fetchall()
+
+    multi_source = len(enabled) > 1
+    assets: list[AssetRow] = []
+    score_map: dict[int, float] = {}
+    snippets: dict[int, str] = {}
+    snippet_sources = [
+        (col_alias, field_key)
+        for field_key, col_alias in (
+            ("ocr", "_ocr_text"),
+            ("captions", "_cap_text"),
+            ("metadata", "_meta_text"),
+        )
+        if field_key in enabled
+    ]
+    for row in rows:
+        asset = _row_to_asset(row)
+        assets.append(asset)
+        if score_select:
+            score_map[asset.id] = float(row["_primary_score"])
+        if not invert:
+            for col_alias, field_key in snippet_sources:
+                raw_txt = str(row[col_alias] or "")
+                if not raw_txt:
+                    continue
+                excerpt = _highlight_regex(raw_txt, compiled)
+                if excerpt:
+                    if multi_source:
+                        snippets[asset.id] = f"{_TEXT_FIELD_LABELS[field_key]}: {excerpt}"
+                    else:
+                        snippets[asset.id] = excerpt
+                    break
+    return assets, total, score_map, snippets
+
+
+def search_fts_composed(
+    conn: sqlite3.Connection,
+    mode: str,
+    user_query: str,
+    *,
+    favorited: bool | None = None,
+    place: PlaceFilter | None = None,
+    files: FileFilter | None = None,
+    sort_by_date: bool = False,
+    sort_desc: bool = True,
+    score_criteria: list[SortCriterion] | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> tuple[list[AssetRow], int, dict[int, float], dict[int, str]]:
+    """Run FTS5 search (``text`` / ``captions`` / ``metadata``) composed with browse filters.
+
+    Returns ``(assets, total, score_map, snippets)`` where *snippets* maps
+    ``asset_id`` → raw highlighted text (containing ``OCR_SNIPPET_START/END``).
+    """
+    spec = _FTS_MODE_TABLES.get(mode)
+    if spec is None:
+        raise ValueError(f"Unsupported FTS search mode: {mode!r}")
+    table, fts_table, text_col, folded_col = spec
+
+    terms = parse_ocr_query(user_query)
+    if not terms:
+        return [], 0, {}, {}
+
+    match = build_ocr_fts_query([search_key(t) for t in terms])
+    short_terms = [t for t in terms if len(search_key(t)) < _FTS_MIN_TERM_CHARS]
+
+    score_joins, score_join_params, conds, where_params, score_order = _score_joins_and_filters(
+        score_criteria
+    )
+
+    if match:
+        base_from = (
+            f" FROM {fts_table}"
+            f" JOIN {table} src ON src.asset_id = {fts_table}.rowid"
+            " JOIN assets a ON a.id = src.asset_id"
+        )
+        base_where = [f"{fts_table} MATCH ?"]
+        base_params: list[Any] = [match]
+        rank_expr = f"bm25({fts_table})"
+    else:
+        base_from = f" FROM {table} src JOIN assets a ON a.id = src.asset_id"
+        base_where = [f"src.{folded_col} != ''"]
+        base_params = []
+        rank_expr = "0.0"
+
+    for t in short_terms:
+        base_where.append(f"src.{folded_col} LIKE ? ESCAPE '\\'")
+        base_params.append(_like_pattern(search_key(t)))
+
+    if favorited is not None:
+        conds.append("a.favorited = ?")
+        where_params.append(1 if favorited else 0)
+    if place is not None:
+        p_sql, p_params = place.sql_condition("a.id")
+        conds.append(p_sql)
+        where_params.extend(p_params)
+    if files is not None:
+        f_sql, f_params = files.sql_condition(conn, "a")
+        conds.append(f_sql)
+        where_params.extend(f_params)
+
+    join_sql = (" " + " ".join(score_joins)) if score_joins else ""
+    all_where = base_where + conds
+    where_sql = " WHERE " + " AND ".join(all_where)
+    all_params = [*score_join_params, *base_params, *where_params]
+
+    total = int(
+        conn.execute(
+            f"SELECT COUNT(*){base_from}{join_sql}{where_sql}",  # noqa: S608
+            all_params,
+        ).fetchone()[0]
+    )
+    if total == 0:
+        return [], 0, {}, {}
+
+    if score_order:
+        order_sql = ", ".join([*score_order, "a.id DESC"])
+        score_select = ", s1.value AS _primary_score"
+    elif sort_by_date:
+        direction = "DESC" if sort_desc else "ASC"
+        order_sql = f"a.taken_at IS NULL, a.taken_at {direction}, a.id {direction}"
+        score_select = ""
+    else:
+        order_sql = f"{rank_expr} ASC, a.id DESC"
+        score_select = ""
+
+    rows = conn.execute(
+        f"SELECT a.*, src.{text_col} AS _match_text{score_select}"  # noqa: S608
+        f"{base_from}{join_sql}{where_sql}"
+        f" ORDER BY {order_sql} LIMIT ? OFFSET ?",
+        [*all_params, limit, offset],
+    ).fetchall()
+
+    assets: list[AssetRow] = []
+    score_map: dict[int, float] = {}
+    snippets: dict[int, str] = {}
+    for row in rows:
+        asset = _row_to_asset(row)
+        assets.append(asset)
+        if score_select:
+            score_map[asset.id] = float(row["_primary_score"])
+        snippets[asset.id] = _highlight(str(row["_match_text"] or ""), terms)
+    return assets, total, score_map, snippets
+
+
+def list_assets_from_ids(
+    conn: sqlite3.Connection,
+    asset_ids: list[int],
+    *,
+    sort_by_date: bool = False,
+    sort_desc: bool = True,
+    score_criteria: list[SortCriterion] | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> tuple[list[AssetRow], int, dict[int, float]]:
+    """Return a sorted, paginated slice of *asset_ids* using SQL date or score ordering."""
+    unique_ids = list(dict.fromkeys(int(aid) for aid in asset_ids))
+    if not unique_ids:
+        return [], 0, {}
+
+    import json
+
+    ids_json = json.dumps(unique_ids)
+    score_joins, score_join_params, conds, where_params, score_order = _score_joins_and_filters(
+        score_criteria
+    )
+    base_from = " FROM json_each(?) j JOIN assets a ON a.id = CAST(j.value AS INTEGER)"
+    join_sql = (" " + " ".join(score_joins)) if score_joins else ""
+    where_sql = f" WHERE {' AND '.join(conds)}" if conds else ""
+    all_params: list[Any] = [ids_json, *score_join_params, *where_params]
+
+    total = int(
+        conn.execute(
+            f"SELECT COUNT(*){base_from}{join_sql}{where_sql}",  # noqa: S608
+            all_params,
+        ).fetchone()[0]
+    )
+    if total == 0:
+        return [], 0, {}
+
+    if score_order:
+        order_sql = ", ".join([*score_order, "a.id DESC"])
+        score_select = ", s1.value AS _primary_score"
+    elif sort_by_date:
+        direction = "DESC" if sort_desc else "ASC"
+        order_sql = f"a.taken_at IS NULL, a.taken_at {direction}, a.id {direction}"
+        score_select = ""
+    else:
+        order_sql = "j.rowid ASC"
+        score_select = ""
+
+    rows = conn.execute(
+        f"SELECT a.*{score_select}{base_from}{join_sql}{where_sql}"  # noqa: S608
+        f" ORDER BY {order_sql} LIMIT ? OFFSET ?",
+        [*all_params, limit, offset],
+    ).fetchall()
+
+    assets: list[AssetRow] = []
+    score_map: dict[int, float] = {}
+    for row in rows:
+        asset = _row_to_asset(row)
+        assets.append(asset)
+        if score_select:
+            score_map[asset.id] = float(row["_primary_score"])
+    return assets, total, score_map
+
+
+# ---------------------------------------------------------------------------
 # Filesystem folder tree (canonical paths + duplicate aliases)
 # ---------------------------------------------------------------------------
 

@@ -200,10 +200,16 @@ class TestSearchAPI:
         assert "error" in data or data["total"] == 0
 
     def test_search_page_returns_200(self, client_with_db: TestClient) -> None:
-        resp = client_with_db.get("/search")
+        resp = client_with_db.get("/search", follow_redirects=True)
         assert resp.status_code == 200
+        assert b'id="search-overlay"' in resp.content
         assert b">Visual<" in resp.content
-        assert b"Text in photo (OCR)" in resp.content
+        assert b">Text<" in resp.content
+        assert b'id="search-field-ocr"' in resp.content
+        assert b'id="search-field-captions"' in resp.content
+        assert b'id="search-field-metadata"' in resp.content
+        assert b'id="search-field-filename"' in resp.content
+        assert b'id="filter-name-not"' in resp.content
 
     def test_search_page_redirects_without_db(self, client_no_db: TestClient) -> None:
         resp = client_no_db.get("/search")
@@ -396,11 +402,11 @@ class TestJobsPageEmbedCard:
         assert resp.status_code == 200
         assert b"btn-embed" not in resp.content
 
-    def test_nav_bar_contains_search_link(self, client_with_db: TestClient) -> None:
+    def test_nav_bar_unifies_search_into_assets(self, client_with_db: TestClient) -> None:
         resp = client_with_db.get("/clip")
         assert resp.status_code == 200
-        assert b"/search" in resp.content
-        assert b"Search" in resp.content
+        assert b'href="/assets"' in resp.content
+        assert b'href="/search"' not in resp.content
 
     def test_nav_bar_contains_clip_link(self, client_with_db: TestClient) -> None:
         resp = client_with_db.get("/jobs")

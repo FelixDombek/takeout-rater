@@ -168,8 +168,12 @@ def create_app(
         The expression is now known to be slow, so the second attempt ignores
         it and the page says why.  Any other database error is passed on.
         """
-        name = request.query_params.get("name", "")[:500]  # as cut off by the browse routes
-        timed_out = "user-defined function" in str(exc) and is_slow_name_regex(name)
+        raw_pattern = (request.query_params.get("q") or request.query_params.get("name") or "")[
+            :500
+        ]
+        timed_out = "user-defined function" in str(exc) and (
+            is_slow_name_regex(raw_pattern) or is_slow_name_regex(raw_pattern.strip())
+        )
         if request.method == "GET" and timed_out:
             return RedirectResponse(str(request.url))
         raise exc
@@ -223,18 +227,36 @@ def create_app(
         templates = request.app.state.templates
         return templates.TemplateResponse("scoring.html", {"request": request})
 
-    @app.get("/search", response_class=HTMLResponse)
-    def search_page(request: Request, q: str = "", mode: str = "visual") -> HTMLResponse:
+    @app.get("/search", response_model=None)
+    def search_page(
+        request: Request,
+        q: str = "",
+        mode: str = "visual",
+        model: str = "",
+    ) -> RedirectResponse:
         if request.app.state.db_conn is None:
-            from fastapi.responses import RedirectResponse as _RR
+            return RedirectResponse(url="/setup")
+        from urllib.parse import urlencode
 
-            return _RR(url="/setup")  # type: ignore[return-value]
-        templates = request.app.state.templates
-        safe_mode = mode if mode in ("visual", "text", "metadata", "captions") else "visual"
-        return templates.TemplateResponse(
-            "search.html",
-            {"request": request, "query": q, "mode": safe_mode},
-        )
+        raw_mode = (mode or "visual").strip().lower()
+        params: dict[str, str] = {}
+        if q:
+            params["q"] = q
+        if raw_mode == "text":
+            # Legacy /search?mode=text links refer to OCR text search.
+            params["search_mode"] = "text"
+            params["search_fields"] = "ocr"
+        elif raw_mode in ("ocr", "captions", "metadata", "filename"):
+            params["search_mode"] = "text"
+            params["search_fields"] = raw_mode
+        elif raw_mode == "all":
+            params["search_mode"] = "text"
+        elif q:
+            params["search_mode"] = "visual"
+        if model:
+            params["search_model"] = model
+        target = f"/assets?{urlencode(params)}" if params else "/assets"
+        return RedirectResponse(url=target, status_code=307)
 
     @app.get("/clip", response_class=HTMLResponse)
     def clip_page(request: Request) -> HTMLResponse:

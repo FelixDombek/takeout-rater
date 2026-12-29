@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from takeout_rater.db.queries import (
+    ALL_TEXT_SEARCH_FIELDS,
     AssetRow,
     FileFilter,
     PageCursor,
@@ -32,7 +33,11 @@ from takeout_rater.db.queries import (
     get_asset_metadata,
     get_asset_place,
     get_asset_scores,
+    get_assets_by_ids,
+    get_caption_stats,
     get_clip_embedding_for_asset,
+    get_metadata_stats,
+    get_ocr_stats,
     get_ocr_text,
     get_phash,
     get_taken_at_range,
@@ -40,13 +45,16 @@ from takeout_rater.db.queries import (
     list_assets,
     list_assets_by_score,
     list_assets_deduped,
+    list_assets_from_ids,
     list_assets_multi_sort,
     list_available_score_metrics_with_variants,
     list_clip_user_tags,
     list_excluded_folders,
     list_folder_tree,
+    list_matching_asset_ids,
     list_place_facets,
     list_view_presets,
+    search_text_composed,
 )
 from takeout_rater.indexing.metadata import (
     deserialize_pnginfo,
@@ -342,6 +350,15 @@ def _parse_place(country: str | None, region: str | None, city: str | None) -> P
     return None if pf.is_empty() else pf
 
 
+def _parse_search_fields(raw: str | None) -> tuple[str, ...]:
+    """Parse comma-separated text search fields, defaulting to all 4 when unset."""
+    if not raw or not raw.strip():
+        return ALL_TEXT_SEARCH_FIELDS
+    wanted = {part.strip().lower() for part in raw.split(",") if part.strip()}
+    selected = tuple(f for f in ALL_TEXT_SEARCH_FIELDS if f in wanted)
+    return selected or ALL_TEXT_SEARCH_FIELDS
+
+
 def _clean_name_regex(name: str | None) -> tuple[str | None, str | None]:
     """Validate the ``name`` query param; return ``(regex, error message)``.
 
@@ -454,6 +471,13 @@ def browse_assets(
     country: str | None = None,
     region: str | None = None,
     city: str | None = None,
+    q: str | None = None,
+    search_mode: str | None = None,
+    search_fields: str | None = None,
+    search_invert: str | None = None,
+    search_model: str = "auto",
+    min_sim: str | None = None,
+    top_k: str | None = None,
     name: str | None = None,
     name_not: str | None = None,
     view: str = "grid",
@@ -468,44 +492,57 @@ def browse_assets(
     conn: sqlite3.Connection = Depends(_get_conn),  # noqa: B008
     photos_root: Path | None = Depends(_get_photos_root),  # noqa: B008
 ) -> Response:
-    """Render the browse page with paginated asset thumbnails.
+    """Render the unified browse & search page with paginated asset thumbnails.
 
     Photos in folders on the excluded list (see ``/api/excluded-folders``) are
-    always left out.
-
-    Query parameters:
-    - ``page``: 1-based page number (default 1).
-    - ``favorited``: ``"1"`` to show only favorited assets.
-    - ``sort_by``: ``"scorer_id:variant_id:metric_key"`` to sort by a score metric
-      (e.g. ``"blur:default:sharpness"``).  Only scored assets are shown.
-    - ``min_score`` / ``max_score``: Inclusive score range for the primary
-      sort metric.  Blank or non-numeric values are silently ignored.
-    - ``sort_desc``: ``"1"`` (default) to sort descending; ``"0"`` for ascending.
-    - ``sort_by_2`` … ``sort_by_4``: Optional secondary / tertiary / quaternary
-      sort metrics, each in ``"scorer_id:variant_id:metric_key"`` form.  Each can
-      have its own ``min_score_N`` / ``max_score_N`` range filter and
-      ``sort_desc_N`` direction flag.
-      Secondary+ criteria use LEFT JOINs: assets without a secondary score still
-      appear, sorted last.
-    - ``dedupe``: ``"1"`` (default) to hide exact duplicate files (same SHA-256
-      content hash); ``"0"`` to show all physical copies.
-    - ``country`` / ``region`` / ``city``: Optional place filters (ISO country
-      code, first-level region name, city name) matched against
-      ``asset_places``.  Only geotagged photos with a looked-up place match.
-    - ``name``: regular expression searched in the filename, ignoring
-      case.  ``name_not=1`` shows the files that do not match instead.  An
-      invalid expression is ignored and reported in the sidebar.
-    - ``partial``: ``"1"`` to return only a card fragment (for infinite scroll
-      fetch requests); ``"0"`` (default) to return the full page.
-    - ``cursor_dir`` / ``cursor_key`` / ``cursor_id``: optional keyset position
-      (see :class:`PageCursor`) for partial requests.  ``after`` + the last
-      card of page N-1, or ``before`` + the first card of page N+1, return
-      page N without stepping over all earlier rows.  ``cursor_key`` is the
-      card's sort value (``taken_at`` or score; empty for no date).  Ignored
-      for multi-level sorts, which always use ``page``.
+    always left out.  Supports two top-level search modes — ``visual`` (semantic
+    embeddings) and ``text`` (regex across any combination of ``ocr``,
+    ``captions``, ``metadata``, and ``filename``) — plus a global invert toggle,
+    all composable with folder tree, Favorites, Place, Excluded folders, and
+    multi-level score sorting/filtering.
     """
+    # Normalize unified search query + top-level mode (Visual | Text) + text
+    # fields; preserve legacy ``name=`` and per-source ``search_mode=`` URLs so
+    # old bookmarks and tests stay valid.
+    raw_mode = (search_mode or "").strip().lower()
+    invert_active = search_invert == "1" or name_not == "1"
+    if q is None and name is not None:
+        effective_q = name
+        effective_mode = "text"
+        effective_fields: tuple[str, ...] = ("filename",)
+    else:
+        effective_q = q or ""
+        if raw_mode in ("", "visual", "clip"):
+            effective_mode = "visual"
+            effective_fields = _parse_search_fields(search_fields)
+        elif raw_mode == "text":
+            effective_mode = "text"
+            effective_fields = _parse_search_fields(search_fields)
+        elif raw_mode in ("ocr", "captions", "metadata", "filename"):
+            effective_mode = "text"
+            effective_fields = _parse_search_fields(search_fields) if search_fields else (raw_mode,)
+        else:
+            effective_mode = "visual"
+            effective_fields = ALL_TEXT_SEARCH_FIELDS
+
+    search_query = effective_q.strip()
+    search_active = bool(search_query)
+    ranked_search_active = search_active and effective_mode == "visual"
+
+    eff_min_sim = _parse_score(min_sim) if effective_mode == "visual" else None
+    eff_top_k = 200
+    if top_k is not None and top_k.strip():
+        try:
+            eff_top_k = max(1, min(10_000, int(top_k.strip())))
+        except ValueError:
+            eff_top_k = 200
+
     place = _parse_place(country, region, city)
-    name_regex, name_error = _clean_name_regex(name)
+    text_regex: str | None = None
+    name_error: str | None = None
+    if effective_mode == "text" and search_active:
+        text_regex, name_error = _clean_name_regex(effective_q)
+    text_search_ready = bool(effective_mode == "text" and text_regex)
     excluded_folders = list_excluded_folders(conn)
     view_mode = "fs" if view == "fs" else "grid"
     selected_folder = (
@@ -518,8 +555,8 @@ def browse_assets(
         else selected_folder
     )
     files = _file_filter(
-        name_regex,
-        name_not,
+        None,
+        None,
         excluded_folders,
         folder=effective_folder,
         folder_recursive=include_subfolders,
@@ -542,14 +579,26 @@ def browse_assets(
     fav_filter: bool | None = True if favorited == "1" else None
     dedup_enabled = dedupe != "0"
 
-    sort_parsed = _parse_sort_by(sort_by)
-    cursor = _parse_cursor(cursor_dir, cursor_key, cursor_id) if is_partial else None
+    sort_by_date = sort_by == "date"
+    sort_parsed = None if sort_by_date else _parse_sort_by(sort_by)
+    cursor = (
+        _parse_cursor(cursor_dir, cursor_key, cursor_id)
+        if (is_partial and not ranked_search_active and not text_search_ready and not sort_by_date)
+        else None
+    )
     # Normalize sort_by: use the canonical form when valid, None when malformed.
     # This prevents untrusted query text from being propagated into template links.
-    canonical_sort_by: str | None = None
+    canonical_sort_by: str | None = "date" if sort_by_date else None
 
-    # Score map: asset_id → score value (populated when sorting by score)
+    # Score map: asset_id → primary sort score; sim_map: visual cosine similarity;
+    # snippet_map: FTS5 match snippet HTML.
     score_map: dict[int, float] = {}
+    sim_map: dict[int, float] = {}
+    snippet_map: dict[int, object] = {}
+    search_error: str | None = None
+    search_notice: dict[str, str] | None = None
+    search_used_model: str = ""
+    visual_top_k_applied: int | None = None
 
     # Parse descending flags; default to True (descending) when not explicitly "0".
     eff_desc = sort_desc != "0"
@@ -578,24 +627,213 @@ def browse_assets(
         extra_criteria.append((f"{sid}:{vid}:{mkey}", eff_mn, eff_mx, eff_sd))
         canonical_extra.append((f"{sid}:{vid}:{mkey}", eff_mn, eff_mx, eff_sd))
 
-    # Determine whether we are in multi-sort mode.
-    use_multi_sort = sort_parsed is not None and len(extra_criteria) > 0
-
+    all_score_criteria: list[SortCriterion] = []
     if sort_parsed is not None:
         scorer_id, variant_id, metric_key = sort_parsed
         canonical_sort_by = f"{scorer_id}:{variant_id}:{metric_key}"
+        all_score_criteria.append(
+            SortCriterion(scorer_id, variant_id, metric_key, eff_min, eff_max, eff_desc)
+        )
+        for sb_canon, eff_mn, eff_mx, eff_sd in extra_criteria:
+            s_id, v_id, m_key = sb_canon.split(":")
+            all_score_criteria.append(SortCriterion(s_id, v_id, m_key, eff_mn, eff_mx, eff_sd))
 
+    # Determine whether we are in multi-sort mode.
+    use_multi_sort = sort_parsed is not None and len(extra_criteria) > 0
+
+    if ranked_search_active and effective_mode == "visual":
+        import numpy as np
+
+        from takeout_rater.api.search import _get_search_index, _resolve_model
+        from takeout_rater.db.queries import CLIP_L14_MODEL_KEY
+        from takeout_rater.embeddings import search_backbones
+
+        model_key = _resolve_model(request, conn, search_model)
+        search_used_model = model_key
+        if (
+            model_key != CLIP_L14_MODEL_KEY
+            and not search_backbones.get_backbone(model_key).available()
+        ):
+            search_error = f"{model_key} is not installed (SigLIP 2 needs open-clip-torch>=2.31)."
+            assets = []
+            count_total = lambda: 0  # noqa: E731
+        else:
+            index = _get_search_index(request, conn, model_key)
+            if index is None:
+                label = search_backbones.get_backbone(model_key).label
+                search_notice = {
+                    "text": f"No {label} embeddings computed yet. Run Rescan on the Jobs page to compute embeddings.",
+                    "href": "/jobs#card-rescan",
+                    "link_label": "Open Jobs →",
+                }
+                assets = []
+                count_total = lambda: 0  # noqa: E731
+            else:
+                try:
+                    query_vec = search_backbones.encode_text(model_key, search_query)
+                except Exception as exc:  # noqa: BLE001
+                    search_error = f"Visual search failed: {exc}"
+                    assets = []
+                    count_total = lambda: 0  # noqa: E731
+                else:
+                    if query_vec.shape[0] != index.embeddings.shape[1]:
+                        search_error = (
+                            f"Embedding dimension mismatch for {model_key}; recompute embeddings."
+                        )
+                        assets = []
+                        count_total = lambda: 0  # noqa: E731
+                    else:
+                        cand_ids = index.asset_ids
+                        cand_scores = index.embeddings @ query_vec.astype(np.float32)
+
+                        has_sql_filter = bool(
+                            fav_filter is not None
+                            or place is not None
+                            or files is not None
+                            or all_score_criteria
+                        )
+                        if has_sql_filter:
+                            allowed = list_matching_asset_ids(
+                                conn,
+                                favorited=fav_filter,
+                                place=place,
+                                files=files,
+                                score_criteria=all_score_criteria or None,
+                            )
+                            if allowed:
+                                mask = np.fromiter(
+                                    (int(aid) in allowed for aid in cand_ids),
+                                    dtype=bool,
+                                    count=cand_ids.shape[0],
+                                )
+                                cand_ids = cand_ids[mask]
+                                cand_scores = cand_scores[mask]
+                            else:
+                                cand_ids = np.empty(0, dtype=np.int64)
+                                cand_scores = np.empty(0, dtype=np.float32)
+
+                        if eff_min_sim is not None and cand_scores.shape[0] > 0:
+                            sim_mask = (
+                                cand_scores < float(eff_min_sim)
+                                if invert_active
+                                else cand_scores >= float(eff_min_sim)
+                            )
+                            cand_ids = cand_ids[sim_mask]
+                            cand_scores = cand_scores[sim_mask]
+
+                        rank_scores = cand_scores if invert_active else -cand_scores
+                        n_cand = int(cand_scores.shape[0])
+                        if n_cand == 0:
+                            assets = []
+                            count_total = lambda: 0  # noqa: E731
+                        elif sort_by_date or all_score_criteria:
+                            # Explicit date/score sort: cap to top_k when no min_sim is set so
+                            # low-similarity unrelated photos don't dominate the result list.
+                            if eff_min_sim is None and n_cand > eff_top_k:
+                                top_idx = np.argpartition(rank_scores, eff_top_k - 1)[:eff_top_k]
+                                top_idx = top_idx[np.argsort(rank_scores[top_idx], kind="stable")]
+                                cand_ids = cand_ids[top_idx]
+                                cand_scores = cand_scores[top_idx]
+                                visual_top_k_applied = eff_top_k
+                            sim_lookup = {
+                                int(aid): round(float(sc), 3)
+                                for aid, sc in zip(cand_ids, cand_scores, strict=True)
+                            }
+                            assets, visual_total, score_map = list_assets_from_ids(
+                                conn,
+                                [int(aid) for aid in cand_ids],
+                                sort_by_date=sort_by_date,
+                                sort_desc=eff_desc,
+                                score_criteria=all_score_criteria or None,
+                                limit=fetch_limit,
+                                offset=offset,
+                            )
+                            sim_map = {a.id: sim_lookup[a.id] for a in assets if a.id in sim_lookup}
+                            count_total = lambda _t=visual_total: _t  # noqa: E731
+                        else:
+                            end = min(n_cand, offset + fetch_limit)
+                            if offset >= n_cand:
+                                page_indices = np.empty(0, dtype=np.int64)
+                            else:
+                                top_idx = (
+                                    np.argpartition(rank_scores, end - 1)[:end]
+                                    if end < n_cand
+                                    else np.arange(n_cand)
+                                )
+                                top_idx = top_idx[np.argsort(rank_scores[top_idx], kind="stable")]
+                                page_indices = top_idx[offset:end]
+                            ordered_ids = [int(cand_ids[i]) for i in page_indices]
+                            by_id = get_assets_by_ids(conn, ordered_ids)
+                            assets = [by_id[aid] for aid in ordered_ids if aid in by_id]
+                            sim_map = {
+                                int(cand_ids[i]): round(float(cand_scores[i]), 3)
+                                for i in page_indices
+                                if int(cand_ids[i]) in by_id
+                            }
+                            count_total = lambda _t=n_cand: _t  # noqa: E731
+    elif text_search_ready:
+        assert text_regex is not None
+        from takeout_rater.api.search import _snippet_html
+
+        if (
+            not invert_active
+            and effective_fields == ("ocr",)
+            and get_ocr_stats(conn)["processed"] == 0
+        ):
+            search_notice = {
+                "text": "No photos have been read by OCR yet. Run OCR on the Jobs page to make text searchable.",
+                "href": "/jobs#card-ocr",
+                "link_label": "Run OCR on Jobs →",
+            }
+            assets = []
+            count_total = lambda: 0  # noqa: E731
+        elif (
+            not invert_active
+            and effective_fields == ("captions",)
+            and get_caption_stats(conn)["captioned"] == 0
+        ):
+            search_notice = {
+                "text": "No photos have captions yet. Run Auto-Captioning on the Jobs page first.",
+                "href": "/jobs#card-caption",
+                "link_label": "Run Captioning on Jobs →",
+            }
+            assets = []
+            count_total = lambda: 0  # noqa: E731
+        elif (
+            not invert_active
+            and effective_fields == ("metadata",)
+            and get_metadata_stats(conn)["indexed"] == 0
+        ):
+            search_notice = {
+                "text": "No photo metadata has been indexed yet. Run Rescan on the Jobs page to index EXIF, PNGInfo, and sidecar JSON.",
+                "href": "/jobs#card-rescan",
+                "link_label": "Run Rescan on Jobs →",
+            }
+            assets = []
+            count_total = lambda: 0  # noqa: E731
+        else:
+            assets, text_total, score_map, raw_snippets = search_text_composed(
+                conn,
+                text_regex,
+                effective_fields,
+                invert=invert_active,
+                dedupe=dedup_enabled,
+                favorited=fav_filter,
+                place=place,
+                files=files,
+                sort_desc=eff_desc,
+                score_criteria=all_score_criteria or None,
+                limit=fetch_limit,
+                offset=offset,
+            )
+            snippet_map = {aid: _snippet_html(s) for aid, s in raw_snippets.items() if s}
+            count_total = lambda _t=text_total: _t  # noqa: E731
+    elif sort_parsed is not None:
+        scorer_id, variant_id, metric_key = sort_parsed
         if use_multi_sort:
-            criteria = [
-                SortCriterion(scorer_id, variant_id, metric_key, eff_min, eff_max, eff_desc)
-            ]
-            for sb_canon, eff_mn, eff_mx, eff_sd in extra_criteria:
-                s_id, v_id, m_key = sb_canon.split(":")
-                criteria.append(SortCriterion(s_id, v_id, m_key, eff_mn, eff_mx, eff_sd))
-
             asset_score_pairs = list_assets_multi_sort(
                 conn,
-                criteria,
+                all_score_criteria,
                 limit=fetch_limit,
                 offset=offset,
                 favorited=fav_filter,
@@ -607,7 +845,7 @@ def browse_assets(
             count_total = partial_fn(
                 count_assets_multi_sort,
                 conn,
-                criteria,
+                all_score_criteria,
                 favorited=fav_filter,
                 place=place,
                 files=files,
@@ -643,10 +881,14 @@ def browse_assets(
                 max_score=eff_max,
             )
     elif dedup_enabled:
+        date_order = (
+            "taken_at ASC, id ASC" if (sort_by_date and not eff_desc) else "taken_at DESC, id DESC"
+        )
         assets = list_assets_deduped(
             conn,
             limit=fetch_limit,
             offset=offset,
+            order_by=date_order,
             cursor=cursor,
             favorited=fav_filter,
             place=place,
@@ -656,10 +898,14 @@ def browse_assets(
             count_assets_deduped, conn, favorited=fav_filter, place=place, files=files
         )
     else:
+        date_order = (
+            "taken_at ASC, id ASC" if (sort_by_date and not eff_desc) else "taken_at DESC, id DESC"
+        )
         assets = list_assets(
             conn,
             limit=fetch_limit,
             offset=offset,
+            order_by=date_order,
             cursor=cursor,
             favorited=fav_filter,
             place=place,
@@ -670,7 +916,13 @@ def browse_assets(
     if is_range:
         return JSONResponse({"asset_ids": [a.id for a in assets]})
 
-    if cursor is not None and cursor.direction == "before" and not use_multi_sort:
+    if (
+        cursor is not None
+        and cursor.direction == "before"
+        and not use_multi_sort
+        and not ranked_search_active
+        and not text_search_ready
+    ):
         # "before" pages end where the requested page's successor starts, so a
         # next page always exists; the extra row (if any) is at the front.
         has_more = True
@@ -690,6 +942,8 @@ def browse_assets(
                 "page": page,
                 "has_more": has_more,
                 "score_map": score_map,
+                "sim_map": sim_map,
+                "snippet_map": snippet_map,
                 "thumb_v": thumb_v,
             },
         )
@@ -766,6 +1020,8 @@ def browse_assets(
             "sort_desc": eff_desc,
             "sort_options": sort_options,
             "score_map": score_map,
+            "sim_map": sim_map,
+            "snippet_map": snippet_map,
             "thumb_v": thumb_v,
             "min_score": eff_min,
             "max_score": eff_max,
@@ -773,13 +1029,31 @@ def browse_assets(
             # so the template can render them without index-specific variable names.
             "extra_sort_criteria": canonical_extra,
             "presets": presets,
-            # dedupe is only actively applied when not sorting by score metric
-            "dedupe": dedup_enabled and sort_parsed is None,
-            "name_regex": name or "",
-            "name_not": name_not == "1",
+            # dedupe is only actively applied when not sorting by score metric or ranked search
+            "dedupe": dedup_enabled and sort_parsed is None and not ranked_search_active,
+            "search_query": effective_q,
+            "search_mode": effective_mode,
+            "search_fields": list(effective_fields),
+            "all_text_fields": list(ALL_TEXT_SEARCH_FIELDS),
+            "search_invert": invert_active,
+            "search_model": search_model,
+            "search_used_model": search_used_model,
+            "search_active": search_active,
+            "ranked_search_active": ranked_search_active,
+            "search_error": search_error or name_error,
+            "search_notice": search_notice,
+            "min_sim": eff_min_sim,
+            "top_k": eff_top_k,
+            "visual_top_k_applied": visual_top_k_applied,
+            "name_regex": (
+                effective_q
+                if (effective_mode == "text" and effective_fields == ("filename",))
+                else ""
+            ),
+            "name_not": invert_active,
             "name_error": name_error,
             "excluded_folders": excluded_folders,
-            "filters_active": bool(files or place or fav_filter),
+            "filters_active": bool(files or place or fav_filter or search_active),
             "place": place,
             "place_facets": place_facets,
             "places_total": places_total,
