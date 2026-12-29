@@ -27,6 +27,7 @@ from takeout_rater.db.queries import (
     count_assets_with_score,
     get_asset_alias_paths,
     get_asset_by_id,
+    get_asset_caption,
     get_asset_faces,
     get_asset_metadata,
     get_asset_place,
@@ -837,6 +838,7 @@ def asset_detail(
 
     place = get_asset_place(conn, asset_id)
     ocr_row = get_ocr_text(conn, asset_id)
+    caption_row = get_asset_caption(conn, asset_id)
     thumbs_dir = getattr(request.app.state, "thumbs_dir", None)
     faces, faces_json = _prepare_asset_faces(conn, asset, thumbs_dir)
 
@@ -876,6 +878,7 @@ def asset_detail(
         "faces": faces,
         "faces_json": faces_json,
         "ocr": ocr_row,
+        "caption": caption_row,
         "excluded_folders": list_excluded_folders(conn),
         "is_queued_delete": is_queued_delete,
         "is_inflight_delete": is_inflight_delete,

@@ -230,7 +230,7 @@ def create_app(
 
             return _RR(url="/setup")  # type: ignore[return-value]
         templates = request.app.state.templates
-        safe_mode = mode if mode in ("visual", "text", "metadata") else "visual"
+        safe_mode = mode if mode in ("visual", "text", "metadata", "captions") else "visual"
         return templates.TemplateResponse(
             "search.html",
             {"request": request, "query": q, "mode": safe_mode},

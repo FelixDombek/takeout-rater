@@ -240,6 +240,20 @@ class DeleteResult:
     failed_assets: int = 0
     errors: list[str] = field(default_factory=list)
     cancelled: bool = False
+    untrashed_relpaths: list[str] = field(default_factory=list)
+    untrashed_sidecars: list[str] = field(default_factory=list)
+
+
+@dataclass
+class TrashFilesResult:
+    """Outcome of :func:`trash_relpaths`."""
+
+    files_trashed: int = 0
+    failed_files: int = 0
+    remaining_relpaths: list[str] = field(default_factory=list)
+    remaining_sidecars: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    cancelled: bool = False
 
 
 def _is_within_root(path: Path, root_resolved: Path) -> bool:
@@ -309,17 +323,14 @@ def delete_assets(
     # (e.g. original + "-edited" copy) is only trashed when NO surviving asset
     # still references it.
     sidecar_refs: dict[str, set[int]] = {}
-    if physical:
-        candidate_sidecars = list(
-            dict.fromkeys(sc for _, sc in asset_info.values() if sc is not None)
-        )
-        for chunk in _chunks(candidate_sidecars):
-            marks = ",".join("?" * len(chunk))
-            for ref_id, sc in conn.execute(
-                f"SELECT id, sidecar_relpath FROM assets WHERE sidecar_relpath IN ({marks})",  # noqa: S608
-                chunk,
-            ).fetchall():
-                sidecar_refs.setdefault(str(sc), set()).add(int(ref_id))
+    candidate_sidecars = list(dict.fromkeys(sc for _, sc in asset_info.values() if sc is not None))
+    for chunk in _chunks(candidate_sidecars):
+        marks = ",".join("?" * len(chunk))
+        for ref_id, sc in conn.execute(
+            f"SELECT id, sidecar_relpath FROM assets WHERE sidecar_relpath IN ({marks})",  # noqa: S608
+            chunk,
+        ).fetchall():
+            sidecar_refs.setdefault(str(sc), set()).add(int(ref_id))
 
     db_delete_ids: list[int] = []
     for idx, aid in enumerate(existing_ids, start=1):
@@ -406,12 +417,130 @@ def delete_assets(
             raise
 
         result.assets_deleted = len(db_delete_ids)
+        if not physical:
+            deleted_set = set(db_delete_ids)
+            seen_rel: set[str] = set()
+            seen_sc: set[str] = set()
+            for aid in db_delete_ids:
+                rp, sc = asset_info[aid]
+                for candidate_rp in (rp, *alias_map.get(aid, [])):
+                    if candidate_rp not in seen_rel:
+                        seen_rel.add(candidate_rp)
+                        result.untrashed_relpaths.append(candidate_rp)
+                if sc and sc not in seen_sc and not (sidecar_refs.get(sc, set()) - deleted_set):
+                    seen_sc.add(sc)
+                    result.untrashed_sidecars.append(sc)
         for aid in db_delete_ids:
             thumb = _thumb_path(thumbs_dir, aid)
             with contextlib.suppress(OSError):
                 if thumb.exists():
                     thumb.unlink()
                     result.thumbnails_removed += 1
+
+    return result
+
+
+def trash_relpaths(
+    conn: sqlite3.Connection,
+    relpaths: list[str],
+    sidecars: list[str],
+    *,
+    photos_root: Path | None,
+    trash_fn: Callable[[str], None] | None = None,
+    on_progress: Callable[[int, int, str], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+) -> TrashFilesResult:
+    """Move previously DB-deleted photo files and unshared sidecars to Trash.
+
+    Any path currently referenced by a live row in ``assets`` or ``asset_paths``
+    is skipped so a re-indexed photo is never accidentally removed.  Failed or
+    cancelled paths are returned on :class:`TrashFilesResult` so the caller can
+    offer a retry.
+    """
+    result = TrashFilesResult()
+    unique_relpaths = list(dict.fromkeys(relpaths))
+    unique_sidecars = list(dict.fromkeys(sidecars))
+    if not unique_relpaths and not unique_sidecars:
+        return result
+
+    if photos_root is None or not photos_root.is_dir():
+        raise ValueError("Photos folder is not reachable for physical deletion.")
+    root_resolved = photos_root.resolve()
+    if trash_fn is None:
+        from send2trash import send2trash
+
+        trash_fn = send2trash
+
+    # Defensive check: never trash a file or sidecar referenced by a live DB asset.
+    live_relpaths: set[str] = set()
+    for chunk in _chunks(unique_relpaths):
+        marks = ",".join("?" * len(chunk))
+        for (rp,) in conn.execute(
+            f"SELECT relpath FROM assets WHERE relpath IN ({marks})",  # noqa: S608
+            chunk,
+        ).fetchall():
+            live_relpaths.add(str(rp))
+        for (rp,) in conn.execute(
+            f"SELECT relpath FROM asset_paths WHERE relpath IN ({marks})",  # noqa: S608
+            chunk,
+        ).fetchall():
+            live_relpaths.add(str(rp))
+
+    live_sidecars: set[str] = set()
+    for chunk in _chunks(unique_sidecars):
+        marks = ",".join("?" * len(chunk))
+        for (sc,) in conn.execute(
+            f"SELECT sidecar_relpath FROM assets WHERE sidecar_relpath IN ({marks})",  # noqa: S608
+            chunk,
+        ).fetchall():
+            if sc:
+                live_sidecars.add(str(sc))
+
+    work_images = [rp for rp in unique_relpaths if rp not in live_relpaths]
+    work_sidecars = [sc for sc in unique_sidecars if sc not in live_sidecars]
+    items: list[tuple[str, bool]] = [
+        *((rp, False) for rp in work_images),
+        *((sc, True) for sc in work_sidecars),
+    ]
+    total = len(items)
+    if total == 0:
+        return result
+
+    for idx, (rp, is_sidecar) in enumerate(items, start=1):
+        if cancel_check is not None and cancel_check():
+            result.cancelled = True
+            for rem_rp, rem_is_sc in items[idx - 1 :]:
+                if rem_is_sc:
+                    result.remaining_sidecars.append(rem_rp)
+                else:
+                    result.remaining_relpaths.append(rem_rp)
+            break
+
+        if on_progress is not None:
+            on_progress(idx - 1, total, rp)
+
+        target = photos_root / rp
+        if not _is_within_root(target, root_resolved):
+            result.errors.append(f"Refused to delete path outside library: {rp}")
+            result.failed_files += 1
+            if on_progress is not None:
+                on_progress(idx, total, rp)
+            continue
+
+        if target.exists():
+            try:
+                trash_fn(str(target))
+                result.files_trashed += 1
+            except Exception as exc:  # noqa: BLE001
+                result.errors.append(f"{rp}: {exc}")
+                result.failed_files += 1
+                if is_sidecar:
+                    result.remaining_sidecars.append(rp)
+                else:
+                    result.remaining_relpaths.append(rp)
+
+        if on_progress is not None:
+            on_progress(idx, total, rp)
 
     return result
 

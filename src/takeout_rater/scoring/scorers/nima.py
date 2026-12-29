@@ -236,15 +236,10 @@ class NIMAScorer(BaseScorer):
 
     @classmethod
     def is_available(cls) -> bool:
-        """Return ``True`` when required dependencies are importable."""
-        try:
-            import PIL  # noqa: F401
-            import pyiqa  # noqa: F401
-            import torch  # noqa: F401
+        """Return ``True`` when required dependencies are installed."""
+        from takeout_rater.scoring.scorers.base import modules_available
 
-            return True
-        except ImportError:
-            return False
+        return modules_available("PIL", "pyiqa", "torch")
 
     # ------------------------------------------------------------------
     # Lazy model loading
@@ -266,8 +261,11 @@ class NIMAScorer(BaseScorer):
                 f"Expected one of: {list(_VARIANT_PYIQA_METRIC)}"
             )
 
-        import pyiqa
-        import torch
+        from takeout_rater.scoring.scorers.base import ml_import_lock
+
+        with ml_import_lock():
+            import pyiqa
+            import torch
 
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self._model = pyiqa.create_metric(metric_name, device=str(device))

@@ -90,8 +90,11 @@ def get_clip_model() -> tuple[Any, Any, Any, Any]:
         if _clip_model is not None:
             return _clip_model, _preprocess, _tokenizer, _device
 
-        import open_clip
-        import torch
+        from takeout_rater.scoring.scorers.base import ml_import_lock
+
+        with ml_import_lock():
+            import open_clip
+            import torch
 
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -356,12 +359,7 @@ def get_clip_onnx_session(
 
 
 def is_available() -> bool:
-    """Return ``True`` when required CLIP dependencies are importable."""
-    try:
-        import open_clip  # noqa: F401
-        import PIL  # noqa: F401
-        import torch  # noqa: F401
+    """Return ``True`` when required CLIP dependencies are installed."""
+    from takeout_rater.scoring.scorers.base import modules_available
 
-        return True
-    except ImportError:
-        return False
+    return modules_available("open_clip", "PIL", "torch")

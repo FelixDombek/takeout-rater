@@ -184,15 +184,10 @@ class CafeStyleScorer(BaseScorer):
 
     @classmethod
     def is_available(cls) -> bool:
-        """Return ``True`` when required runtime dependencies are importable."""
-        try:
-            import PIL  # noqa: F401
-            import torch  # noqa: F401
-            import transformers  # noqa: F401
+        """Return ``True`` when required runtime dependencies are installed."""
+        from takeout_rater.scoring.scorers.base import modules_available
 
-            return True
-        except ImportError:
-            return False
+        return modules_available("PIL", "torch", "transformers")
 
     # ------------------------------------------------------------------
     # Lazy model loading
@@ -219,8 +214,11 @@ class CafeStyleScorer(BaseScorer):
             self._trt = trt
             return
 
-        import torch
-        from transformers import pipeline
+        from takeout_rater.scoring.scorers.base import ml_import_lock
+
+        with ml_import_lock():
+            import torch
+            from transformers import pipeline
 
         use_cuda = torch.cuda.is_available()
         device = 0 if use_cuda else -1

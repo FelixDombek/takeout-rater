@@ -32,6 +32,7 @@ from takeout_rater.indexing.thumbnailer import thumb_path_for_id
 from takeout_rater.scoring.scorers.base import (
     BaseScorer,
     LibraryScorer,
+    ScorerNotApplicableError,
     ScoringCancelled,
     scoring_cancel_scope,
 )
@@ -102,6 +103,37 @@ def _score_batch_with_context(
         ) from exc
 
 
+def _score_batch_with_prompts_context(
+    scorer: BaseScorer,
+    paths: list[Path],
+    prompts: list[str],
+    scorer_id: str,
+    variant_id: str,
+) -> list[dict[str, float]]:
+    """Call ``scorer.score_batch_with_prompts(paths, prompts)`` with error context."""
+    try:
+        return scorer.score_batch_with_prompts(paths, prompts)
+    except ScoringCancelled:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        _MAX_SHOWN = 3
+        shown = [str(p) for p in paths[:_MAX_SHOWN]]
+        suffix = f", … (+{len(paths) - _MAX_SHOWN} more)" if len(paths) > _MAX_SHOWN else ""
+        asset_summary = ", ".join(shown) + suffix
+        _logger.error(
+            "Scorer %r (variant %r) failed on %d asset(s) [%s]: %s",
+            scorer_id,
+            variant_id,
+            len(paths),
+            asset_summary,
+            exc,
+        )
+        raise RuntimeError(
+            f"Scorer {scorer_id!r} (variant {variant_id!r}) failed on "
+            f"{len(paths)} asset(s) [{asset_summary}]: {exc}"
+        ) from exc
+
+
 def _score_pairs(
     conn: sqlite3.Connection,
     scorer: BaseScorer,
@@ -110,12 +142,16 @@ def _score_pairs(
     variant_id: str,
     embeddings: dict[int, bytes] | None = None,
 ) -> tuple[list[dict[str, float]], int]:
-    """Score ``(asset_id, thumb_path)`` pairs, using stored embeddings when possible.
+    """Score ``(asset_id, thumb_path)`` pairs, using stored embeddings or prompts when needed.
 
     For scorers whose :meth:`~BaseScorer.embedding_model_key` is non-``None``,
     assets with a stored embedding for that model are scored directly from
     that vector (no image decode, no vision forward pass); the rest go through
     :meth:`~BaseScorer.score_batch` on their thumbnails as before.
+
+    For scorers whose :attr:`~BaseScorer.requires_prompt` is ``True``, each
+    asset's prompt is resolved from embedded PNGInfo/EXIF metadata or stored
+    Florence-2 captions; assets without either are skipped (empty dict).
 
     Args:
         embeddings: Pre-fetched ``{asset_id: blob}``; looked up when ``None``.
@@ -123,6 +159,22 @@ def _score_pairs(
     Returns:
         ``(score_dicts, n_from_embeddings)`` with one dict per pair, in order.
     """
+    if getattr(scorer, "requires_prompt", False):
+        from takeout_rater.captioning.prompts import resolve_asset_prompts
+
+        resolved = resolve_asset_prompts(conn, [aid for aid, _ in pairs])
+        prompted_idx = [i for i, (aid, _) in enumerate(pairs) if aid in resolved]
+        results: list[dict[str, float]] = [{} for _ in pairs]
+        if prompted_idx:
+            sub_paths = [pairs[i][1] for i in prompted_idx]
+            sub_prompts = [resolved[pairs[i][0]][0] for i in prompted_idx]
+            sub_scores = _score_batch_with_prompts_context(
+                scorer, sub_paths, sub_prompts, scorer_id, variant_id
+            )
+            for i, score in zip(prompted_idx, sub_scores, strict=True):
+                results[i] = score
+        return results, 0
+
     model_key = scorer.embedding_model_key()
     if model_key is None:
         paths = [p for _, p in pairs]
@@ -360,19 +412,44 @@ def run_scorer(
     stream_all_assets = False
     select_start = time.perf_counter()
     if asset_ids is None:
-        variant_metrics = spec.metrics_for_variant(variant_id)
-        if skip_existing and variant_metrics:
-            variant_spec = next((v for v in spec.variants if v.variant_id == variant_id), None)
-            first_metric = (
-                variant_spec.primary_metric_key
-                if variant_spec is not None and variant_spec.primary_metric_key is not None
-                else variant_metrics[0].key
-            )
-            asset_ids = list_asset_ids_without_score(
-                conn, scorer_id, variant_id, first_metric, scorer_version=scorer_version
-            )
+        if getattr(scorer, "requires_prompt", False):
+            from takeout_rater.captioning.prompts import list_promptable_asset_ids
+
+            promptable = list_promptable_asset_ids(conn)
+            if not promptable:
+                raise ScorerNotApplicableError(
+                    f"{spec.display_name} needs an embedded generation prompt or an "
+                    "auto-generated caption. Run Auto-Captioning (Florence-2) on the "
+                    "Jobs or Search page first."
+                )
+            variant_metrics = spec.metrics_for_variant(variant_id)
+            if skip_existing and variant_metrics:
+                variant_spec = next((v for v in spec.variants if v.variant_id == variant_id), None)
+                first_metric = (
+                    variant_spec.primary_metric_key
+                    if variant_spec is not None and variant_spec.primary_metric_key is not None
+                    else variant_metrics[0].key
+                )
+                unscored = list_asset_ids_without_score(
+                    conn, scorer_id, variant_id, first_metric, scorer_version=scorer_version
+                )
+                asset_ids = [aid for aid in unscored if aid in promptable]
+            else:
+                asset_ids = sorted(promptable)
         else:
-            stream_all_assets = True
+            variant_metrics = spec.metrics_for_variant(variant_id)
+            if skip_existing and variant_metrics:
+                variant_spec = next((v for v in spec.variants if v.variant_id == variant_id), None)
+                first_metric = (
+                    variant_spec.primary_metric_key
+                    if variant_spec is not None and variant_spec.primary_metric_key is not None
+                    else variant_metrics[0].key
+                )
+                asset_ids = list_asset_ids_without_score(
+                    conn, scorer_id, variant_id, first_metric, scorer_version=scorer_version
+                )
+            else:
+                stream_all_assets = True
     _diag_add("score_target_select_seconds", time.perf_counter() - select_start)
 
     # Nothing to score — return early.
@@ -682,7 +759,11 @@ def _decode_or_none(path: Path, cancel_check: Callable[[], bool] | None = None) 
 
 
 def _target_asset_ids(
-    conn: sqlite3.Connection, scorer: BaseScorer, skip_existing: bool
+    conn: sqlite3.Connection,
+    scorer: BaseScorer,
+    skip_existing: bool,
+    *,
+    promptable_ids: set[int] | None = None,
 ) -> list[int]:
     """Return the asset IDs *scorer* still needs to score (all when not skipping)."""
     spec = scorer.spec()
@@ -695,10 +776,14 @@ def _target_asset_ids(
             if variant_spec is not None and variant_spec.primary_metric_key is not None
             else variant_metrics[0].key
         )
-        return list_asset_ids_without_score(
+        ids = list_asset_ids_without_score(
             conn, spec.scorer_id, variant_id, first_metric, scorer_version=spec.version
         )
-    return [int(r[0]) for r in conn.execute("SELECT id FROM assets ORDER BY id").fetchall()]
+    else:
+        ids = [int(r[0]) for r in conn.execute("SELECT id FROM assets ORDER BY id").fetchall()]
+    if getattr(scorer, "requires_prompt", False) and promptable_ids is not None:
+        ids = [aid for aid in ids if aid in promptable_ids]
+    return ids
 
 
 def _decode_workers() -> int:
@@ -828,7 +913,21 @@ def run_scorer_group(
             on_diagnostics(dict(diagnostics))
 
     select_start = time.perf_counter()
-    targets = [set(_target_asset_ids(conn, s, skip_existing)) for s in scorers]
+    promptable_ids: set[int] | None = None
+    if any(getattr(s, "requires_prompt", False) for s in scorers):
+        from takeout_rater.captioning.prompts import list_promptable_asset_ids
+
+        promptable_ids = list_promptable_asset_ids(conn)
+        if not promptable_ids and all(getattr(s, "requires_prompt", False) for s in scorers):
+            names = ", ".join(s.spec().display_name for s in scorers)
+            raise ScorerNotApplicableError(
+                f"{names} need an embedded generation prompt or an auto-generated "
+                "caption. Run Auto-Captioning (Florence-2) on the Jobs or Search page first."
+            )
+    targets = [
+        set(_target_asset_ids(conn, s, skip_existing, promptable_ids=promptable_ids))
+        for s in scorers
+    ]
     union = sorted(set().union(*targets)) if targets else []
     _add("score_target_select_seconds", time.perf_counter() - select_start)
     total = len(union)

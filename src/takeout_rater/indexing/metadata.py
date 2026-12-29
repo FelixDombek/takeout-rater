@@ -545,13 +545,158 @@ def _parse_sd_kv_line(line: str) -> list[dict[str, str]] | None:
     return pairs
 
 
+_SWARMUI_PARAM_LABELS: dict[str, str] = {
+    "model": "Model",
+    "steps": "Steps",
+    "cfgscale": "CFG scale",
+    "seed": "Seed",
+    "sampler": "Sampler",
+    "scheduler": "Scheduler",
+    "aspectratio": "Aspect ratio",
+    "width": "Width",
+    "height": "Height",
+    "images": "Images",
+    "batchsize": "Batch size",
+    "automaticvae": "Automatic VAE",
+    "vae": "VAE",
+    "loras": "LoRAs",
+    "loraweights": "LoRA weights",
+    "swarm_version": "SwarmUI version",
+    "refinermodel": "Refiner model",
+    "refinercontrolpercentage": "Refiner control",
+    "refinerupscale": "Refiner upscale",
+    "refinerupscalemethod": "Refiner upscaler",
+    "clipstopatlayer": "CLIP skip",
+    "initimagecreativity": "Denoising strength",
+    "variationseed": "Variation seed",
+    "variationseedstrength": "Variation strength",
+    "date": "Date",
+    "prep_time": "Prep time",
+    "generation_time": "Generation time",
+}
+
+
+def _format_swarmui_key(key: str) -> str:
+    """Convert a SwarmUI JSON key into a readable table label."""
+    cleaned = key.strip()
+    mapped = _SWARMUI_PARAM_LABELS.get(cleaned.lower())
+    if mapped is not None:
+        return mapped
+    return cleaned.replace("_", " ").strip().capitalize()
+
+
+def _format_swarmui_value(value: Any) -> str:
+    """Format a SwarmUI JSON parameter value as a clean display string."""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return str(int(value)) if value.is_integer() else str(value)
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, list):
+        if not value:
+            return ""
+        if all(isinstance(x, (str, int, float, bool)) for x in value):
+            parts = [_format_swarmui_value(x) for x in value]
+            return ", ".join(p for p in parts if p)
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, dict):
+        if not value:
+            return ""
+        return json.dumps(value, ensure_ascii=False)
+    return str(value).strip()
+
+
+def _parse_swarmui_parameters(text: str) -> list[dict[str, str]] | None:
+    """Parse SwarmUI JSON metadata (``sui_image_params``) into table rows."""
+    stripped = text.strip()
+    if not (stripped.startswith("{") and stripped.endswith("}")):
+        return None
+    try:
+        data = json.loads(stripped)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    params = data.get("sui_image_params")
+    if not isinstance(params, dict) or not params:
+        return None
+
+    rows: list[dict[str, str]] = []
+    prompt = _format_swarmui_value(params.get("prompt"))
+    if prompt:
+        rows.append({"key": "Prompt", "value": prompt})
+    neg_raw = params.get("negativeprompt")
+    if neg_raw is None:
+        neg_raw = params.get("negative_prompt")
+    neg_prompt = _format_swarmui_value(neg_raw)
+    if neg_prompt:
+        rows.append({"key": "Negative prompt", "value": neg_prompt})
+
+    has_size = (
+        params.get("width") not in (None, "")
+        and params.get("height") not in (None, "")
+        and not isinstance(params.get("width"), (bool, dict, list))
+        and not isinstance(params.get("height"), (bool, dict, list))
+    )
+    size_emitted = False
+    for raw_k, raw_v in params.items():
+        lk = str(raw_k).strip().lower()
+        if lk in ("prompt", "negativeprompt", "negative_prompt"):
+            continue
+        if has_size and lk in ("width", "height"):
+            if not size_emitted:
+                w_str = _format_swarmui_value(params["width"])
+                h_str = _format_swarmui_value(params["height"])
+                if w_str and h_str:
+                    rows.append({"key": "Size", "value": f"{w_str}x{h_str}"})
+                size_emitted = True
+            continue
+        val_str = _format_swarmui_value(raw_v)
+        if not val_str:
+            continue
+        rows.append({"key": _format_swarmui_key(str(raw_k)), "value": val_str})
+
+    extra = data.get("sui_extra_data")
+    if isinstance(extra, dict):
+        for raw_k, raw_v in extra.items():
+            val_str = _format_swarmui_value(raw_v)
+            if not val_str:
+                continue
+            rows.append({"key": _format_swarmui_key(str(raw_k)), "value": val_str})
+
+    models = data.get("sui_models")
+    if isinstance(models, list):
+        for entry in models:
+            if not isinstance(entry, dict):
+                continue
+            param_name = str(entry.get("param") or "").strip()
+            prefix = _format_swarmui_key(param_name) if param_name else "Model"
+            model_file = _format_swarmui_value(entry.get("name"))
+            model_hash = _format_swarmui_value(entry.get("hash"))
+            if model_file:
+                rows.append({"key": f"{prefix} file", "value": model_file})
+            if model_hash:
+                rows.append({"key": f"{prefix} hash", "value": model_hash})
+
+    return rows or None
+
+
 def parse_sd_parameters(text: str) -> list[dict[str, str]] | None:
-    """Parse Stable Diffusion / A1111 / SD.Next ``parameters`` text into table rows.
+    """Parse Stable Diffusion / A1111 / SD.Next / SwarmUI parameters into table rows.
 
     Returns a list of ``{"key": ..., "value": ...}`` dicts when *text* follows
-    the ``Prompt / Negative prompt / Steps: ..., Size: ..., ...`` format, or
-    ``None`` if it does not match.
+    the ``Prompt / Negative prompt / Steps: ..., Size: ..., ...`` format or
+    SwarmUI's ``sui_image_params`` JSON schema, or ``None`` if it does not match.
     """
+    swarm_rows = _parse_swarmui_parameters(text)
+    if swarm_rows is not None:
+        return swarm_rows
+
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     while lines and not lines[-1].strip():
         lines.pop()
@@ -592,13 +737,13 @@ def parse_sd_parameters(text: str) -> list[dict[str, str]] | None:
 def enrich_pnginfo_entries(
     entries: list[dict[str, object]] | None,
 ) -> list[dict[str, object]] | None:
-    """Attach ``parsed_params`` to PNGInfo entries matching SD parameter syntax."""
+    """Attach ``parsed_params`` to PNGInfo entries matching SD or SwarmUI parameter syntax."""
     if not entries:
         return entries
     enriched: list[dict[str, object]] = []
     for entry in entries:
         item = dict(entry)
-        if not item.get("is_json") and isinstance(item.get("value"), str):
+        if isinstance(item.get("value"), str):
             parsed = parse_sd_parameters(str(item["value"]))
             if parsed:
                 item["parsed_params"] = parsed

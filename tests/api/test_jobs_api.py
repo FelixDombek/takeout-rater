@@ -60,6 +60,7 @@ def test_jobs_status_returns_list_by_default(client_no_db: TestClient) -> None:
         "send_immich_scores",
         "geocode",
         "ocr",
+        "caption",
         "trips",
         "smart_albums",
         "embedding_map",

@@ -108,14 +108,9 @@ class BRISQUEScorer(BaseScorer):
 
     @classmethod
     def is_available(cls) -> bool:
-        try:
-            import PIL  # noqa: F401
-            import piq  # noqa: F401
-            import torch  # noqa: F401
+        from takeout_rater.scoring.scorers.base import modules_available
 
-            return True
-        except ImportError:
-            return False
+        return modules_available("PIL", "piq", "torch")
 
     def score_batch(
         self,
@@ -145,9 +140,12 @@ class BRISQUEScorer(BaseScorer):
         if not image_paths:
             return []
 
-        import piq
-        import torch
-        from torchvision.transforms.functional import to_tensor
+        from takeout_rater.scoring.scorers.base import ml_import_lock
+
+        with ml_import_lock():
+            import piq
+            import torch
+            from torchvision.transforms.functional import to_tensor
 
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         non_blocking = device.type == "cuda"

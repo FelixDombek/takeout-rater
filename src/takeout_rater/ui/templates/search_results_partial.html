@@ -5,6 +5,7 @@
      {% if no_embeddings|default(false) %}data-no-embeddings="true"{% endif %}
      {% if no_ocr|default(false) %}data-no-ocr="true"{% endif %}
      {% if no_metadata|default(false) %}data-no-metadata="true"{% endif %}
+     {% if no_captions|default(false) %}data-no-captions="true"{% endif %}
      style="display:none"></div>
 {% for item in results %}
 <div class="card"
@@ -27,7 +28,7 @@
       {{ item.asset.filename }}
     </div>
     {% if item.snippet_html is defined %}
-    <div class="ocr-snippet" title="{{ 'Metadata match' if mode == 'metadata' else 'Text found in this photo' }}">{{ item.snippet_html }}</div>
+    <div class="ocr-snippet" title="{{ 'Caption match' if mode == 'captions' else ('Metadata match' if mode == 'metadata' else 'Text found in this photo') }}">{{ item.snippet_html }}</div>
     {% endif %}
   </a>
 </div>

@@ -206,15 +206,10 @@ class PyIQAScorer(BaseScorer):
 
     @classmethod
     def is_available(cls) -> bool:
-        """Return ``True`` when ``pyiqa`` and its core dependencies are importable."""
-        try:
-            import PIL  # noqa: F401
-            import pyiqa  # noqa: F401
-            import torch  # noqa: F401
+        """Return ``True`` when ``pyiqa`` and its core dependencies are installed."""
+        from takeout_rater.scoring.scorers.base import modules_available
 
-            return True
-        except ImportError:
-            return False
+        return modules_available("PIL", "pyiqa", "torch")
 
     # ------------------------------------------------------------------
     # Lazy model loading
@@ -229,8 +224,11 @@ class PyIQAScorer(BaseScorer):
         if self._metric is not None:
             return
 
-        import pyiqa
-        import torch
+        from takeout_rater.scoring.scorers.base import ml_import_lock
+
+        with ml_import_lock():
+            import pyiqa
+            import torch
 
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         metric_name = _VARIANT_METRIC.get(self.variant_id, self.variant_id)

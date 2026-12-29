@@ -65,31 +65,31 @@ def test_is_available_returns_bool() -> None:
 
 def test_is_available_false_when_open_clip_missing() -> None:
     """is_available() must return False when open_clip cannot be imported."""
-    import builtins
+    import importlib.util
 
-    real_import = builtins.__import__
+    real_find_spec = importlib.util.find_spec
 
-    def _mock_import(name: str, *args, **kwargs):  # type: ignore[no-untyped-def]
+    def _mock_find_spec(name: str, *args, **kwargs):  # type: ignore[no-untyped-def]
         if name == "open_clip":
-            raise ImportError("mocked missing open_clip")
-        return real_import(name, *args, **kwargs)
+            return None
+        return real_find_spec(name, *args, **kwargs)
 
-    with patch("builtins.__import__", side_effect=_mock_import):
+    with patch("importlib.util.find_spec", side_effect=_mock_find_spec):
         assert AestheticScorer.is_available() is False
 
 
 def test_is_available_false_when_torch_missing() -> None:
     """is_available() must return False when torch cannot be imported."""
-    import builtins
+    import importlib.util
 
-    real_import = builtins.__import__
+    real_find_spec = importlib.util.find_spec
 
-    def _mock_import(name: str, *args, **kwargs):  # type: ignore[no-untyped-def]
+    def _mock_find_spec(name: str, *args, **kwargs):  # type: ignore[no-untyped-def]
         if name == "torch":
-            raise ImportError("mocked missing torch")
-        return real_import(name, *args, **kwargs)
+            return None
+        return real_find_spec(name, *args, **kwargs)
 
-    with patch("builtins.__import__", side_effect=_mock_import):
+    with patch("importlib.util.find_spec", side_effect=_mock_find_spec):
         assert AestheticScorer.is_available() is False
 
 
