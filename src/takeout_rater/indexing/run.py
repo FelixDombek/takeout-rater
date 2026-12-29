@@ -250,23 +250,31 @@ def run_index(
     _diagnostics_lock = threading.Lock()
     _processing_start: float | None = None
     _diagnostics: dict[str, int | float | str] = {
+        "dirs_scanned": 0,
         "assets_found": 0,
         "assets_indexed": 0,
         "assets_new": 0,
         "assets_existing": 0,
+        "assets_aliases": 0,
+        "assets_errors": 0,
         "index_workers": 0,
         "thumbnails_generated": 0,
+        "thumbnails_reloaded": 0,
+        "thumbnails_pruned": 0,
+        "metadata_indexed": 0,
+        "metadata_commits": 0,
         "phashes_computed": 0,
+        "places_processed": 0,
+        "places_named": 0,
+        "places_removed": 0,
         "clip_embeddings_computed": 0,
         "clip_batches": 0,
-        "siglip2_embeddings_computed": 0,
-        "siglip2_batches": 0,
-        "siglip2_inference_seconds": 0.0,
         "clip_batch_items": 0,
         "clip_batch_size": 0,
         "clip_batch_last_size": 0,
         "clip_batch_max_size": 0,
         "clip_batch_fill_wait_seconds": 0.0,
+        "clip_gpu_lock_wait_seconds": 0.0,
         "clip_batch_inference_last_seconds": 0.0,
         "clip_batch_inference_max_seconds": 0.0,
         "clip_accelerator": "",
@@ -280,10 +288,37 @@ def run_index(
         "clip_tensor_queue_max": 0,
         "clip_inference_active_seconds": 0.0,
         "clip_first_inference_seconds": 0.0,
+        "siglip2_accelerator": "",
+        "siglip2_status": "",
+        "siglip2_providers": "",
+        "siglip2_embeddings_computed": 0,
+        "siglip2_batches": 0,
+        "siglip2_batch_items": 0,
+        "siglip2_batch_size": 0,
+        "siglip2_batch_last_size": 0,
+        "siglip2_batch_max_size": 0,
+        "siglip2_preprocess_workers": 0,
+        "siglip2_image_queue_size": 0,
+        "siglip2_image_queue_max": 0,
+        "siglip2_queue_wait_seconds": 0.0,
+        "siglip2_preprocess_seconds": 0.0,
+        "siglip2_tensor_queue_size": 0,
+        "siglip2_tensor_queue_max": 0,
+        "siglip2_tensor_queue_wait_seconds": 0.0,
+        "siglip2_batch_fill_wait_seconds": 0.0,
+        "siglip2_gpu_lock_wait_seconds": 0.0,
+        "siglip2_batch_inference_last_seconds": 0.0,
+        "siglip2_batch_inference_max_seconds": 0.0,
+        "siglip2_inference_active_seconds": 0.0,
+        "siglip2_first_inference_seconds": 0.0,
+        "siglip2_inference_seconds": 0.0,
+        "siglip2_write_seconds": 0.0,
         "scan_seconds": 0.0,
         "clip_warmup_wait_seconds": 0.0,
+        "siglip2_warmup_wait_seconds": 0.0,
         "processing_seconds": 0.0,
         "prune_seconds": 0.0,
+        "geocode_seconds": 0.0,
         "assets_pruned": 0,
         "asset_paths_pruned": 0,
         "asset_paths_promoted": 0,
@@ -295,6 +330,8 @@ def run_index(
         "db_claim_commit_seconds": 0.0,
         "db_claim_future_wait_seconds": 0.0,
         "db_claims_committed": 0,
+        "metadata_extract_seconds": 0.0,
+        "metadata_write_seconds": 0.0,
         "phash_write_seconds": 0.0,
         "phash_commits": 0,
         "thumbnail_seconds": 0.0,
@@ -303,6 +340,7 @@ def run_index(
         "thumbnail_decode_path_seconds": 0.0,
         "thumbnail_resize_seconds": 0.0,
         "thumbnail_write_seconds": 0.0,
+        "thumbnail_reload_seconds": 0.0,
         "thumbnails_from_bytes": 0,
         "thumbnails_from_path": 0,
         "phash_seconds": 0.0,
@@ -322,12 +360,19 @@ def run_index(
             snapshot["processing_seconds"] = time.perf_counter() - _processing_start
         assets_indexed = int(snapshot.get("assets_indexed", 0))
         thumbs = int(snapshot.get("thumbnails_generated", 0))
+        thumbs_reloaded = int(snapshot.get("thumbnails_reloaded", 0))
+        metadata_indexed = int(snapshot.get("metadata_indexed", 0))
         phashes = int(snapshot.get("phashes_computed", 0))
         clips = int(snapshot.get("clip_embeddings_computed", 0))
         clip_batches = int(snapshot.get("clip_batches", 0))
+        siglip2s = int(snapshot.get("siglip2_embeddings_computed", 0))
+        siglip2_batches = int(snapshot.get("siglip2_batches", 0))
         infer_started = float(snapshot.get("clip_inference_started_at", 0.0) or 0.0)
         if infer_started:
             snapshot["clip_inference_active_seconds"] = time.perf_counter() - infer_started
+        s2_infer_started = float(snapshot.get("siglip2_inference_started_at", 0.0) or 0.0)
+        if s2_infer_started:
+            snapshot["siglip2_inference_active_seconds"] = time.perf_counter() - s2_infer_started
         if assets_indexed:
             snapshot["sha_ms_per_asset"] = (
                 float(snapshot.get("sha_seconds", 0.0)) * 1000.0 / assets_indexed
@@ -348,6 +393,14 @@ def run_index(
             snapshot["thumbnail_ms_per_thumb"] = (
                 float(snapshot.get("thumbnail_seconds", 0.0)) * 1000.0 / thumbs
             )
+        if thumbs_reloaded:
+            snapshot["thumbnail_reload_ms_per_thumb"] = (
+                float(snapshot.get("thumbnail_reload_seconds", 0.0)) * 1000.0 / thumbs_reloaded
+            )
+        if metadata_indexed:
+            snapshot["metadata_ms_per_asset"] = (
+                float(snapshot.get("metadata_extract_seconds", 0.0)) * 1000.0 / metadata_indexed
+            )
         if phashes:
             snapshot["phash_ms_per_hash"] = (
                 float(snapshot.get("phash_seconds", 0.0)) * 1000.0 / phashes
@@ -362,6 +415,17 @@ def run_index(
             )
             snapshot["clip_inference_ms_per_batch"] = (
                 float(snapshot.get("clip_inference_seconds", 0.0)) * 1000.0 / clip_batches
+            )
+        if siglip2s:
+            snapshot["siglip2_inference_ms_per_embedding"] = (
+                float(snapshot.get("siglip2_inference_seconds", 0.0)) * 1000.0 / siglip2s
+            )
+        if siglip2_batches:
+            snapshot["siglip2_batch_avg_size"] = (
+                float(snapshot.get("siglip2_batch_items", 0.0)) / siglip2_batches
+            )
+            snapshot["siglip2_inference_ms_per_batch"] = (
+                float(snapshot.get("siglip2_inference_seconds", 0.0)) * 1000.0 / siglip2_batches
             )
         return snapshot
 
@@ -401,6 +465,7 @@ def run_index(
     # atexit handler waits for all workers to finish).
     _clip_warmup_ok = threading.Event()
     _siglip2_warmup_ok = threading.Event()
+    _siglip2_using_trt = False
     _want_siglip2 = (
         compute_siglip2
         if compute_siglip2 is not None
@@ -418,13 +483,17 @@ def run_index(
                 is_available,
             )
 
-            if is_available():
-                get_clip_model()
-                _clip_warmup_ok.set()  # only set after successful return
+            if not is_available():
+                _diag_set("clip_status", "unavailable")
+                return
+            _diag_set("clip_status", "warming up CLIP model")
+            get_clip_model()
+            _clip_warmup_ok.set()  # only set after successful return
         except Exception:  # noqa: BLE001
-            pass
+            _diag_set("clip_status", "warmup failed")
 
     def _warmup_siglip2() -> None:
+        nonlocal _siglip2_using_trt
         try:
             from takeout_rater.scoring.scorers.siglip2_backbone import (
                 get_siglip2_model,
@@ -433,20 +502,41 @@ def run_index(
             )
 
             if not is_available():
+                _diag_set("siglip2_status", "unavailable")
                 return
             # Prefer standalone TensorRT engine so we never load the 4.5 GB
             # PyTorch vision+text checkpoint into GPU VRAM unnecessarily.
             if _resolved_accel not in {"torch", "cuda", "cpu"}:
+                _diag_set("siglip2_status", "initializing TensorRT session")
                 trt_bundle = get_siglip2_trt_session(
                     max_batch_size=_siglip2_batch_size,
                     fp16=clip_fp16,
                 )
                 if trt_bundle is not None:
+                    trt_session = trt_bundle[0]
+                    get_providers = getattr(trt_session, "get_providers", None)
+                    raw_providers: Any = get_providers() if callable(get_providers) else ()
+                    providers = [str(p) for p in raw_providers]
+                    _siglip2_using_trt = True
+                    _diag_set("siglip2_accelerator", "tensorrt")
+                    _diag_set("siglip2_providers", ", ".join(providers))
+                    _diag_set(
+                        "siglip2_status",
+                        "TensorRT session ready; first batch may build engine",
+                    )
                     _siglip2_warmup_ok.set()
                     return
-            get_siglip2_model()
+            _diag_set("siglip2_status", "loading Torch SigLIP 2 model")
+            _model, _pre, _tok, device = get_siglip2_model()
+            _siglip2_using_trt = False
+            _diag_set(
+                "siglip2_accelerator",
+                "torch-cuda" if str(device).startswith("cuda") else "torch",
+            )
+            _diag_set("siglip2_status", "Torch SigLIP 2 model ready")
             _siglip2_warmup_ok.set()
         except Exception:  # noqa: BLE001
+            _diag_set("siglip2_status", "warmup failed")
             _log.debug("SigLIP 2 warmup skipped", exc_info=True)
 
     _warmup_thread = threading.Thread(target=_warmup_clip, daemon=True, name="clip-warmup")
@@ -457,11 +547,14 @@ def run_index(
             target=_warmup_siglip2, daemon=True, name="siglip2-warmup"
         )
         _siglip2_warmup_thread.start()
+    else:
+        _diag_set("siglip2_status", "disabled")
 
     def _on_dir_scanned(dirs_done: int, total_dirs: int, dir_name: str) -> None:
         progress.total_dirs = total_dirs
         progress.dirs_scanned = dirs_done
         progress.current_dir = dir_name
+        _diag_set("dirs_scanned", dirs_done)
         progress.diagnostics = _diag_snapshot()
         if on_progress:
             on_progress(progress)
@@ -494,11 +587,13 @@ def run_index(
         progress.diagnostics = _diag_snapshot()
         if on_progress:
             on_progress(progress)
-        _warmup_wait_start = time.perf_counter()
+        _clip_wait_start = time.perf_counter()
         _warmup_thread.join(timeout=300)
+        _diag_add("clip_warmup_wait_seconds", time.perf_counter() - _clip_wait_start)
         if _siglip2_warmup_thread is not None:
+            _s2_wait_start = time.perf_counter()
             _siglip2_warmup_thread.join(timeout=300)
-        _diag_add("clip_warmup_wait_seconds", time.perf_counter() - _warmup_wait_start)
+            _diag_add("siglip2_warmup_wait_seconds", time.perf_counter() - _s2_wait_start)
 
     # ── Phase 2: Processing ───────────────────────────────────────────────────
     progress.phase = "processing"
@@ -964,10 +1059,15 @@ def run_index(
                         "clip_batch_fill_wait_seconds",
                         time.perf_counter() - _batch_fill_start,
                     )
-                    _batch_infer_start = time.perf_counter()
+                    _lock_wait_start = time.perf_counter()
                     with _gpu_infer_lock:
+                        _diag_add(
+                            "clip_gpu_lock_wait_seconds",
+                            time.perf_counter() - _lock_wait_start,
+                        )
+                        _batch_infer_start = time.perf_counter()
                         embeddings_np = _encode_tensors(tensors)
-                    _batch_infer_seconds = time.perf_counter() - _batch_infer_start
+                        _batch_infer_seconds = time.perf_counter() - _batch_infer_start
                     _diag_set("clip_batch_inference_last_seconds", _batch_infer_seconds)
                     _diag_max("clip_batch_inference_max_seconds", _batch_infer_seconds)
                     rows = [
@@ -1011,14 +1111,20 @@ def run_index(
         _clip_thread.start()
 
     _siglip2_preprocess_workers = max(1, min(4, num_workers // 2))
-    _siglip2_image_queue: queue.Queue[object] = queue.Queue(
-        maxsize=max(_siglip2_batch_size, _siglip2_preprocess_workers * 8)
-    )
-    _siglip2_tensor_queue: queue.Queue[object] = queue.Queue(
-        maxsize=max(_siglip2_batch_size * 2, _siglip2_preprocess_workers * 8)
-    )
+    _siglip2_image_queue_max = max(_siglip2_batch_size, _siglip2_preprocess_workers * 8)
+    _siglip2_tensor_queue_max = max(_siglip2_batch_size * 2, _siglip2_preprocess_workers * 8)
+    _siglip2_image_queue: queue.Queue[object] = queue.Queue(maxsize=_siglip2_image_queue_max)
+    _siglip2_tensor_queue: queue.Queue[object] = queue.Queue(maxsize=_siglip2_tensor_queue_max)
     _siglip2_image_sentinel = object()
     _siglip2_tensor_sentinel = object()
+    _diag_set("siglip2_batch_size", _siglip2_batch_size)
+    _diag_set("siglip2_preprocess_workers", _siglip2_preprocess_workers)
+    _diag_set("siglip2_image_queue_max", _siglip2_image_queue_max)
+    _diag_set("siglip2_tensor_queue_max", _siglip2_tensor_queue_max)
+
+    def _diag_siglip2_queue_sizes() -> None:
+        _diag_set("siglip2_image_queue_size", _siglip2_image_queue.qsize())
+        _diag_set("siglip2_tensor_queue_size", _siglip2_tensor_queue.qsize())
 
     def _siglip2_batch_worker() -> None:
         import numpy as np
@@ -1032,14 +1138,27 @@ def run_index(
         def _siglip2_preprocess_worker() -> None:
             while True:
                 item = _siglip2_image_queue.get()
+                _diag_siglip2_queue_sizes()
                 if item is _siglip2_image_sentinel:
                     _siglip2_image_queue.task_done()
                     _siglip2_tensor_queue.put(_siglip2_tensor_sentinel)
+                    _diag_siglip2_queue_sizes()
                     break
                 asset_id, relpath, img = item  # type: ignore[misc]
                 try:
+                    _s2_pre_start = time.perf_counter()
                     arr = preprocess_siglip2_uint8(img)
+                    _diag_add(
+                        "siglip2_preprocess_seconds",
+                        time.perf_counter() - _s2_pre_start,
+                    )
+                    _s2_tensor_wait_start = time.perf_counter()
                     _siglip2_tensor_queue.put((asset_id, relpath, arr))
+                    _diag_siglip2_queue_sizes()
+                    _diag_add(
+                        "siglip2_tensor_queue_wait_seconds",
+                        time.perf_counter() - _s2_tensor_wait_start,
+                    )
                 except Exception:  # noqa: BLE001
                     _log.warning("SigLIP 2 preprocessing failed for %r", relpath, exc_info=True)
                 finally:
@@ -1061,6 +1180,7 @@ def run_index(
             sentinels_seen = 0
             while True:
                 item = _siglip2_tensor_queue.get()
+                _diag_siglip2_queue_sizes()
                 if item is _siglip2_tensor_sentinel:
                     _siglip2_tensor_queue.task_done()
                     sentinels_seen += 1
@@ -1069,7 +1189,8 @@ def run_index(
                     continue
 
                 batch = [item]
-                deadline = time.perf_counter() + _clip_batch_fill_wait_seconds
+                _batch_fill_start = time.perf_counter()
+                deadline = _batch_fill_start + _clip_batch_fill_wait_seconds
                 while len(batch) < _siglip2_batch_size:
                     if sentinels_seen >= _siglip2_preprocess_workers:
                         break
@@ -1078,6 +1199,7 @@ def run_index(
                         break
                     try:
                         next_item = _siglip2_tensor_queue.get(timeout=min(0.05, remaining))
+                        _diag_siglip2_queue_sizes()
                     except queue.Empty:
                         continue
                     if next_item is _siglip2_tensor_sentinel:
@@ -1094,16 +1216,56 @@ def run_index(
                 try:
                     asset_ids = [entry[0] for entry in batch]  # type: ignore[index]
                     arrays = [entry[2] for entry in batch]  # type: ignore[index]
+                    _diag_add(
+                        "siglip2_batch_fill_wait_seconds",
+                        time.perf_counter() - _batch_fill_start,
+                    )
                     batch_u8 = np.stack(arrays, axis=0)
-                    infer_start = time.perf_counter()
+                    first_s2_batch = int(_diagnostics.get("siglip2_batches", 0)) == 0
+                    _lock_wait_start = time.perf_counter()
                     with _gpu_infer_lock:
-                        embs = encode_siglip2_uint8_batch(
-                            batch_u8,
-                            max_batch_size=_siglip2_batch_size,
-                            accelerator=_clip_accelerator,
-                            fp16=clip_fp16,
+                        _diag_add(
+                            "siglip2_gpu_lock_wait_seconds",
+                            time.perf_counter() - _lock_wait_start,
                         )
-                    _diag_add("siglip2_inference_seconds", time.perf_counter() - infer_start)
+                        if first_s2_batch:
+                            _diag_set(
+                                "siglip2_status",
+                                "TensorRT first inference / engine build"
+                                if _siglip2_using_trt
+                                else "Torch SigLIP 2 first inference",
+                            )
+                        else:
+                            _diag_set(
+                                "siglip2_status",
+                                "TensorRT inference"
+                                if _siglip2_using_trt
+                                else "Torch SigLIP 2 inference",
+                            )
+                        infer_start = time.perf_counter()
+                        _diag_set("siglip2_inference_started_at", infer_start)
+                        try:
+                            embs = encode_siglip2_uint8_batch(
+                                batch_u8,
+                                max_batch_size=_siglip2_batch_size,
+                                accelerator=_clip_accelerator,
+                                fp16=clip_fp16,
+                            )
+                        finally:
+                            _diag_set("siglip2_inference_started_at", 0.0)
+                            _diag_set("siglip2_inference_active_seconds", 0.0)
+                        infer_seconds = time.perf_counter() - infer_start
+                    if first_s2_batch:
+                        _diag_set("siglip2_first_inference_seconds", infer_seconds)
+                    _diag_set(
+                        "siglip2_status",
+                        "TensorRT inference ready"
+                        if _siglip2_using_trt
+                        else "Torch SigLIP 2 inference ready",
+                    )
+                    _diag_add("siglip2_inference_seconds", infer_seconds)
+                    _diag_set("siglip2_batch_inference_last_seconds", infer_seconds)
+                    _diag_max("siglip2_batch_inference_max_seconds", infer_seconds)
                     _diag_inc("siglip2_batches")
                     rows = [
                         (
@@ -1115,6 +1277,7 @@ def run_index(
                         )
                         for j, aid in enumerate(asset_ids)
                     ]
+                    _s2_write_start = time.perf_counter()
                     wconn.executemany(
                         "INSERT OR REPLACE INTO image_embeddings"
                         " (asset_id, model_key, dim, embedding, computed_at)"
@@ -1122,7 +1285,11 @@ def run_index(
                         rows,
                     )
                     wconn.commit()
+                    _diag_add("siglip2_write_seconds", time.perf_counter() - _s2_write_start)
                     _diag_inc("siglip2_embeddings_computed", len(rows))
+                    _diag_inc("siglip2_batch_items", len(rows))
+                    _diag_set("siglip2_batch_last_size", len(rows))
+                    _diag_max("siglip2_batch_max_size", len(rows))
                 except Exception:  # noqa: BLE001
                     _log.warning("SigLIP 2 batch embedding failed", exc_info=True)
                 finally:
@@ -1148,15 +1315,30 @@ def run_index(
     def _enqueue_siglip2(asset_id: int, relpath: str, img_rgb: object) -> None:
         if _siglip2_thread is None:
             return
+        _s2_queue_wait_start = time.perf_counter()
         while True:
             if not _siglip2_thread.is_alive():
+                _diag_add(
+                    "siglip2_queue_wait_seconds",
+                    time.perf_counter() - _s2_queue_wait_start,
+                )
                 return
             if cancel_check is not None and cancel_check():
+                _diag_add(
+                    "siglip2_queue_wait_seconds",
+                    time.perf_counter() - _s2_queue_wait_start,
+                )
                 return
             try:
                 _siglip2_image_queue.put((asset_id, relpath, img_rgb), timeout=0.25)
+                _diag_siglip2_queue_sizes()
+                _diag_add(
+                    "siglip2_queue_wait_seconds",
+                    time.perf_counter() - _s2_queue_wait_start,
+                )
                 return
             except queue.Full:
+                _diag_siglip2_queue_sizes()
                 continue
 
     def _enqueue_clip(asset_id: int, relpath: str, img_rgb: object) -> None:
@@ -1329,8 +1511,10 @@ def run_index(
         claim_results: list[tuple[Future, tuple[int, bool, bool, bool] | BaseException]] = []
         claim_seconds = 0.0
         phash_seconds = 0.0
+        metadata_seconds = 0.0
         n_claims = 0
         n_phash = 0
+        n_metadata_writes = 0
         try:
             # IMMEDIATE takes the write lock up front.  A deferred BEGIN would
             # read under a snapshot that a concurrent commit (e.g. the CLIP
@@ -1386,10 +1570,12 @@ def run_index(
                                 commit=False,
                             ),
                         )
+                        n_metadata_writes += 1
                     except _BatchAbortedError:
                         raise
                     except Exception:  # noqa: BLE001
                         _log.warning("Asset metadata write failed", exc_info=True)
+                    metadata_seconds += time.perf_counter() - item_start
                 elif kind == "metadata_sidecar_sync":
                     try:
                         from takeout_rater.db.queries import (
@@ -1401,14 +1587,14 @@ def run_index(
                             deserialize_pnginfo,
                         )
 
-                        def _sync_sidecar(item: object = item) -> None:
+                        def _sync_sidecar(item: object = item) -> bool:
                             aid = int(item["asset_id"])  # type: ignore[index]
                             new_sidecar = item["sidecar_json"]  # type: ignore[index]
                             existing_meta = get_asset_metadata(wconn, aid)
                             if existing_meta is None:
-                                return
+                                return False
                             if existing_meta["sidecar_json"] == new_sidecar:
-                                return
+                                return False
                             exif_val = existing_meta["exif_json"]
                             png_raw = existing_meta["pnginfo_json"]
                             upsert_asset_metadata(
@@ -1422,12 +1608,15 @@ def run_index(
                                 ),
                                 commit=False,
                             )
+                            return True
 
-                        _run_in_savepoint(wconn, _sync_sidecar)
+                        if _run_in_savepoint(wconn, _sync_sidecar):
+                            n_metadata_writes += 1
                     except _BatchAbortedError:
                         raise
                     except Exception:  # noqa: BLE001
                         _log.warning("Asset sidecar metadata sync failed", exc_info=True)
+                    metadata_seconds += time.perf_counter() - item_start
             commit_start = time.perf_counter()
             wconn.commit()
             commit_seconds = time.perf_counter() - commit_start
@@ -1451,9 +1640,9 @@ def run_index(
                     fut.set_exception(exc.__cause__ or exc)
             return
 
-        # Split the shared commit between claims and pHash rows so neither
-        # counter double-counts time spent on the other.
-        n_items = max(1, n_claims + n_phash)
+        # Split the shared commit across claims, pHash rows, and metadata rows
+        # so no counter double-counts time spent on the others.
+        n_items = max(1, n_claims + n_phash + n_metadata_writes)
         if n_claims:
             _diag_add("db_claim_writer_seconds", claim_seconds)
             _diag_add("db_claim_commit_seconds", commit_seconds * n_claims / n_items)
@@ -1461,6 +1650,14 @@ def run_index(
         if n_phash:
             _diag_add("phash_write_seconds", phash_seconds + commit_seconds * n_phash / n_items)
             _diag_inc("phash_commits")
+        if metadata_seconds or n_metadata_writes:
+            _diag_add(
+                "metadata_write_seconds",
+                metadata_seconds + (commit_seconds * n_metadata_writes / n_items),
+            )
+        if n_metadata_writes:
+            _diag_inc("metadata_indexed", n_metadata_writes)
+            _diag_inc("metadata_commits")
         for fut, outcome in claim_results:
             if isinstance(outcome, BaseException):
                 fut.set_exception(outcome)
@@ -1531,6 +1728,7 @@ def run_index(
         try:
             _process_one_inner(asset_file, relpath)
         except Exception:
+            _diag_inc("assets_errors")
             _log.exception("Unexpected error processing asset %r – skipping", relpath)
 
     def _process_one_inner(asset_file: Any, relpath: str) -> None:  # noqa: PLR0912,PLR0915
@@ -1608,6 +1806,8 @@ def run_index(
         asset_id, is_new, is_alias, content_changed = _claim_asset(row, [relpath])
         _diag_add("db_claim_seconds", time.perf_counter() - _claim_start)
         _diag_inc("assets_new" if is_new else "assets_existing")
+        if is_alias:
+            _diag_inc("assets_aliases")
         _log.debug("Claimed asset %r → id=%d is_new=%s", relpath, asset_id, is_new)
 
         # Update progress (guarded by separate lock; emission is throttled).
@@ -1639,6 +1839,7 @@ def run_index(
         # guarantees correctness after a database reset.
         if is_new or not thumb.exists():
             _thumb_start = time.perf_counter()
+            _meta_inline_dt = 0.0
             generated_thumb = False
             if file_bytes:
                 try:
@@ -1654,8 +1855,11 @@ def run_index(
 
                     allow_large_local_images()
                     with Image.open(io.BytesIO(file_bytes)) as full_img:
+                        _meta_inline_start = time.perf_counter()
                         exif_json = extract_exif_from_image(full_img)
                         pnginfo_entries = extract_pnginfo_from_image(full_img)
+                        _meta_inline_dt = time.perf_counter() - _meta_inline_start
+                        _diag_add("metadata_extract_seconds", _meta_inline_dt)
                         extracted_img_meta = True
                         thumb_img, thumb_timings = generate_thumbnail_from_image_timed(
                             full_img, thumb
@@ -1692,10 +1896,14 @@ def run_index(
                     _log.debug("Path thumbnail generation failed for %r", relpath, exc_info=True)
                     with contextlib.suppress(OSError):
                         thumb.unlink(missing_ok=True)
-            _diag_add("thumbnail_seconds", time.perf_counter() - _thumb_start)
+            _diag_add(
+                "thumbnail_seconds",
+                max(0.0, (time.perf_counter() - _thumb_start) - _meta_inline_dt),
+            )
 
         # Store/refresh raw sidecar JSON, EXIF, and PNGInfo in asset_metadata (+ FTS5).
         if not is_alias:
+            _meta_start = time.perf_counter()
             if (
                 is_new
                 or asset_id not in _ids_with_metadata
@@ -1752,6 +1960,7 @@ def run_index(
                         "sidecar_json": sidecar_raw_json,
                     }
                 )
+            _diag_add("metadata_extract_seconds", time.perf_counter() - _meta_start)
 
         # Compute phash + CLIP for assets that are missing these records.
         # For new assets both are always absent.  For assets already in the DB
@@ -1767,12 +1976,14 @@ def run_index(
 
         if needs_phash or needs_clip or needs_siglip2:
             if thumb_img is None and thumb.exists():
+                _reload_start = time.perf_counter()
                 try:
                     import io
 
                     from PIL import Image
 
                     thumb_img = Image.open(io.BytesIO(thumb.read_bytes()))
+                    _diag_inc("thumbnails_reloaded")
                 except ImportError:
                     pass
                 except Exception:
@@ -1781,6 +1992,8 @@ def run_index(
                         relpath,
                         exc_info=True,
                     )
+                finally:
+                    _diag_add("thumbnail_reload_seconds", time.perf_counter() - _reload_start)
 
             if thumb_img is not None:
                 if needs_phash:
@@ -1885,6 +2098,7 @@ def run_index(
         _diag_set("assets_pruned", pruned.assets_removed)
         _diag_set("asset_paths_pruned", pruned.paths_removed)
         _diag_set("asset_paths_promoted", pruned.paths_promoted)
+        _diag_set("thumbnails_pruned", pruned.thumbnails_removed)
         _diag_set("prune_seconds", time.perf_counter() - _prune_start)
         # The final state reports the last real indexing phase (existing contract).
         progress.phase = "processing"

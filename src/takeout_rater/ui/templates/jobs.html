@@ -635,17 +635,20 @@
       thumbnail_decode_bytes_seconds: true,
       thumbnail_resize_seconds: true,
       thumbnail_write_seconds: true,
+      thumbnail_reload_seconds: true,
+      metadata_extract_seconds: true,
       phash_seconds: true,
-      clip_queue_wait_seconds: true
+      clip_queue_wait_seconds: true,
+      siglip2_queue_wait_seconds: true
     };
     if (indexWorkerKeys[key]) {
       return diagnostics.index_workers ? ' /' + diagnostics.index_workers : '';
     }
-    if (key === 'clip_preprocess_seconds') {
+    if (key === 'clip_preprocess_seconds' || key === 'clip_tensor_queue_wait_seconds') {
       return diagnostics.clip_preprocess_workers ? ' /' + diagnostics.clip_preprocess_workers : '';
     }
-    if (key === 'clip_tensor_queue_wait_seconds') {
-      return diagnostics.clip_preprocess_workers ? ' /' + diagnostics.clip_preprocess_workers : '';
+    if (key === 'siglip2_preprocess_seconds' || key === 'siglip2_tensor_queue_wait_seconds') {
+      return diagnostics.siglip2_preprocess_workers ? ' /' + diagnostics.siglip2_preprocess_workers : '';
     }
     return '';
   }
@@ -665,12 +668,16 @@
         title: 'Progress',
         kind: 'count',
         items: [
+          ['Dirs scanned', 'dirs_scanned'],
           ['Found', 'assets_found'],
           ['Indexed', 'assets_indexed'],
           ['Index workers', 'index_workers'],
           ['New rows', 'assets_new'],
           ['Existing rows', 'assets_existing'],
+          ['Duplicate aliases', 'assets_aliases'],
+          ['Errors', 'assets_errors'],
           ['Removed (missing)', 'assets_pruned'],
+          ['Thumbs removed', 'thumbnails_pruned'],
           ['Stale paths removed', 'asset_paths_pruned'],
           ['Paths promoted', 'asset_paths_promoted']
         ]
@@ -682,9 +689,15 @@
           ['Thumbnails', 'thumbnails_generated'],
           ['Thumbs from path', 'thumbnails_from_path'],
           ['Thumbs from bytes', 'thumbnails_from_bytes'],
+          ['Thumbs reloaded', 'thumbnails_reloaded'],
+          ['Metadata indexed', 'metadata_indexed'],
+          ['Metadata commits', 'metadata_commits'],
           ['pHashes', 'phashes_computed'],
           ['pHash commits', 'phash_commits'],
-          ['DB claims', 'db_claims_committed']
+          ['DB claims', 'db_claims_committed'],
+          ['Places looked up', 'places_processed'],
+          ['Places named', 'places_named'],
+          ['Stale places removed', 'places_removed']
         ]
       },
       {
@@ -709,13 +722,35 @@
         ]
       },
       {
+        title: 'SigLIP 2',
+        kind: 'mixed',
+        items: [
+          ['SigLIP 2 accelerator', 'siglip2_accelerator', 'detail'],
+          ['SigLIP 2 status', 'siglip2_status', 'detail'],
+          ['SigLIP 2 providers', 'siglip2_providers', 'providers'],
+          ['SigLIP 2 embeddings', 'siglip2_embeddings_computed', 'count'],
+          ['SigLIP 2 batches', 'siglip2_batches', 'count'],
+          ['SigLIP 2 batch target', 'siglip2_batch_size', 'count'],
+          ['SigLIP 2 batch last', 'siglip2_batch_last_size', 'count'],
+          ['SigLIP 2 batch average', 'siglip2_batch_avg_size', 'number'],
+          ['SigLIP 2 batch max', 'siglip2_batch_max_size', 'count'],
+          ['SigLIP 2 preprocess workers', 'siglip2_preprocess_workers', 'count'],
+          ['SigLIP 2 image queue', 'siglip2_image_queue_size', 'count'],
+          ['SigLIP 2 image queue max', 'siglip2_image_queue_max', 'count'],
+          ['SigLIP 2 tensor queue', 'siglip2_tensor_queue_size', 'count'],
+          ['SigLIP 2 tensor queue max', 'siglip2_tensor_queue_max', 'count']
+        ]
+      },
+      {
         title: 'Timings',
         kind: 'seconds',
         items: [
           ['Scan', 'scan_seconds'],
           ['CLIP warmup wait', 'clip_warmup_wait_seconds'],
+          ['SigLIP 2 warmup wait', 'siglip2_warmup_wait_seconds'],
           ['Processing', 'processing_seconds'],
           ['Remove missing', 'prune_seconds'],
+          ['Place names', 'geocode_seconds'],
           ['SHA reads', 'sha_seconds'],
           ['Sidecars', 'sidecar_seconds'],
           ['DB claims', 'db_claim_seconds'],
@@ -729,12 +764,16 @@
           ['Thumb decode bytes', 'thumbnail_decode_bytes_seconds'],
           ['Thumb resize', 'thumbnail_resize_seconds'],
           ['Thumb write', 'thumbnail_write_seconds'],
+          ['Thumb reload', 'thumbnail_reload_seconds'],
+          ['Metadata extract', 'metadata_extract_seconds'],
+          ['Metadata DB writes', 'metadata_write_seconds'],
           ['pHash', 'phash_seconds'],
           ['pHash DB writes', 'phash_write_seconds'],
           ['CLIP queue wait', 'clip_queue_wait_seconds'],
           ['CLIP preprocess', 'clip_preprocess_seconds'],
           ['CLIP tensor queue wait', 'clip_tensor_queue_wait_seconds'],
           ['CLIP batch fill wait', 'clip_batch_fill_wait_seconds'],
+          ['CLIP GPU lock wait', 'clip_gpu_lock_wait_seconds'],
           ['CLIP batch last inference', 'clip_batch_inference_last_seconds'],
           ['CLIP batch max inference', 'clip_batch_inference_max_seconds'],
           ['CLIP ONNX input', 'clip_onnx_input_seconds'],
@@ -742,7 +781,18 @@
           ['CLIP current inference', 'clip_inference_active_seconds'],
           ['CLIP first inference', 'clip_first_inference_seconds'],
           ['CLIP inference', 'clip_inference_seconds'],
-          ['CLIP DB writes', 'clip_write_seconds']
+          ['CLIP DB writes', 'clip_write_seconds'],
+          ['SigLIP 2 queue wait', 'siglip2_queue_wait_seconds'],
+          ['SigLIP 2 preprocess', 'siglip2_preprocess_seconds'],
+          ['SigLIP 2 tensor queue wait', 'siglip2_tensor_queue_wait_seconds'],
+          ['SigLIP 2 batch fill wait', 'siglip2_batch_fill_wait_seconds'],
+          ['SigLIP 2 GPU lock wait', 'siglip2_gpu_lock_wait_seconds'],
+          ['SigLIP 2 batch last inference', 'siglip2_batch_inference_last_seconds'],
+          ['SigLIP 2 batch max inference', 'siglip2_batch_inference_max_seconds'],
+          ['SigLIP 2 current inference', 'siglip2_inference_active_seconds'],
+          ['SigLIP 2 first inference', 'siglip2_first_inference_seconds'],
+          ['SigLIP 2 inference', 'siglip2_inference_seconds'],
+          ['SigLIP 2 DB writes', 'siglip2_write_seconds']
         ]
       },
       {
@@ -755,9 +805,13 @@
           ['DB writer / asset', 'db_claim_writer_ms_per_asset'],
           ['DB commit / asset', 'db_claim_commit_ms_per_asset'],
           ['Thumbnail / thumb', 'thumbnail_ms_per_thumb'],
+          ['Thumb reload / thumb', 'thumbnail_reload_ms_per_thumb'],
+          ['Metadata / asset', 'metadata_ms_per_asset'],
           ['pHash / hash', 'phash_ms_per_hash'],
           ['CLIP inference / image', 'clip_inference_ms_per_embedding'],
-          ['CLIP inference / batch', 'clip_inference_ms_per_batch']
+          ['CLIP inference / batch', 'clip_inference_ms_per_batch'],
+          ['SigLIP 2 inference / image', 'siglip2_inference_ms_per_embedding'],
+          ['SigLIP 2 inference / batch', 'siglip2_inference_ms_per_batch']
         ]
       }
     ];

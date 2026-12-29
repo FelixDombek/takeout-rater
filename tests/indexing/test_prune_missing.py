@@ -87,6 +87,7 @@ def test_reindex_removes_deleted_photos_and_their_data(tmp_path: Path) -> None:
 
     assert progress.pruned == 1
     assert progress.diagnostics["assets_pruned"] == 1
+    assert progress.diagnostics["thumbnails_pruned"] == 1
     assert "Album/img1.jpg" not in _ids_by_relpath(conn)
     for table in (
         "asset_scores",
