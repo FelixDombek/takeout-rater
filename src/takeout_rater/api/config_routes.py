@@ -136,12 +136,19 @@ def library_status(request: Request) -> JSONResponse:
             deletion_candidates_count = count_deletion_candidates(request.app.state.db_conn)
         except sqlite3.OperationalError:
             deletion_candidates_count = 0
+    deletion_result_key: str | None = None
+    jobs = getattr(request.app.state, "jobs", None) or {}
+    delete_job = jobs.get("delete")
+    if delete_job is not None and not delete_job.running and (delete_job.done or delete_job.error):
+        deletion_result_key = str(round(float(delete_job.started_at) * 1000))
+
     return JSONResponse(
         {
             "photos_root": str(photos_root) if photos_root else None,
             "db_schema_version": db_schema_version,
             "db_scan_version": CURRENT_INDEXER_VERSION,
             "deletion_candidates_count": deletion_candidates_count,
+            "deletion_result_key": deletion_result_key,
         }
     )
 

@@ -320,7 +320,7 @@
   var _deleteJobRunning = false;
   var _wasDeleteRunning = false;
   var _lastDeleteResult = null;
-  var _DELETE_BANNER_STORAGE_KEY = 'takeout-rater-dismissed-delete-key';
+  var _DELETE_BANNER_STORAGE_KEY = window._DELETE_BANNER_STORAGE_KEY || 'takeout-rater-dismissed-delete-key';
 
   function isDeleteBannerDismissed(key) {
     try {
@@ -818,10 +818,12 @@
               ? (data.message || 'Deletion cancelled.')
               : '\u2713 ' + (data.message || 'Deletion complete.'));
         var resultCls = data.error ? 'error' : (data.cancelled ? '' : 'ok');
-        var resultKey = String(data.started_at || '') + ':' + resultText;
+        var resultKey = String(Math.round(Number(data.started_at || 0) * 1000));
         _lastDeleteResult = { key: resultKey, text: resultText, cls: resultCls };
+        window._deletionResultKey = resultKey;
       } else if (data.running) {
         _lastDeleteResult = null;
+        window._deletionResultKey = null;
       }
       syncDeleteControls();
       if (finishedNow) {

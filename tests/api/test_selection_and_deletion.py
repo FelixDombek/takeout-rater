@@ -413,6 +413,9 @@ def test_delete_job_runs_db_only_and_physical_modes(tmp_path: Path) -> None:
     assert (photos / "AlbumA" / "img0.jpg").exists()
     assert trashed == []
     assert client.get("/api/deletion-candidates").json()["count"] == 0
+    lib_status = client.get("/api/library/status").json()
+    assert lib_status["deletion_candidates_count"] == 0
+    assert lib_status["deletion_result_key"] is not None
 
     # 2) Physical delete of img1.jpg
     client.post("/api/deletion-candidates", json={"asset_ids": [ids["img1.jpg"]]})
