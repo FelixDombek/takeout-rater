@@ -1243,10 +1243,10 @@
   </div>
 </div>
 
-<div id="img-search-grid" class="grid" style="display:none"></div>
+<div id="img-search-grid" class="grid" hidden></div>
 
 {% if assets %}
-  <div id="photo-grid" class="grid grid--active" data-page-size="{{ page_size }}">
+  <div id="photo-grid" class="grid" data-page-size="{{ page_size }}">
   <div class="page-block" data-page-anchor="{{ page }}">
     {% for asset in assets %}
     <div class="card"
@@ -1853,14 +1853,13 @@ function clearImageSearch(restoreGrid) {
     if (loader) loader.style.display = "none";
     const imgGrid = document.getElementById("img-search-grid");
     if (imgGrid) {
-      imgGrid.style.display = "none";
-      imgGrid.classList.remove("grid--active");
+      imgGrid.hidden = true;
       imgGrid.innerHTML = "";
     }
     const gridEl = document.getElementById("photo-grid");
     if (gridEl) {
+      gridEl.hidden = false;
       gridEl.style.display = "";
-      gridEl.classList.add("grid--active");
     } else {
       const container =
         document.querySelector(".fs-content-pane") || document.querySelector(".browse-main");
@@ -1944,8 +1943,8 @@ function executeImageSearch() {
         document.querySelector(".fs-content-pane") || document.querySelector(".browse-main");
       const mainGrid = document.getElementById("photo-grid");
       if (mainGrid) {
+        mainGrid.hidden = true;
         mainGrid.style.display = "none";
-        mainGrid.classList.remove("grid--active");
       }
       let imgGrid = document.getElementById("img-search-grid");
       if (!imgGrid && container) {
@@ -1979,8 +1978,8 @@ function executeImageSearch() {
       document.body.classList.remove("has-timeline");
 
       if (!imgGrid) return;
+      imgGrid.hidden = false;
       imgGrid.style.display = "";
-      imgGrid.classList.add("grid--active");
       imgGrid.innerHTML = "";
       if (!results.length) {
         const empty = document.createElement("div");
@@ -3535,7 +3534,7 @@ function savePreset() {
 
   window._browseLightbox = window.SharedLightbox.init({
     gridEl: browseMain || document,
-    cardSelector: '.grid--active .card[data-lb-id]',
+    cardSelector: '.grid:not([hidden]) .card[data-lb-id]',
     formatCounter: function (card, idx, count) {
       if (_imgSearchActive) {
         return (idx + 1).toLocaleString() + ' / ' + count.toLocaleString();
@@ -3549,7 +3548,7 @@ function savePreset() {
       if (foldersChanged) reloadBrowse();
     },
     stepCard: function (fromCard, dir, openCardFn) {
-      const cards = Array.from(document.querySelectorAll('.grid--active .card[data-lb-id]'));
+      const cards = Array.from(document.querySelectorAll('.grid:not([hidden]) .card[data-lb-id]'));
       const i = cards.indexOf(fromCard);
       const target = cards[i + dir];
       if (i >= 0 && target) { openCardFn(target); return; }
@@ -3557,7 +3556,7 @@ function savePreset() {
       const page = (parseInt(fromCard.dataset.page, 10) || 1) + dir;
       window._vs.ensurePage(page, function () {
         if (!window._browseLightbox || !window._browseLightbox.isOpen()) return;
-        const now = Array.from(document.querySelectorAll('.grid--active .card[data-lb-id]'));
+        const now = Array.from(document.querySelectorAll('.grid:not([hidden]) .card[data-lb-id]'));
         const j = now.indexOf(fromCard);
         if (j >= 0 && now[j + dir]) openCardFn(now[j + dir]);
       });
