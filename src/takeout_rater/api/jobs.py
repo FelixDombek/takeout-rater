@@ -521,15 +521,29 @@ def _geocode_after_index(
     if manual is not None and manual.running:
         return 0
     saved_message = progress.message
+    geo_start = time.perf_counter()
     try:
         from takeout_rater.geo.library import geocode_library
 
         progress.message = "Looking up place names\u2026"
-        return geocode_library(
-            conn, missing_only=True, cancel_check=progress.cancel_event.is_set
-        ).named
+        res = geocode_library(conn, missing_only=True, cancel_check=progress.cancel_event.is_set)
+        geo_seconds = time.perf_counter() - geo_start
+        if progress.job_type == "index":
+            progress.diagnostics = {
+                **progress.diagnostics,
+                "places_processed": res.processed,
+                "places_named": res.named,
+                "places_removed": res.removed,
+                "geocode_seconds": geo_seconds,
+            }
+        return res.named
     except Exception:  # noqa: BLE001
         _log.exception("Place-name lookup after indexing failed")
+        if progress.job_type == "index":
+            progress.diagnostics = {
+                **progress.diagnostics,
+                "geocode_seconds": time.perf_counter() - geo_start,
+            }
         return 0
     finally:
         progress.message = saved_message

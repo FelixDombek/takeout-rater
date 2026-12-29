@@ -289,6 +289,10 @@ def test_post_index_geocode_keeps_message_and_counts_named(geo_db: sqlite3.Conne
     progress = JobProgress(job_type="index", message="Indexed 5 photo(s).")
     assert _geocode_after_index(geo_db, progress, {"index": progress}) == 4
     assert progress.message == "Indexed 5 photo(s)."
+    assert progress.diagnostics["places_processed"] == 4
+    assert progress.diagnostics["places_named"] == 4
+    assert progress.diagnostics["places_removed"] == 0
+    assert float(progress.diagnostics["geocode_seconds"]) >= 0.0
 
 
 def test_post_index_geocode_skips_when_manual_job_running(geo_db: sqlite3.Connection) -> None:

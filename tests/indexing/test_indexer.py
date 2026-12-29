@@ -565,10 +565,14 @@ def test_run_index_computes_siglip2_embeddings_in_batches(
         out[:, 0] = 1.0
         return out
 
+    class _FakeTrtSession:
+        def get_providers(self) -> list[str]:
+            return ["TensorrtExecutionProvider", "CUDAExecutionProvider", "CPUExecutionProvider"]
+
     monkeypatch.setattr("takeout_rater.scoring.scorers.siglip2_backbone.is_available", lambda: True)
     monkeypatch.setattr(
         "takeout_rater.scoring.scorers.siglip2_backbone.get_siglip2_trt_session",
-        lambda **_kw: (object(), lambda x: x),
+        lambda **_kw: (_FakeTrtSession(), lambda x: x),
     )
     monkeypatch.setattr(
         "takeout_rater.scoring.scorers.siglip2_backbone.encode_siglip2_uint8_batch",
@@ -582,13 +586,158 @@ def test_run_index_computes_siglip2_embeddings_in_batches(
         clip_accelerator="tensorrt",
         compute_siglip2=True,
     )
-    assert progress.diagnostics["siglip2_embeddings_computed"] == 3
+    diag = progress.diagnostics
+    assert diag["siglip2_accelerator"] == "tensorrt"
+    assert diag["siglip2_status"] == "TensorRT inference ready"
+    assert diag["siglip2_providers"] == (
+        "TensorrtExecutionProvider, CUDAExecutionProvider, CPUExecutionProvider"
+    )
+    assert diag["siglip2_embeddings_computed"] == 3
+    assert diag["siglip2_batches"] >= 1
+    assert diag["siglip2_batch_size"] >= 1
+    assert diag["siglip2_batch_last_size"] >= 1
+    assert diag["siglip2_batch_avg_size"] >= 1.0
+    assert diag["siglip2_batch_max_size"] >= 1
+    assert diag["siglip2_preprocess_workers"] >= 1
+    assert diag["siglip2_image_queue_max"] >= 1
+    assert diag["siglip2_tensor_queue_max"] >= 1
+    assert diag["siglip2_queue_wait_seconds"] >= 0
+    assert diag["siglip2_preprocess_seconds"] >= 0
+    assert diag["siglip2_tensor_queue_wait_seconds"] >= 0
+    assert diag["siglip2_batch_fill_wait_seconds"] >= 0
+    assert diag["siglip2_gpu_lock_wait_seconds"] >= 0
+    assert diag["siglip2_batch_inference_last_seconds"] >= 0
+    assert diag["siglip2_batch_inference_max_seconds"] >= 0
+    assert diag["siglip2_first_inference_seconds"] >= 0
+    assert diag["siglip2_inference_seconds"] >= 0
+    assert diag["siglip2_write_seconds"] >= 0
+    assert diag["siglip2_inference_ms_per_embedding"] >= 0
+    assert diag["siglip2_inference_ms_per_batch"] >= 0
+    assert diag["siglip2_warmup_wait_seconds"] >= 0
     assert count_image_embeddings(conn, SIGLIP2_MODEL_KEY) == 3
     ids, mat = load_embedding_matrix(conn, SIGLIP2_MODEL_KEY)
     assert len(ids) == 3
     assert mat.shape == (3, 1152)
     assert all(shape[1:] == (256, 256, 3) for shape in seen_shapes)
     conn.close()
+
+
+def test_run_index_diagnostics_cover_metadata_aliases_reload_and_jobs_ui(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PIL import Image
+
+    from takeout_rater.indexing.run import run_index
+
+    monkeypatch.setattr("takeout_rater.scoring.scorers.clip_backbone.is_available", lambda: False)
+    monkeypatch.setattr(
+        "takeout_rater.scoring.scorers.siglip2_backbone.is_available", lambda: False
+    )
+
+    photos_root = tmp_path / "photos"
+    album_a = photos_root / "AlbumA"
+    album_b = photos_root / "AlbumB"
+    album_a.mkdir(parents=True)
+    album_b.mkdir(parents=True)
+
+    img1_path = album_a / "photo1.jpg"
+    img2_path = album_a / "photo2.jpg"
+    Image.new("RGB", (48, 48), color=(10, 20, 30)).save(img1_path, "JPEG")
+    Image.new("RGB", (48, 48), color=(200, 100, 50)).save(img2_path, "JPEG")
+    # Exact byte duplicate in another album -> alias path.
+    (album_b / "photo1_copy.jpg").write_bytes(img1_path.read_bytes())
+
+    db_root = tmp_path / "db"
+    conn = open_library_db(db_root)
+
+    first = run_index(photos_root, conn, db_root=db_root, compute_siglip2=False)
+    d1 = first.diagnostics
+    assert d1["dirs_scanned"] >= 2
+    assert d1["assets_found"] == 3
+    assert d1["assets_indexed"] == 3
+    assert d1["assets_new"] == 2
+    assert d1["assets_existing"] == 1
+    assert d1["assets_aliases"] == 1
+    assert d1["assets_errors"] == 0
+    assert d1["metadata_indexed"] == 2
+    assert d1["metadata_commits"] >= 1
+    assert d1["metadata_extract_seconds"] >= 0
+    assert d1["metadata_write_seconds"] >= 0
+    assert d1["metadata_ms_per_asset"] >= 0
+    assert d1["thumbnails_generated"] >= 2
+    assert d1["thumbnails_reloaded"] == 0
+    assert d1["clip_status"] == "unavailable"
+    assert d1["siglip2_status"] == "disabled"
+
+    # Drop pHash rows and re-index: thumbnails already exist on disk and must be reloaded.
+    conn.execute("DELETE FROM phash")
+    conn.commit()
+    second = run_index(photos_root, conn, db_root=db_root, compute_siglip2=False)
+    d2 = second.diagnostics
+    assert d2["thumbnails_generated"] == 0
+    assert d2["thumbnails_reloaded"] >= 2
+    assert d2["thumbnail_reload_seconds"] >= 0
+    assert d2["thumbnail_reload_ms_per_thumb"] >= 0
+    assert d2["metadata_indexed"] == 0
+    conn.close()
+
+    # Every newly added diagnostic key must be rendered by jobs.html.
+    jobs_html = (
+        Path(__file__).resolve().parents[2]
+        / "src"
+        / "takeout_rater"
+        / "ui"
+        / "templates"
+        / "jobs.html"
+    ).read_text(encoding="utf-8")
+    for key in (
+        "dirs_scanned",
+        "assets_aliases",
+        "assets_errors",
+        "thumbnails_pruned",
+        "thumbnails_reloaded",
+        "thumbnail_reload_seconds",
+        "thumbnail_reload_ms_per_thumb",
+        "metadata_indexed",
+        "metadata_commits",
+        "metadata_extract_seconds",
+        "metadata_write_seconds",
+        "metadata_ms_per_asset",
+        "places_processed",
+        "places_named",
+        "places_removed",
+        "geocode_seconds",
+        "clip_gpu_lock_wait_seconds",
+        "siglip2_accelerator",
+        "siglip2_status",
+        "siglip2_providers",
+        "siglip2_embeddings_computed",
+        "siglip2_batches",
+        "siglip2_batch_size",
+        "siglip2_batch_last_size",
+        "siglip2_batch_avg_size",
+        "siglip2_batch_max_size",
+        "siglip2_preprocess_workers",
+        "siglip2_image_queue_size",
+        "siglip2_image_queue_max",
+        "siglip2_tensor_queue_size",
+        "siglip2_tensor_queue_max",
+        "siglip2_warmup_wait_seconds",
+        "siglip2_queue_wait_seconds",
+        "siglip2_preprocess_seconds",
+        "siglip2_tensor_queue_wait_seconds",
+        "siglip2_batch_fill_wait_seconds",
+        "siglip2_gpu_lock_wait_seconds",
+        "siglip2_batch_inference_last_seconds",
+        "siglip2_batch_inference_max_seconds",
+        "siglip2_inference_active_seconds",
+        "siglip2_first_inference_seconds",
+        "siglip2_inference_seconds",
+        "siglip2_write_seconds",
+        "siglip2_inference_ms_per_embedding",
+        "siglip2_inference_ms_per_batch",
+    ):
+        assert f"'{key}'" in jobs_html, f"jobs.html missing diagnostic key {key!r}"
 
 
 def test_slow_onnx_guard_needs_consecutive_strikes() -> None:
