@@ -18,6 +18,31 @@ class ScoringCancelled(Exception):
 
 
 _cancel_local = threading.local()
+_ml_import_lock = threading.RLock()
+_torchvision_ready = False
+
+
+@contextlib.contextmanager
+def ml_import_lock() -> Iterator[None]:
+    """Serialize lazy ML library imports across threads to prevent import deadlocks.
+
+    Libraries such as ``torchvision``, ``huggingface_hub``, ``timm``,
+    ``open_clip``, and ``transformers`` contain submodule import cycles that
+    can trigger Python ``_ModuleLock`` AB-BA deadlocks when two threads perform
+    first-time imports concurrently (e.g. a search request loading CLIP while a
+    scoring job loads a ``timm`` / ``transformers`` model).
+
+    Holding this process-wide lock around lazy ML ``import`` statements—and
+    ensuring top-level ``torchvision`` initializes first—prevents those races
+    while adding negligible overhead once modules are cached in ``sys.modules``.
+    """
+    global _torchvision_ready  # noqa: PLW0603
+    with _ml_import_lock:
+        if not _torchvision_ready:
+            with contextlib.suppress(ImportError):
+                import torchvision  # noqa: F401
+            _torchvision_ready = True
+        yield
 
 
 @contextlib.contextmanager

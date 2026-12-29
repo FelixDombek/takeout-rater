@@ -214,8 +214,11 @@ class CafeStyleScorer(BaseScorer):
             self._trt = trt
             return
 
-        import torch
-        from transformers import pipeline
+        from takeout_rater.scoring.scorers.base import ml_import_lock
+
+        with ml_import_lock():
+            import torch
+            from transformers import pipeline
 
         use_cuda = torch.cuda.is_available()
         device = 0 if use_cuda else -1

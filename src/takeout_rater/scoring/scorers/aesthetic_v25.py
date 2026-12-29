@@ -139,7 +139,10 @@ def pooled_embeddings(model: Any, pixel_values: Any) -> Any:
     forward (which would run the head in the tower's dtype).  This works with
     both transformers 4 (tower under ``.vision_model``) and 5 (flattened).
     """
-    from transformers import SiglipVisionModel
+    from takeout_rater.scoring.scorers.base import ml_import_lock
+
+    with ml_import_lock():
+        from transformers import SiglipVisionModel
 
     return SiglipVisionModel.forward(model, pixel_values=pixel_values).pooler_output
 

@@ -132,8 +132,11 @@ class CaptionEngine:
         if task not in AVAILABLE_TASKS:
             raise ValueError(f"Unsupported caption task: {task!r}")
 
-        import torch
-        from transformers import AutoProcessor, Florence2ForConditionalGeneration
+        from takeout_rater.scoring.scorers.base import ml_import_lock
+
+        with ml_import_lock():
+            import torch
+            from transformers import AutoProcessor, Florence2ForConditionalGeneration
 
         use_cuda = accelerator == "gpu" and torch.cuda.is_available()
         self.device = torch.device("cuda" if use_cuda else "cpu")

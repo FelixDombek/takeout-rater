@@ -42,9 +42,12 @@ _CLIP_STD = (0.26862954, 0.26130258, 0.27577711)
 
 def _build_imagereward_modules() -> tuple[Any, Any, Any]:
     """Instantiate ``(visual_encoder, text_encoder, mlp)`` matching ``ImageReward.pt``."""
-    import timm
-    import torch.nn as nn
-    from transformers import BlipTextConfig, BlipTextModel
+    from takeout_rater.scoring.scorers.base import ml_import_lock
+
+    with ml_import_lock():
+        import timm
+        import torch.nn as nn
+        from transformers import BlipTextConfig, BlipTextModel
 
     visual_encoder = timm.create_model(
         "vit_large_patch16_224",
@@ -191,11 +194,14 @@ class ImageRewardScorer(BaseScorer):
     def _ensure_loaded(self) -> None:
         if self._visual is not None:
             return
-        import torch
-        from huggingface_hub import hf_hub_download
-        from torchvision import transforms
-        from torchvision.transforms import InterpolationMode
-        from transformers import AutoTokenizer
+        from takeout_rater.scoring.scorers.base import ml_import_lock
+
+        with ml_import_lock():
+            import torch
+            from huggingface_hub import hf_hub_download
+            from torchvision import transforms
+            from torchvision.transforms import InterpolationMode
+            from transformers import AutoTokenizer
 
         from takeout_rater.config import get_performance_settings
 

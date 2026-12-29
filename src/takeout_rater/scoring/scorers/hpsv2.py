@@ -105,9 +105,12 @@ class HPSv2Scorer(BaseScorer):
     def _ensure_loaded(self) -> None:
         if self._model is not None:
             return
-        import open_clip
-        import torch
-        from huggingface_hub import hf_hub_download
+        from takeout_rater.scoring.scorers.base import ml_import_lock
+
+        with ml_import_lock():
+            import open_clip
+            import torch
+            from huggingface_hub import hf_hub_download
 
         from takeout_rater.config import get_performance_settings
 

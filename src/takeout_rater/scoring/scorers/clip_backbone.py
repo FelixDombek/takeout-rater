@@ -90,8 +90,11 @@ def get_clip_model() -> tuple[Any, Any, Any, Any]:
         if _clip_model is not None:
             return _clip_model, _preprocess, _tokenizer, _device
 
-        import open_clip
-        import torch
+        from takeout_rater.scoring.scorers.base import ml_import_lock
+
+        with ml_import_lock():
+            import open_clip
+            import torch
 
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 

@@ -261,8 +261,11 @@ class NIMAScorer(BaseScorer):
                 f"Expected one of: {list(_VARIANT_PYIQA_METRIC)}"
             )
 
-        import pyiqa
-        import torch
+        from takeout_rater.scoring.scorers.base import ml_import_lock
+
+        with ml_import_lock():
+            import pyiqa
+            import torch
 
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self._model = pyiqa.create_metric(metric_name, device=str(device))

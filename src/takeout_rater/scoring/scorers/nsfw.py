@@ -415,8 +415,11 @@ class NSFWScorer(BaseScorer):
             self._trt = trt
             return
 
-        import torch
-        from transformers import pipeline
+        from takeout_rater.scoring.scorers.base import ml_import_lock
+
+        with ml_import_lock():
+            import torch
+            from transformers import pipeline
 
         use_cuda = torch.cuda.is_available()
         device = 0 if use_cuda else -1
@@ -433,11 +436,14 @@ class NSFWScorer(BaseScorer):
         if self._torch_model is not None and self._transform is not None:
             return
 
-        import timm
-        import torch
-        from timm.data.config import resolve_data_config
-        from timm.data.transforms_factory import create_transform
-        from transformers import AutoModelForImageClassification
+        from takeout_rater.scoring.scorers.base import ml_import_lock
+
+        with ml_import_lock():
+            import timm
+            import torch
+            from timm.data.config import resolve_data_config
+            from timm.data.transforms_factory import create_transform
+            from transformers import AutoModelForImageClassification
 
         from takeout_rater.scoring.scorers.trt_utils import use_fp16
 
@@ -472,10 +478,13 @@ class NSFWScorer(BaseScorer):
         if self._torch_model is not None and self._transform is not None:
             return
 
-        import timm
-        import torch
-        from timm.data.config import resolve_model_data_config
-        from timm.data.transforms_factory import create_transform
+        from takeout_rater.scoring.scorers.base import ml_import_lock
+
+        with ml_import_lock():
+            import timm
+            import torch
+            from timm.data.config import resolve_model_data_config
+            from timm.data.transforms_factory import create_transform
 
         from takeout_rater.scoring.scorers.trt_utils import use_fp16
 
@@ -502,7 +511,10 @@ class NSFWScorer(BaseScorer):
         if self._ort_session is not None:
             return
 
-        from huggingface_hub import hf_hub_download
+        from takeout_rater.scoring.scorers.base import ml_import_lock
+
+        with ml_import_lock():
+            from huggingface_hub import hf_hub_download
 
         from takeout_rater.scoring.scorers.trt_utils import (
             _ort_log_severity_from_env,

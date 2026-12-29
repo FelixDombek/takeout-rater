@@ -224,8 +224,11 @@ class PyIQAScorer(BaseScorer):
         if self._metric is not None:
             return
 
-        import pyiqa
-        import torch
+        from takeout_rater.scoring.scorers.base import ml_import_lock
+
+        with ml_import_lock():
+            import pyiqa
+            import torch
 
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         metric_name = _VARIANT_METRIC.get(self.variant_id, self.variant_id)

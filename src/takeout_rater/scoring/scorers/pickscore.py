@@ -109,8 +109,11 @@ class PickScoreScorer(BaseScorer):
     def _ensure_loaded(self) -> None:
         if self._model is not None:
             return
-        import torch
-        from transformers import AutoProcessor, CLIPModel
+        from takeout_rater.scoring.scorers.base import ml_import_lock
+
+        with ml_import_lock():
+            import torch
+            from transformers import AutoProcessor, CLIPModel
 
         from takeout_rater.config import get_performance_settings
 

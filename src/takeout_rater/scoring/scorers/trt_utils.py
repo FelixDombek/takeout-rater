@@ -385,8 +385,11 @@ def load_hf_classifier_trt(
 
     if not (onnx_path.is_file() and onnx_path.stat().st_size > 0 and meta_path.is_file()):
         try:
-            import torch
-            from transformers import AutoImageProcessor, AutoModelForImageClassification
+            from takeout_rater.scoring.scorers.base import ml_import_lock
+
+            with ml_import_lock():
+                import torch
+                from transformers import AutoImageProcessor, AutoModelForImageClassification
 
             processor = AutoImageProcessor.from_pretrained(hf_model_id)
             model = AutoModelForImageClassification.from_pretrained(hf_model_id)
