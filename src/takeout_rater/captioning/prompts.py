@@ -28,7 +28,7 @@ def extract_embedded_prompt_from_metadata(meta: dict[str, Any] | None) -> str | 
     pnginfo_entries = deserialize_pnginfo(meta.get("pnginfo_json"))
     if pnginfo_entries:
         for entry in pnginfo_entries:
-            if entry.get("is_json") or not isinstance(entry.get("value"), str):
+            if not isinstance(entry.get("value"), str):
                 continue
             parsed = parse_sd_parameters(str(entry["value"]))
             if not parsed:
@@ -139,6 +139,7 @@ def list_promptable_asset_ids(conn: sqlite3.Connection) -> set[int]:
                 "        m.exif_json LIKE '%Steps:%'"
                 "        OR m.exif_json LIKE '%CFG scale:%'"
                 "        OR m.exif_json LIKE '%Sampler:%'"
+                "        OR m.exif_json LIKE '%sui_image_params%'"
                 "    )))"
             ).fetchall()
         else:
@@ -149,6 +150,7 @@ def list_promptable_asset_ids(conn: sqlite3.Connection) -> set[int]:
                 "        exif_json LIKE '%Steps:%'"
                 "        OR exif_json LIKE '%CFG scale:%'"
                 "        OR exif_json LIKE '%Sampler:%'"
+                "        OR exif_json LIKE '%sui_image_params%'"
                 "    ))"
             ).fetchall()
     except sqlite3.OperationalError:

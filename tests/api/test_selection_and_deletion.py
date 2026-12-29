@@ -738,12 +738,50 @@ def test_also_delete_from_disk_after_db_only_deletion(tmp_path: Path) -> None:
     # Clicking again is rejected since nothing remains pending on disk.
     assert client.post("/api/jobs/delete/trash-last").status_code == 400
 
-    # 3) DB-only deletion followed by banner dismiss clears the pending disk list.
-    client.post("/api/deletion-candidates", json={"asset_ids": [ids["img2.jpg"]]})
+    # 3) Sidecar-only failure keeps retry enabled so trash-last can finish the sidecar.
+    (album / "img2.jpg.supplemental-metadata.json").write_text(
+        '{"title": "img2.jpg"}', encoding="utf-8"
+    )
+    run_index(photos, conn, db_root=db_root)
+    ids2 = _ids_by_name(conn)
+    client.post("/api/deletion-candidates", json={"asset_ids": [ids2["img2.jpg"]]})
     assert client.post("/api/jobs/delete/start", json={"physical": False}).status_code == 200
     st2 = _wait_for_job(client, "delete")
     assert st2["diagnostics"]["can_delete_from_disk"] is True
+
+    fail_sidecar_once = {"armed": True}
+
+    def flaky_trash(path_str: str) -> None:
+        name = Path(path_str).name
+        if name.endswith(".json") and fail_sidecar_once["armed"]:
+            fail_sidecar_once["armed"] = False
+            raise OSError("locked sidecar")
+        trashed.append(name)
+        Path(path_str).unlink()
+
+    app.state.delete_trash_fn = flaky_trash
+    assert client.post("/api/jobs/delete/trash-last").status_code == 200
+    st_retry = _wait_for_job(client, "delete")
+    assert not (album / "img2.jpg").exists()
+    assert (album / "img2.jpg.supplemental-metadata.json").exists()
+    assert st_retry["diagnostics"]["can_delete_from_disk"] is True
+
+    # Retrying trash-last now trashes the remaining sidecar and clears pending disk work.
+    assert client.post("/api/jobs/delete/trash-last").status_code == 200
+    st_retry_ok = _wait_for_job(client, "delete")
+    assert not (album / "img2.jpg.supplemental-metadata.json").exists()
+    assert st_retry_ok["diagnostics"]["can_delete_from_disk"] is False
+    assert client.post("/api/jobs/delete/trash-last").status_code == 400
+
+    # 4) DB-only deletion followed by banner dismiss clears the pending disk list.
+    _write_photo(album / "img3.jpg", 40)
+    run_index(photos, conn, db_root=db_root)
+    ids3 = _ids_by_name(conn)
+    client.post("/api/deletion-candidates", json={"asset_ids": [ids3["img3.jpg"]]})
+    assert client.post("/api/jobs/delete/start", json={"physical": False}).status_code == 200
+    st3 = _wait_for_job(client, "delete")
+    assert st3["diagnostics"]["can_delete_from_disk"] is True
     assert client.post("/api/jobs/delete/dismiss").status_code == 200
     assert client.post("/api/jobs/delete/trash-last").status_code == 400
-    assert (album / "img2.jpg").exists()
+    assert (album / "img3.jpg").exists()
     conn.close()

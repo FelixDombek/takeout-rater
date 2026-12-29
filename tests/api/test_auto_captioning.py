@@ -285,3 +285,75 @@ def test_caption_job_search_and_detail_ui(tmp_path: Path) -> None:
     assert r_uncap.status_code == 200
     assert "<td>Caption</td>" not in r_uncap.text
     conn.close()
+
+
+def test_swarmui_json_pnginfo_and_exif_prompts_detected(tmp_path: Path) -> None:
+    """SwarmUI JSON in PNGInfo (is_json=True) and EXIF UserComment are both promptable."""
+    from takeout_rater.captioning.prompts import list_promptable_asset_ids
+
+    photos = tmp_path / "photos"
+    album = photos / "Swarm"
+    album.mkdir(parents=True, exist_ok=True)
+
+    # 1) PNG with SwarmUI JSON in parameters text chunk (extract_pnginfo marks is_json=True).
+    swarm_png_payload = json.dumps(
+        {
+            "sui_image_params": {
+                "prompt": "emerald dragon perched on obsidian spire",
+                "negativeprompt": "blurry",
+                "steps": 25,
+                "cfgscale": 7.0,
+            }
+        }
+    )
+    pnginfo = PngImagePlugin.PngInfo()
+    pnginfo.add_text("parameters", swarm_png_payload)
+    Image.new("RGB", (32, 24), (20, 80, 60)).save(album / "swarm.png", "PNG", pnginfo=pnginfo)
+
+    # 2) JPEG with SwarmUI JSON in EXIF UserComment (no PNGInfo, no caption).
+    swarm_exif_payload = json.dumps(
+        {
+            "sui_image_params": {
+                "prompt": "sunlit cedar library with spiral staircase",
+                "steps": 20,
+            }
+        }
+    )
+    exif = Image.Exif()
+    exif.get_ifd(0x8769)[0x9286] = b"ASCII\x00\x00\x00" + swarm_exif_payload.encode("utf-8")
+    Image.new("RGB", (32, 24), (110, 70, 40)).save(
+        album / "swarm_exif.jpg", "JPEG", exif=exif.tobytes()
+    )
+
+    # 3) Plain uncaptioned JPEG (not promptable).
+    _make_jpg(album / "plain.jpg", (200, 200, 200))
+
+    db_root = tmp_path / "state"
+    conn = open_library_db(db_root)
+    run_index(photos, conn, db_root=db_root)
+    ids = {
+        r["filename"]: int(r["id"])
+        for r in conn.execute("SELECT id, filename FROM assets").fetchall()
+    }
+
+    promptable = list_promptable_asset_ids(conn)
+    assert promptable == {ids["swarm.png"], ids["swarm_exif.jpg"]}
+
+    resolved = resolve_asset_prompts(conn, list(ids.values()))
+    assert resolved[ids["swarm.png"]] == ("emerald dragon perched on obsidian spire", "metadata")
+    assert resolved[ids["swarm_exif.jpg"]] == (
+        "sunlit cedar library with spiral staircase",
+        "metadata",
+    )
+    assert ids["plain.jpg"] not in resolved
+
+    # Also verify the SQL prefilter branch when some captions already exist.
+    upsert_asset_captions(
+        conn, [(ids["plain.jpg"], "plain gray square", "florence-2-base", "<CAPTION>")]
+    )
+    assert list_promptable_asset_ids(conn) == {
+        ids["swarm.png"],
+        ids["swarm_exif.jpg"],
+        ids["plain.jpg"],
+    }
+    conn.close()

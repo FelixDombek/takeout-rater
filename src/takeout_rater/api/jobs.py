@@ -932,6 +932,7 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
                 spec = cls.spec()
                 if issubclass(cls, LibraryScorer):
                     inst = cls.create(variant_id=vid)
+                    assert isinstance(inst, LibraryScorer)
                     na_reason = inst.check_applicable(conn)
                     if na_reason is not None:
                         return 0, na_reason
@@ -4166,14 +4167,14 @@ def trash_last_deleted_files(request: Request) -> JSONResponse:
                 detail="A deletion job is already running.",
             )
         pending_disk = getattr(request.app.state, "delete_pending_disk", None)
-        if not pending_disk or not pending_disk.get("relpaths"):
+        if not pending_disk or not (pending_disk.get("relpaths") or pending_disk.get("sidecars")):
             raise HTTPException(
                 status_code=400,
                 detail="No recently deleted database-only photos available to remove from disk.",
             )
-        relpaths = list(pending_disk["relpaths"])
+        relpaths = list(pending_disk.get("relpaths", []))
         sidecars = list(pending_disk.get("sidecars", []))
-        asset_count = int(pending_disk.get("asset_count", len(relpaths)))
+        asset_count = int(pending_disk.get("asset_count", len(relpaths) or len(sidecars)))
         request.app.state.delete_pending_disk = None
         progress = JobProgress(
             job_type="delete",
@@ -4219,7 +4220,7 @@ def trash_last_deleted_files(request: Request) -> JSONResponse:
             all_errors = list(res.errors)
             untrashed_relpaths = list(res.remaining_relpaths)
             untrashed_sidecars = list(res.remaining_sidecars)
-            untrashed_assets = len(untrashed_relpaths)
+            untrashed_assets = len(untrashed_relpaths) or len(untrashed_sidecars)
 
             # Drain any normal deletion batches queued while disk trashing was running.
             extra_batches = 0
@@ -4257,12 +4258,14 @@ def trash_last_deleted_files(request: Request) -> JSONResponse:
                             else "Deletion complete"
                         )
                         progress.message = f"{prefix} — {'; '.join(parts)}."
-                        can_retry_disk = bool(untrashed_relpaths)
+                        can_retry_disk = bool(untrashed_relpaths or untrashed_sidecars)
                         if can_retry_disk:
                             request.app.state.delete_pending_disk = {
                                 "relpaths": list(dict.fromkeys(untrashed_relpaths)),
                                 "sidecars": list(dict.fromkeys(untrashed_sidecars)),
-                                "asset_count": untrashed_assets,
+                                "asset_count": untrashed_assets
+                                or len(untrashed_relpaths)
+                                or len(untrashed_sidecars),
                             }
                         else:
                             request.app.state.delete_pending_disk = None

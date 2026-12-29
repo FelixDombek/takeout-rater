@@ -435,7 +435,8 @@ class NSFWScorer(BaseScorer):
 
         import timm
         import torch
-        from timm.data import create_transform, resolve_data_config
+        from timm.data.config import resolve_data_config
+        from timm.data.transforms_factory import create_transform
         from transformers import AutoModelForImageClassification
 
         from takeout_rater.scoring.scorers.trt_utils import use_fp16
@@ -473,7 +474,8 @@ class NSFWScorer(BaseScorer):
 
         import timm
         import torch
-        from timm.data import create_transform, resolve_model_data_config
+        from timm.data.config import resolve_model_data_config
+        from timm.data.transforms_factory import create_transform
 
         from takeout_rater.scoring.scorers.trt_utils import use_fp16
 

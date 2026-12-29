@@ -172,7 +172,9 @@ def test_migration_from_v14_adds_tables() -> None:
     conn = sqlite3.connect(":memory:")
     conn.executescript(
         "CREATE TABLE clustering_runs (id INTEGER PRIMARY KEY);"
-        # Every real v13+ library has asset_scores and view_presets.
+        # Every real v13+ library has assets, asset_scores, and view_presets.
+        " CREATE TABLE assets (id INTEGER PRIMARY KEY, geo_lat REAL, geo_lon REAL,"
+        " geo_exif_lat REAL, geo_exif_lon REAL);"
         " CREATE TABLE asset_scores (asset_id INTEGER, scorer_id TEXT, variant_id TEXT,"
         " metric_key TEXT, value REAL, scorer_version TEXT);"
         " CREATE TABLE view_presets (sort_by TEXT);"
