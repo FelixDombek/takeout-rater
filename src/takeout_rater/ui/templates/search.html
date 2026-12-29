@@ -178,19 +178,22 @@
 <div class="search-page">
   <h1>🔎 Search</h1>
   <p class="subtitle">
-    Search your photos by describing what you're looking for (matched against image
-    content with SigLIP 2 when computed, or CLIP), or by words that appear in them,
-    like signs, menus, documents and screenshots (OCR).
+    Search your photos by describing what you're looking for (SigLIP 2 / CLIP),
+    by words written inside them (OCR), or by stored metadata (EXIF, PNGInfo,
+    and Takeout sidecar JSON).
   </p>
 
   <div class="search-mode-row">
     <div class="seg-tabs" role="tablist" aria-label="Search type">
-      <button class="seg-tab{% if mode != 'text' %} active{% endif %}" role="tab"
-              aria-selected="{{ 'false' if mode == 'text' else 'true' }}"
+      <button class="seg-tab{% if mode == 'visual' %} active{% endif %}" role="tab"
+              aria-selected="{{ 'true' if mode == 'visual' else 'false' }}"
               data-search-mode="visual" id="search-mode-visual">Visual</button>
       <button class="seg-tab{% if mode == 'text' %} active{% endif %}" role="tab"
               aria-selected="{{ 'true' if mode == 'text' else 'false' }}"
               data-search-mode="text" id="search-mode-text">Text in photo (OCR)</button>
+      <button class="seg-tab{% if mode == 'metadata' %} active{% endif %}" role="tab"
+              aria-selected="{{ 'true' if mode == 'metadata' else 'false' }}"
+              data-search-mode="metadata" id="search-mode-metadata">Metadata</button>
     </div>
     <span class="mode-desc" id="search-mode-desc"></span>
   </div>
@@ -242,7 +245,7 @@
            autocomplete="off"
            autofocus>
   </div>
-  <div class="search-options visual-only" id="search-options"{% if mode == 'text' %} style="display:none"{% endif %}>
+  <div class="search-options visual-only" id="search-options"{% if mode != 'visual' %} style="display:none"{% endif %}>
     <label for="search-model">Model</label>
     <select id="search-model" aria-label="Search model">
       <option value="auto">Auto (best available)</option>
@@ -311,11 +314,11 @@
         var sig = data.backbones.filter(function(b) { return b.key === SIGLIP_KEY; })[0];
         if (!sig) return;
         var missing = Math.max(0, data.total_assets - sig.count);
-        if (!sig.available && searchMode !== 'text') {
+        if (!sig.available && searchMode === 'visual') {
           card.style.display = '';
           cardText.textContent = 'SigLIP 2 embeddings need open-clip-torch 2.31 or newer. ' +
             'Update the environment (run.bat reinstalls dependencies) to enable it.';
-        } else if (searchMode === 'text') {
+        } else if (searchMode !== 'visual') {
           card.style.display = 'none';
         } else if (missing > 0) {
           card.style.display = '';
@@ -355,6 +358,11 @@
       placeholder: 'e.g. hauptbahnhof, menu, "happy birthday", invoice…',
       hint: 'Matches text written in the photos, ignoring case. Parts of words match too (bahn finds Hauptbahnhof); use "quotes" for a phrase.',
       desc: 'Finds photos by words that appear in them (signs, documents, screenshots).'
+    },
+    metadata: {
+      placeholder: 'e.g. Sony, 50mm, Lightroom, cyberpunk, KSampler…',
+      hint: 'Matches stored EXIF tags, PNGInfo prompts/parameters, and Takeout sidecar JSON, ignoring case. Parts of words match too; use "quotes" for a phrase.',
+      desc: 'Finds photos by stored EXIF, PNGInfo, and sidecar JSON metadata.'
     }
   };
 
@@ -377,9 +385,9 @@
     hintEl.textContent = MODES[mode].hint;
     modeDescEl.textContent = MODES[mode].desc;
     ocrPanel.style.display = mode === 'text' ? '' : 'none';
-    // The backbone card manages its own visibility; only hide it in text mode.
-    document.getElementById('search-options').style.display = mode === 'text' ? 'none' : '';
-    if (mode === 'text') card.style.display = 'none';
+    // The backbone card manages its own visibility; only show it in visual mode.
+    document.getElementById('search-options').style.display = mode === 'visual' ? '' : 'none';
+    if (mode !== 'visual') card.style.display = 'none';
     else if (backbonesLoaded) loadBackbones();
     if (mode === 'text') refreshOcrStatus();
   }
@@ -456,6 +464,7 @@
           var totalResults = parseInt(meta.getAttribute('data-total-results') || '0', 10);
           var noEmbed = meta.getAttribute('data-no-embeddings');
           var noOcr = meta.getAttribute('data-no-ocr');
+          var noMetadata = meta.getAttribute('data-no-metadata');
           var usedModel = meta.getAttribute('data-model') || '';
           var usedLabel = backboneLabels[usedModel] || usedModel;
           meta.remove();
@@ -471,10 +480,15 @@
             statusEl.textContent = '⚠️ No photos have been read yet. Run OCR below to make text searchable.';
             statusEl.className = 'search-status';
             ocrPanel.open = true;
+          } else if (noMetadata === 'true') {
+            statusEl.innerHTML = '⚠️ No photo metadata has been indexed yet. Run <strong>Rescan</strong> on the <a href="/jobs">Jobs page</a> to index EXIF, PNGInfo, and sidecar JSON.';
+            statusEl.className = 'search-status';
           } else if (totalResults) {
             var noun = modeAtRequest === 'text'
               ? ' photos read by OCR'
-              : ' embedded images, ' + usedLabel;
+              : modeAtRequest === 'metadata'
+                ? ' photos with indexed metadata'
+                : ' embedded images, ' + usedLabel;
             statusEl.textContent = 'Showing ' + shown + ' of ' + totalResults + ' results (from ' + totalEmbedded + noun + ')';
             statusEl.className = 'search-status';
           } else if (shown === 0) {

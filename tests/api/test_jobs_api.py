@@ -63,6 +63,7 @@ def test_jobs_status_returns_list_by_default(client_no_db: TestClient) -> None:
         "trips",
         "smart_albums",
         "embedding_map",
+        "delete",
     }
 
 

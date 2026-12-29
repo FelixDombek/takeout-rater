@@ -8,7 +8,6 @@ import sqlite3
 from collections.abc import Callable, Generator
 from functools import partial as partial_fn
 from pathlib import Path
-from typing import Any
 
 import regex
 from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile
@@ -29,6 +28,7 @@ from takeout_rater.db.queries import (
     get_asset_alias_paths,
     get_asset_by_id,
     get_asset_faces,
+    get_asset_metadata,
     get_asset_place,
     get_asset_scores,
     get_clip_embedding_for_asset,
@@ -45,6 +45,17 @@ from takeout_rater.db.queries import (
     list_excluded_folders,
     list_place_facets,
     list_view_presets,
+)
+from takeout_rater.indexing.metadata import (
+    deserialize_pnginfo,
+    read_image_metadata_from_path,
+    read_sidecar_json_text,
+)
+from takeout_rater.indexing.metadata import (
+    extract_exif_from_image as _extract_exif_from_image,
+)
+from takeout_rater.indexing.metadata import (
+    extract_pnginfo_from_image as _extract_pnginfo_from_image,
 )
 from takeout_rater.indexing.thumbnailer import THUMB_MAX_PX, thumb_path_for_id
 from takeout_rater.scoring.scorers.registry import list_specs
@@ -242,231 +253,25 @@ def _thumb_versions(thumbs_dir: Path | None, asset_ids: list[int]) -> dict[int, 
 
 
 def _read_sidecar_json(photos_root: Path | None, asset: AssetRow) -> str | None:
-    """Return the pretty-printed raw sidecar JSON for *asset*, or ``None``.
-
-    Reads ``photos_root / asset.sidecar_relpath`` when both values are
-    available and the file exists.  Returns ``None`` on any I/O or parse error
-    so that the UI can gracefully degrade.
-    """
+    """Return the pretty-printed raw sidecar JSON for *asset*, or ``None``."""
     if photos_root is None or asset.sidecar_relpath is None:
         return None
-    sidecar_path = photos_root / asset.sidecar_relpath
-    try:
-        raw = json.loads(sidecar_path.read_text(encoding="utf-8"))
-        return json.dumps(raw, indent=2, ensure_ascii=False)
-    except (OSError, json.JSONDecodeError):
-        return None
+    return read_sidecar_json_text(photos_root / asset.sidecar_relpath)
 
 
-# Windows XP* EXIF tags are stored as UTF-16-LE byte strings.
-_EXIF_UTF16LE_TAGS: frozenset[int] = frozenset(
-    {
-        0x9C9B,  # XPTitle
-        0x9C9C,  # XPComment
-        0x9C9D,  # XPAuthor
-        0x9C9E,  # XPKeywords
-        0x9C9F,  # XPSubject
-    }
-)
-_EXIF_USER_COMMENT_TAG: int = 0x9286
-_EXIF_PADDING_TAG: int = 0xEA1C
-_EXTRA_EXIF_TAG_NAMES: dict[int, str] = {
-    _EXIF_PADDING_TAG: "Padding",
-}
-
-
-def _decode_utf16_bytes(payload: bytes, *, default_endian: str = "le") -> str:
-    """Decode UTF-16 *payload*, auto-detecting BOM or byte order when absent."""
-    if not payload:
-        return ""
-    if payload.startswith((b"\xff\xfe", b"\xfe\xff")):
-        trimmed = payload[: len(payload) - (len(payload) % 2)]
-        return trimmed.decode("utf-16", errors="replace").rstrip("\x00")
-
-    even_len = len(payload) - (len(payload) % 2)
-    trimmed = payload[:even_len]
-    if not trimmed:
-        return ""
-
-    even_nuls = sum(1 for b in trimmed[0::2] if b == 0)
-    odd_nuls = sum(1 for b in trimmed[1::2] if b == 0)
-    if even_nuls > odd_nuls:
-        encoding = "utf-16-be"
-    elif odd_nuls > even_nuls:
-        encoding = "utf-16-le"
-    else:
-        encoding = "utf-16-be" if default_endian == "be" else "utf-16-le"
-    return trimmed.decode(encoding, errors="replace").rstrip("\x00")
-
-
-def _looks_like_utf16(data: bytes) -> str | None:
-    """Return ``'utf-16-le'`` / ``'utf-16-be'`` if *data* looks like unprefixed UTF-16."""
-    if len(data) < 4 or len(data) % 2 != 0:
-        return None
-    n_pairs = len(data) // 2
-    evens = data[0::2]
-    odds = data[1::2]
-    even_nuls = sum(1 for b in evens if b == 0)
-    odd_nuls = sum(1 for b in odds if b == 0)
-    even_print = sum(1 for b in evens if b in (9, 10, 13) or 32 <= b <= 126)
-    odd_print = sum(1 for b in odds if b in (9, 10, 13) or 32 <= b <= 126)
-    if odd_nuls >= n_pairs * 0.6 and even_print >= n_pairs * 0.5:
-        return "utf-16-le"
-    if even_nuls >= n_pairs * 0.6 and odd_print >= n_pairs * 0.5:
-        return "utf-16-be"
-    return None
-
-
-def _decode_exif_bytes(value: bytes, tag_id: int | None = None) -> str:
-    """Decode raw EXIF bytes into a readable string (UTF-16, UserComment, or summary)."""
-    if tag_id == _EXIF_PADDING_TAG:
-        return f"<{len(value)} bytes padding>"
-
-    if tag_id in _EXIF_UTF16LE_TAGS:
-        return _decode_utf16_bytes(value, default_endian="le")
-
-    if tag_id == _EXIF_USER_COMMENT_TAG and len(value) >= 8:
-        prefix = value[:8]
-        payload = value[8:]
-        if prefix == b"UNICODE\x00":
-            return _decode_utf16_bytes(payload, default_endian="be")
-        if prefix == b"ASCII\x00\x00\x00":
-            try:
-                return payload.decode("utf-8").rstrip("\x00")
-            except UnicodeDecodeError:
-                return payload.decode("latin-1").rstrip("\x00")
-        if prefix == b"JIS\x00\x00\x00\x00\x00":
-            try:
-                return payload.decode("shift_jis").rstrip("\x00")
-            except UnicodeDecodeError:
-                return payload.decode("utf-8", errors="replace").rstrip("\x00")
-        if prefix == b"\x00\x00\x00\x00\x00\x00\x00\x00":
-            return _decode_exif_bytes(payload, tag_id=None)
-
-    if value.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return _decode_utf16_bytes(value, default_endian="le")
-
-    utf16_enc = _looks_like_utf16(value)
-    if utf16_enc is not None:
-        return value.decode(utf16_enc, errors="replace").rstrip("\x00")
-
-    stripped = value.rstrip(b"\x00")
-    if not stripped:
-        return f"<{len(value)} bytes padding>" if len(value) >= 16 else ""
-
-    # Summarize opaque binary blobs (e.g. MakerNote, padding) instead of dumping NUL/control noise.
-    non_printable = sum(1 for b in stripped if b < 32 and b not in (9, 10, 13))
-    if len(value) >= 32 and (
-        non_printable / len(stripped) > 0.25 or len(stripped) < len(value) * 0.25
-    ):
-        return f"<{len(value)} bytes binary>"
-
-    try:
-        return stripped.decode("utf-8")
-    except UnicodeDecodeError:
-        return stripped.decode("latin-1")
-
-
-def _make_exif_serializable(value: Any, tag_id: int | None = None) -> Any:
-    """Recursively convert a PIL EXIF value to a JSON-serialisable type."""
-    if isinstance(value, bytes):
-        return _decode_exif_bytes(value, tag_id=tag_id)
-    if isinstance(value, str):
-        return value.rstrip("\x00")
-    if isinstance(value, (bool, int, float)):
-        return value
-    if isinstance(value, (list, tuple)):
-        return [_make_exif_serializable(v) for v in value]
-    if isinstance(value, dict):
-        return {str(k): _make_exif_serializable(v) for k, v in value.items()}
-    try:
-        return float(value) if hasattr(value, "numerator") else value
-    except Exception:  # noqa: BLE001
-        return str(value)
-
-
-def _extract_exif_from_image(img: object) -> str | None:
-    """Return pretty-printed EXIF JSON extracted from an already-open PIL Image.
-
-    Returns ``None`` when no EXIF data is present or on any error.
-    """
-    try:
-        from PIL import ExifTags
-    except ImportError:
-        return None
-
-    def _tag_name(tid: int) -> str:
-        return ExifTags.TAGS.get(tid) or _EXTRA_EXIF_TAG_NAMES.get(tid) or f"Tag_{tid:#06x}"
-
-    try:
-        exif = img.getexif()  # type: ignore[union-attr]
-        if not exif:
-            return None
-
-        data: dict[str, object] = {}
-        for tag_id, value in exif.items():
-            data[_tag_name(tag_id)] = _make_exif_serializable(value, tag_id=tag_id)
-
-        try:
-            exif_ifd = exif.get_ifd(ExifTags.IFD.Exif)
-            if exif_ifd:
-                section: dict[str, object] = {}
-                for tag_id, value in exif_ifd.items():
-                    section[_tag_name(tag_id)] = _make_exif_serializable(value, tag_id=tag_id)
-                data["ExifIFD"] = section
-        except Exception:  # noqa: BLE001
-            pass
-
-        try:
-            gps_ifd = exif.get_ifd(ExifTags.IFD.GPSInfo)
-            if gps_ifd:
-                section = {}
-                for tag_id, value in gps_ifd.items():
-                    section[ExifTags.GPSTAGS.get(tag_id, f"Tag_{tag_id:#06x}")] = (
-                        _make_exif_serializable(value, tag_id=tag_id)
-                    )
-                data["GPSIFD"] = section
-        except Exception:  # noqa: BLE001
-            pass
-
-        return json.dumps(data, indent=2, ensure_ascii=False)
-    except Exception:  # noqa: BLE001
-        return None
+def _read_image_metadata(
+    photos_root: Path | None, asset: AssetRow
+) -> tuple[str | None, list[dict[str, object]] | None]:
+    """Return ``(exif_json, pnginfo_entries)`` read in one pass from *asset*'s file."""
+    if photos_root is None or asset.relpath is None:
+        return None, None
+    return read_image_metadata_from_path(photos_root / asset.relpath)
 
 
 def _read_exif_data(photos_root: Path | None, asset: AssetRow) -> str | None:
-    """Return a pretty-printed JSON string of all EXIF data for *asset*, or ``None``.
-
-    Reads EXIF tags from the original image file using Pillow, including the
-    main IFD, EXIF sub-IFD, and GPS sub-IFD.  Tag IDs are resolved to their
-    human-readable names where possible.  Returns ``None`` on any error so
-    that the UI can gracefully degrade.
-    """
-    if photos_root is None or asset.relpath is None:
-        return None
-    image_path = photos_root / asset.relpath
-    if not image_path.exists():
-        return None
-    try:
-        from PIL import Image
-    except ImportError:
-        return None
-
-    try:
-        import pillow_heif
-
-        pillow_heif.register_heif_opener()
-    except ImportError:
-        pass
-
-    from takeout_rater.indexing.thumbnailer import allow_large_local_images
-
-    allow_large_local_images()
-    try:
-        with Image.open(image_path) as img:
-            return _extract_exif_from_image(img)
-    except Exception:  # noqa: BLE001
-        return None
+    """Return a pretty-printed JSON string of all EXIF data for *asset*, or ``None``."""
+    exif_data, _ = _read_image_metadata(photos_root, asset)
+    return exif_data
 
 
 def _parse_score(raw: str | None) -> float | None:
@@ -590,6 +395,8 @@ def browse_assets(
     cursor_dir: str | None = None,
     cursor_key: str | None = None,
     cursor_id: int | None = None,
+    range_start: int | None = None,
+    range_end: int | None = None,
     conn: sqlite3.Connection = Depends(_get_conn),  # noqa: B008
 ) -> Response:
     """Render the browse page with paginated asset thumbnails.
@@ -633,11 +440,19 @@ def browse_assets(
     excluded_folders = list_excluded_folders(conn)
     files = _file_filter(name_regex, name_not, excluded_folders)
     page = max(1, page)
-    offset = (page - 1) * _PAGE_SIZE
-    is_partial = partial == "1"
-    # Fetch one extra row so infinite-scroll requests know whether another
-    # page follows without running a COUNT over the whole library each time.
-    fetch_limit = _PAGE_SIZE + 1
+    is_range = range_start is not None and range_end is not None
+    is_partial = partial == "1" and not is_range
+    if is_range:
+        assert range_start is not None and range_end is not None
+        lo = max(0, min(range_start, range_end))
+        hi = max(0, max(range_start, range_end))
+        offset = lo
+        fetch_limit = hi - lo + 1
+    else:
+        offset = (page - 1) * _PAGE_SIZE
+        # Fetch one extra row so infinite-scroll requests know whether another
+        # page follows without running a COUNT over the whole library each time.
+        fetch_limit = _PAGE_SIZE + 1
     count_total: Callable[[], int]
     fav_filter: bool | None = True if favorited == "1" else None
     dedup_enabled = dedupe != "0"
@@ -766,6 +581,9 @@ def browse_assets(
             files=files,
         )
         count_total = partial_fn(count_assets, conn, favorited=fav_filter, place=place, files=files)
+
+    if is_range:
+        return JSONResponse({"asset_ids": [a.id for a in assets]})
 
     if cursor is not None and cursor.direction == "before" and not use_multi_sort:
         # "before" pages end where the requested page's successor starts, so a
@@ -909,11 +727,16 @@ def asset_detail(
     # exact binary file also appears (stored in asset_paths after dedup).
     alias_paths: list[str] = get_asset_alias_paths(conn, asset_id)
 
-    # Load raw sidecar JSON for the main asset.
-    sidecar_json = _read_sidecar_json(photos_root, asset)
-
-    # Load EXIF data from the original image file.
-    exif_data = _read_exif_data(photos_root, asset)
+    # Prefer DB-stored metadata (populated at import/rescan) to avoid hitting
+    # original files on disk; fall back to reading disk for pre-v5 assets.
+    stored_meta = get_asset_metadata(conn, asset_id)
+    if stored_meta is not None:
+        sidecar_json = stored_meta["sidecar_json"]
+        exif_data = stored_meta["exif_json"]
+        pnginfo_entries = deserialize_pnginfo(stored_meta["pnginfo_json"])
+    else:
+        sidecar_json = _read_sidecar_json(photos_root, asset)
+        exif_data, pnginfo_entries = _read_image_metadata(photos_root, asset)
 
     # Load pHash for the asset (used in both partial and full views).
     phash_row = get_phash(conn, asset_id)
@@ -934,6 +757,7 @@ def asset_detail(
         "alias_paths": alias_paths,
         "sidecar_json": sidecar_json,
         "exif_data": exif_data,
+        "pnginfo_entries": pnginfo_entries,
         "phash_hex": phash_hex,
         "phash_lines": phash_lines,
         "faces": faces,
@@ -1502,8 +1326,9 @@ async def analyze_uploaded_image(
     except Exception:  # noqa: BLE001
         result["phash"] = None
 
-    # ── EXIF ───────────────────────────────────────────────────────────────
+    # ── EXIF & PNGInfo ─────────────────────────────────────────────────────
     result["exif"] = _extract_exif_from_image(img)
+    result["pnginfo"] = _extract_pnginfo_from_image(img)
 
     # ── CLIP embedding + words ─────────────────────────────────────────────
     try:

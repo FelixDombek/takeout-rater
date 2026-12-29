@@ -214,9 +214,12 @@
       if (!Array.isArray(statuses)) return false;
       var byHref = {};
       var anyRunning = false;
+      var deleteJob = null;
 
       statuses.forEach(function (job) {
-        if (!job || !job.running) return;
+        if (!job) return;
+        if (job.job_type === 'delete') deleteJob = job;
+        if (!job.running) return;
         anyRunning = true;
         var href = NAV_JOB_MAP[job.job_type] || '/jobs';
         var pct = _computeJobProgressPct(job);
@@ -250,6 +253,10 @@
           }
         }
       });
+
+      if (typeof global.onDeleteJobStatus === 'function') {
+        global.onDeleteJobStatus(deleteJob);
+      }
 
       return anyRunning;
     }

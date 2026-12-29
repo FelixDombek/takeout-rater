@@ -25,6 +25,7 @@ from takeout_rater.api.map_routes import router as map_router
 from takeout_rater.api.moods import router as moods_router
 from takeout_rater.api.presets import router as presets_router
 from takeout_rater.api.search import router as search_router
+from takeout_rater.api.selection import router as selection_router
 from takeout_rater.api.smart_albums import router as smart_albums_router
 from takeout_rater.api.trips import router as trips_router
 from takeout_rater.db.queries import asset_location, is_slow_name_regex
@@ -150,6 +151,7 @@ def create_app(
     app.include_router(folders_router)
     app.include_router(jobs_router)
     app.include_router(search_router)
+    app.include_router(selection_router)
     app.include_router(clip_router)
     app.include_router(faces_router)
     app.include_router(map_router)
@@ -228,9 +230,10 @@ def create_app(
 
             return _RR(url="/setup")  # type: ignore[return-value]
         templates = request.app.state.templates
+        safe_mode = mode if mode in ("visual", "text", "metadata") else "visual"
         return templates.TemplateResponse(
             "search.html",
-            {"request": request, "query": q, "mode": "text" if mode == "text" else "visual"},
+            {"request": request, "query": q, "mode": safe_mode},
         )
 
     @app.get("/clip", response_class=HTMLResponse)

@@ -37,7 +37,7 @@
 
 <div class="member-grid">
   {% for asset in assets %}
-  <div class="member-card{% if asset.is_representative %} is-rep{% endif %}">
+  <div class="member-card{% if asset.is_representative %} is-rep{% endif %}" data-lb-id="{{ asset.asset_id }}">
     <a href="/assets/{{ asset.asset_id }}">
       <img
         class="member-thumb"

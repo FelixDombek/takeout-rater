@@ -567,7 +567,7 @@
 <div class="browse-main sidebar-main">
 
 {% if assets %}
-  <div id="photo-grid">
+  <div id="photo-grid" data-page-size="{{ page_size }}">
   <div class="grid page-block" data-page-anchor="{{ page }}">
     {% for asset in assets %}
     <div class="card"

@@ -539,6 +539,9 @@ def run_index(
             (SIGLIP2_MODEL_KEY,),
         ).fetchall()
     )
+    _ids_with_metadata: frozenset[int] = frozenset(
+        r[0] for r in conn.execute("SELECT asset_id FROM asset_metadata").fetchall()
+    )
     # Serialize GPU forward passes across CLIP and SigLIP 2 workers so both
     # keep full preprocessed batches ready without CUDA stream contention.
     _gpu_infer_lock = threading.Lock()
@@ -1183,15 +1186,22 @@ def run_index(
     _db_queue: queue.Queue[object] = queue.Queue(maxsize=max(256, num_workers * 8))
     _db_sentinel = object()
 
-    def _upsert_asset_claim_no_commit(wconn: sqlite3.Connection, asset: dict) -> tuple[int, bool]:
+    def _upsert_asset_claim_no_commit(
+        wconn: sqlite3.Connection, asset: dict
+    ) -> tuple[int, bool, bool, bool]:
+        """Claim *asset* and return ``(asset_id, is_new, is_alias, content_changed)``."""
         asset = dict(asset)
         sha256 = asset.get("sha256")
         relpath = asset["relpath"]
         indexed_at = asset["indexed_at"]
         existing_relpath = wconn.execute(
-            "SELECT id FROM assets WHERE relpath = ? LIMIT 1", (relpath,)
+            "SELECT id, sha256 FROM assets WHERE relpath = ? LIMIT 1", (relpath,)
         ).fetchone()
         is_new_row = existing_relpath is None
+        prev_sha256 = str(existing_relpath[1]) if existing_relpath and existing_relpath[1] else None
+        content_changed = (
+            existing_relpath is not None and sha256 is not None and prev_sha256 != sha256
+        )
 
         if sha256:
             existing = wconn.execute(
@@ -1209,21 +1219,31 @@ def run_index(
                         "   SET asset_id = excluded.asset_id, indexed_at = excluded.indexed_at",
                         (canonical_id, relpath, indexed_at),
                     )
-                    return canonical_id, False
+                    return canonical_id, False, True, False
                 is_new_row = False
 
         wconn.execute("DELETE FROM asset_paths WHERE relpath = ?", (relpath,))
         insert_cols = [k for k in asset if k != "id"]
         columns = ", ".join(insert_cols)
         placeholders = ", ".join("?" for _ in insert_cols)
-        update_pairs = ", ".join(f"{k} = excluded.{k}" for k in insert_cols if k != "relpath")
+        update_pairs = ", ".join(
+            (
+                "favorited = COALESCE("
+                "(SELECT favorited FROM asset_favorite_overrides WHERE asset_id = assets.id),"
+                " excluded.favorited)"
+            )
+            if k == "favorited"
+            else f"{k} = excluded.{k}"
+            for k in insert_cols
+            if k != "relpath"
+        )
         sql = (
             f"INSERT INTO assets ({columns}) VALUES ({placeholders})"  # noqa: S608
             f" ON CONFLICT(relpath) DO UPDATE SET {update_pairs}"
             " RETURNING id"
         )
         row = wconn.execute(sql, [asset[k] for k in insert_cols]).fetchone()
-        return int(row[0]), is_new_row
+        return int(row[0]), is_new_row, False, content_changed
 
     def _upsert_album_no_commit(wconn: sqlite3.Connection, name: str, relpath: str) -> int:
         row = wconn.execute(
@@ -1250,15 +1270,18 @@ def run_index(
             (asset_id, dhash_hex, DHASH_ALGO, int(time.time())),
         )
 
-    def _apply_claim_item(wconn: sqlite3.Connection, item: object) -> tuple[int, bool]:
-        asset_id, is_new = _upsert_asset_claim_no_commit(wconn, item["asset"])  # type: ignore[index]
+    def _apply_claim_item(wconn: sqlite3.Connection, item: object) -> tuple[int, bool, bool, bool]:
+        asset_id, is_new, is_alias, content_changed = _upsert_asset_claim_no_commit(
+            wconn,
+            item["asset"],  # type: ignore[index]
+        )
         for relpath_for_album in item["album_relpaths"]:  # type: ignore[index]
             parts = Path(relpath_for_album).parts
             if len(parts) > 1:
                 album_name = parts[0]
                 album_id = _upsert_album_no_commit(wconn, album_name, album_name)
                 _link_asset_to_album_no_commit(wconn, album_id, asset_id)
-        return asset_id, is_new
+        return asset_id, is_new, is_alias, content_changed
 
     class _BatchAbortedError(Exception):
         """SQLite rolled back the whole batch transaction (e.g. SQLITE_FULL)."""
@@ -1303,7 +1326,7 @@ def run_index(
         the items are then retried one per transaction so one bad item cannot
         fail up to :data:`_db_write_batch_max` claims.
         """
-        claim_results: list[tuple[Future, tuple[int, bool] | BaseException]] = []
+        claim_results: list[tuple[Future, tuple[int, bool, bool, bool] | BaseException]] = []
         claim_seconds = 0.0
         phash_seconds = 0.0
         n_claims = 0
@@ -1347,6 +1370,64 @@ def run_index(
                     except Exception:  # noqa: BLE001
                         _log.warning("pHash write failed", exc_info=True)
                     phash_seconds += time.perf_counter() - item_start
+                elif kind == "metadata":
+                    try:
+                        from takeout_rater.db.queries import upsert_asset_metadata
+
+                        _run_in_savepoint(
+                            wconn,
+                            lambda item=item: upsert_asset_metadata(
+                                wconn,
+                                item["asset_id"],  # type: ignore[index]
+                                sidecar_json=item["sidecar_json"],  # type: ignore[index]
+                                exif_json=item["exif_json"],  # type: ignore[index]
+                                pnginfo_json=item["pnginfo_json"],  # type: ignore[index]
+                                search_text=item["search_text"],  # type: ignore[index]
+                                commit=False,
+                            ),
+                        )
+                    except _BatchAbortedError:
+                        raise
+                    except Exception:  # noqa: BLE001
+                        _log.warning("Asset metadata write failed", exc_info=True)
+                elif kind == "metadata_sidecar_sync":
+                    try:
+                        from takeout_rater.db.queries import (
+                            get_asset_metadata,
+                            upsert_asset_metadata,
+                        )
+                        from takeout_rater.indexing.metadata import (
+                            build_metadata_search_text,
+                            deserialize_pnginfo,
+                        )
+
+                        def _sync_sidecar(item: object = item) -> None:
+                            aid = int(item["asset_id"])  # type: ignore[index]
+                            new_sidecar = item["sidecar_json"]  # type: ignore[index]
+                            existing_meta = get_asset_metadata(wconn, aid)
+                            if existing_meta is None:
+                                return
+                            if existing_meta["sidecar_json"] == new_sidecar:
+                                return
+                            exif_val = existing_meta["exif_json"]
+                            png_raw = existing_meta["pnginfo_json"]
+                            upsert_asset_metadata(
+                                wconn,
+                                aid,
+                                sidecar_json=new_sidecar,
+                                exif_json=exif_val,
+                                pnginfo_json=png_raw,
+                                search_text=build_metadata_search_text(
+                                    new_sidecar, exif_val, deserialize_pnginfo(png_raw)
+                                ),
+                                commit=False,
+                            )
+
+                        _run_in_savepoint(wconn, _sync_sidecar)
+                    except _BatchAbortedError:
+                        raise
+                    except Exception:  # noqa: BLE001
+                        _log.warning("Asset sidecar metadata sync failed", exc_info=True)
             commit_start = time.perf_counter()
             wconn.commit()
             commit_seconds = time.perf_counter() - commit_start
@@ -1422,7 +1503,7 @@ def run_index(
     _db_thread = threading.Thread(target=_db_writer, daemon=True, name="index-db-writer")
     _db_thread.start()
 
-    def _claim_asset(asset_row: dict, album_relpaths: list[str]) -> tuple[int, bool]:
+    def _claim_asset(asset_row: dict, album_relpaths: list[str]) -> tuple[int, bool, bool, bool]:
         future: Future = Future()
         enqueue_start = time.perf_counter()
         _db_queue.put(
@@ -1468,8 +1549,12 @@ def run_index(
 
         # Step 2: Parse sidecar if present (parallel, no locking)
         sidecar_updates: dict = {}
+        sidecar_raw_json: str | None = None
         _sidecar_start = time.perf_counter()
         if asset_file.sidecar_path is not None:  # type: ignore[union-attr]
+            from takeout_rater.indexing.metadata import read_sidecar_json_text
+
+            sidecar_raw_json = read_sidecar_json_text(asset_file.sidecar_path)  # type: ignore[union-attr]
             with contextlib.suppress(ValueError):
                 sidecar = parse_sidecar(asset_file.sidecar_path)  # type: ignore[union-attr]
                 sidecar_updates = {
@@ -1520,7 +1605,7 @@ def run_index(
         if sha256 is not None:
             row["sha256"] = sha256
         row.update(sidecar_updates)
-        asset_id, is_new = _claim_asset(row, [relpath])
+        asset_id, is_new, is_alias, content_changed = _claim_asset(row, [relpath])
         _diag_add("db_claim_seconds", time.perf_counter() - _claim_start)
         _diag_inc("assets_new" if is_new else "assets_existing")
         _log.debug("Claimed asset %r → id=%d is_new=%s", relpath, asset_id, is_new)
@@ -1539,6 +1624,9 @@ def run_index(
         # CLIP — avoiding a second round-trip to disk for new assets.
         thumb = thumb_path_for_id(thumbs_dir, asset_id)
         thumb_img = None  # PIL thumbnail image, reused for phash + CLIP
+        extracted_img_meta = False
+        exif_json: str | None = None
+        pnginfo_entries: list[dict[str, object]] | None = None
 
         # Always regenerate the thumbnail for new assets, even if a file
         # already exists at the expected path.  When the user deletes the
@@ -1558,10 +1646,17 @@ def run_index(
 
                     from PIL import Image
 
+                    from takeout_rater.indexing.metadata import (
+                        extract_exif_from_image,
+                        extract_pnginfo_from_image,
+                    )
                     from takeout_rater.indexing.thumbnailer import allow_large_local_images
 
                     allow_large_local_images()
                     with Image.open(io.BytesIO(file_bytes)) as full_img:
+                        exif_json = extract_exif_from_image(full_img)
+                        pnginfo_entries = extract_pnginfo_from_image(full_img)
+                        extracted_img_meta = True
                         thumb_img, thumb_timings = generate_thumbnail_from_image_timed(
                             full_img, thumb
                         )
@@ -1598,6 +1693,65 @@ def run_index(
                     with contextlib.suppress(OSError):
                         thumb.unlink(missing_ok=True)
             _diag_add("thumbnail_seconds", time.perf_counter() - _thumb_start)
+
+        # Store/refresh raw sidecar JSON, EXIF, and PNGInfo in asset_metadata (+ FTS5).
+        if not is_alias:
+            if (
+                is_new
+                or asset_id not in _ids_with_metadata
+                or content_changed
+                or extracted_img_meta
+            ):
+                from takeout_rater.indexing.metadata import (
+                    build_metadata_search_text,
+                    extract_exif_from_image,
+                    extract_pnginfo_from_image,
+                    read_image_metadata_from_path,
+                    serialize_pnginfo,
+                )
+
+                if not extracted_img_meta:
+                    if file_bytes:
+                        try:
+                            import io
+
+                            from PIL import Image
+
+                            from takeout_rater.indexing.thumbnailer import allow_large_local_images
+
+                            allow_large_local_images()
+                            with Image.open(io.BytesIO(file_bytes)) as full_img:
+                                exif_json = extract_exif_from_image(full_img)
+                                pnginfo_entries = extract_pnginfo_from_image(full_img)
+                        except Exception:  # noqa: BLE001
+                            exif_json, pnginfo_entries = None, None
+                    else:
+                        exif_json, pnginfo_entries = read_image_metadata_from_path(
+                            asset_file.abspath  # type: ignore[union-attr]
+                        )
+
+                _db_queue.put(
+                    {
+                        "kind": "metadata",
+                        "asset_id": asset_id,
+                        "sidecar_json": sidecar_raw_json,
+                        "exif_json": exif_json,
+                        "pnginfo_json": serialize_pnginfo(pnginfo_entries),
+                        "search_text": build_metadata_search_text(
+                            sidecar_raw_json, exif_json, pnginfo_entries
+                        ),
+                    }
+                )
+            else:
+                # Existing canonical asset with unchanged image bytes: refresh stored
+                # sidecar JSON + FTS5 only if the sidecar was added, edited, or removed.
+                _db_queue.put(
+                    {
+                        "kind": "metadata_sidecar_sync",
+                        "asset_id": asset_id,
+                        "sidecar_json": sidecar_raw_json,
+                    }
+                )
 
         # Compute phash + CLIP for assets that are missing these records.
         # For new assets both are always absent.  For assets already in the DB

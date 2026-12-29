@@ -758,14 +758,15 @@ def test_asset_detail_shows_sidecar_json_panel(tmp_path: Path) -> None:
 
 
 def test_asset_detail_no_sidecar_panel_when_missing(tmp_path: Path) -> None:
-    """Detail page should show 'No sidecar JSON available' when no sidecar is indexed."""
+    """Detail page should hide the JSON tab when no sidecar is indexed."""
     conn = _make_db()
     asset_id = _add_asset(conn, "Photos/nosidecar.jpg")
     app = create_app(tmp_path, conn, db_root=tmp_path)
     client = TestClient(app, follow_redirects=True)
     resp = client.get(f"/assets/{asset_id}")
     assert resp.status_code == 200
-    assert "No sidecar JSON available" in resp.text
+    assert 'data-tab="json"' not in resp.text
+    assert 'data-panel="json"' not in resp.text
 
 
 def test_asset_detail_shows_only_canonical_sidecar(tmp_path: Path) -> None:
@@ -940,18 +941,20 @@ def test_full_pipeline_sidecar_and_exif_shown_in_detail_page(
 
 
 def test_asset_detail_no_exif_when_image_missing(tmp_path: Path) -> None:
-    """Detail page should show 'No EXIF data available' when the image file does not exist."""
+    """Detail page should hide the EXIF and PNGInfo tabs when the image file does not exist."""
     conn = _make_db()
     asset_id = _add_asset(conn, "Photos/ghost.jpg")
     app = create_app(tmp_path, conn, db_root=tmp_path)
     client = TestClient(app, follow_redirects=True)
     resp = client.get(f"/assets/{asset_id}")
     assert resp.status_code == 200
-    assert "No EXIF data available" in resp.text
+    assert 'data-tab="exif"' not in resp.text
+    assert 'data-panel="exif"' not in resp.text
+    assert 'data-tab="pnginfo"' not in resp.text
 
 
 def test_asset_detail_no_exif_when_image_has_none(tmp_path: Path) -> None:
-    """Detail page shows 'No EXIF data available' when the JPEG contains no EXIF metadata."""
+    """Detail page hides the EXIF tab when the JPEG contains no EXIF metadata."""
     from PIL import Image as _Image
 
     conn = _make_db()
@@ -975,7 +978,71 @@ def test_asset_detail_no_exif_when_image_has_none(tmp_path: Path) -> None:
     client = TestClient(app, follow_redirects=True)
     resp = client.get(f"/assets/{asset_id}")
     assert resp.status_code == 200
-    assert "No EXIF data available" in resp.text
+    assert 'data-tab="exif"' not in resp.text
+    assert 'data-panel="exif"' not in resp.text
+    assert 'data-tab="pnginfo"' not in resp.text
+
+
+def test_asset_detail_pnginfo_tab_hidden_when_absent_and_shown_when_present(
+    tmp_path: Path,
+) -> None:
+    """PNGInfo tab appears only when PNG text chunks exist, formatting JSON & text."""
+    from PIL import Image as _Image
+    from PIL import PngImagePlugin
+
+    conn = _make_db()
+
+    # 1) Plain PNG without text chunks -> no pnginfo tab.
+    plain_rel = "Photos/plain.png"
+    plain_path = tmp_path / plain_rel
+    plain_path.parent.mkdir(parents=True, exist_ok=True)
+    _Image.new("RGB", (4, 4), (10, 20, 30)).save(str(plain_path), "PNG")
+    plain_id = upsert_asset(
+        conn,
+        {
+            "relpath": plain_rel,
+            "filename": "plain.png",
+            "ext": ".png",
+            "size_bytes": plain_path.stat().st_size,
+            "mime": "image/png",
+            "indexed_at": int(time.time()),
+        },
+    )
+
+    # 2) PNG with Automatic1111 parameters + ComfyUI JSON prompt -> pnginfo tab shown.
+    meta_rel = "Photos/generated.png"
+    meta_path = tmp_path / meta_rel
+    pnginfo = PngImagePlugin.PngInfo()
+    pnginfo.add_text("parameters", "a sunset over mountains\nNegative prompt: blurry\nSteps: 20")
+    pnginfo.add_text("prompt", '{"1": {"class_type": "KSampler"}}')
+    _Image.new("RGB", (4, 4), (40, 50, 60)).save(str(meta_path), "PNG", pnginfo=pnginfo)
+    meta_id = upsert_asset(
+        conn,
+        {
+            "relpath": meta_rel,
+            "filename": "generated.png",
+            "ext": ".png",
+            "size_bytes": meta_path.stat().st_size,
+            "mime": "image/png",
+            "indexed_at": int(time.time()),
+        },
+    )
+
+    app = create_app(tmp_path, conn, db_root=tmp_path)
+    client = TestClient(app, follow_redirects=True)
+
+    r_plain = client.get(f"/assets/{plain_id}")
+    assert r_plain.status_code == 200
+    assert 'data-tab="pnginfo"' not in r_plain.text
+    assert 'data-panel="pnginfo"' not in r_plain.text
+
+    for url in (f"/assets/{meta_id}", f"/assets/{meta_id}?partial=1"):
+        r_meta = client.get(url)
+        assert r_meta.status_code == 200
+        assert 'data-tab="pnginfo"' in r_meta.text
+        assert 'data-panel="pnginfo"' in r_meta.text
+        assert "a sunset over mountains" in r_meta.text
+        assert "KSampler" in r_meta.text
 
 
 def test_asset_detail_sidecar_with_nested_google_photos_dir(tmp_path: Path) -> None:
@@ -1627,9 +1694,9 @@ def test_detail_and_partial_show_phash_in_metadata_and_faces_tab(tmp_path: Path)
         assert 'data-tab="phash"' not in body
         assert "0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef" in body
 
-        # Tab order: Scores -> Faces -> Text -> JSON -> EXIF -> Tags (data-tab="clip")
+        # Tab order without sidecar/EXIF/PNGInfo: Scores -> Faces -> Text -> Tags (data-tab="clip")
         tabs = re.findall(r'role="tab"[^>]*data-tab="([^"]+)"', body)
-        assert tabs == ["scores", "faces", "ocr", "json", "exif", "clip"]
+        assert tabs == ["scores", "faces", "ocr", "clip"]
         assert ">Tags</button>" in body
 
         # Tags tab renders both CLIP and SigLIP 2 sections (SigLIP 2 below CLIP).

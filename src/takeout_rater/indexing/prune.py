@@ -24,8 +24,8 @@ import errno
 import logging
 import os
 import sqlite3
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 
 _log = logging.getLogger(__name__)
@@ -72,9 +72,9 @@ def list_library_relpaths(photos_root: Path) -> set[str]:
     return found
 
 
-def _chunks(ids: list[int]) -> Iterable[list[int]]:
-    for i in range(0, len(ids), _CHUNK):
-        yield ids[i : i + _CHUNK]
+def _chunks[T](items: Sequence[T]) -> Iterable[Sequence[T]]:
+    for i in range(0, len(items), _CHUNK):
+        yield items[i : i + _CHUNK]
 
 
 def _non_cascading_asset_refs(conn: sqlite3.Connection) -> list[tuple[str, str]]:
@@ -227,6 +227,192 @@ def prune_missing_assets(
         result.paths_removed,
         result.paths_promoted,
     )
+    return result
+
+
+@dataclass
+class DeleteResult:
+    """Outcome of :func:`delete_assets`."""
+
+    assets_deleted: int = 0
+    files_trashed: int = 0
+    thumbnails_removed: int = 0
+    failed_assets: int = 0
+    errors: list[str] = field(default_factory=list)
+    cancelled: bool = False
+
+
+def _is_within_root(path: Path, root_resolved: Path) -> bool:
+    """Return ``True`` when *path* resolves strictly inside *root_resolved*."""
+    resolved = path.resolve()
+    return resolved != root_resolved and root_resolved in resolved.parents
+
+
+def delete_assets(
+    conn: sqlite3.Connection,
+    asset_ids: list[int],
+    thumbs_dir: Path,
+    *,
+    photos_root: Path | None = None,
+    physical: bool = False,
+    trash_fn: Callable[[str], None] | None = None,
+    on_progress: Callable[[int, int, str], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+) -> DeleteResult:
+    """Delete *asset_ids* from the database (and optionally move files to Trash).
+
+    When *physical* is ``True``, each asset's canonical file, any duplicate
+    alias paths in ``asset_paths``, and its sidecar JSON (if any) are moved to
+    the OS Recycle Bin / Trash via ``send2trash``.  If trashing fails for an
+    asset, that asset is left in the database so the user can inspect or retry
+    it.  Cached thumbnails are always removed for deleted assets.
+    """
+    from takeout_rater.indexing.thumbnailer import thumb_path_for_id as _thumb_path
+
+    result = DeleteResult()
+    unique_ids = list(dict.fromkeys(int(aid) for aid in asset_ids))
+    if not unique_ids:
+        return result
+
+    root_resolved: Path | None = None
+    if physical:
+        if photos_root is None or not photos_root.is_dir():
+            raise ValueError("Photos folder is not reachable for physical deletion.")
+        root_resolved = photos_root.resolve()
+        if trash_fn is None:
+            from send2trash import send2trash
+
+            trash_fn = send2trash
+
+    # Fetch paths for all requested assets up front.
+    asset_info: dict[int, tuple[str, str | None]] = {}
+    alias_map: dict[int, list[str]] = {}
+    for chunk in _chunks(unique_ids):
+        marks = ",".join("?" * len(chunk))
+        for aid, relpath, sidecar_relpath in conn.execute(
+            f"SELECT id, relpath, sidecar_relpath FROM assets WHERE id IN ({marks})",  # noqa: S608
+            chunk,
+        ).fetchall():
+            asset_info[int(aid)] = (str(relpath), str(sidecar_relpath) if sidecar_relpath else None)
+        for aid, relpath in conn.execute(
+            f"SELECT asset_id, relpath FROM asset_paths WHERE asset_id IN ({marks})",  # noqa: S608
+            chunk,
+        ).fetchall():
+            alias_map.setdefault(int(aid), []).append(str(relpath))
+
+    existing_ids = [aid for aid in unique_ids if aid in asset_info]
+    total = len(existing_ids)
+    if total == 0:
+        return result
+
+    # Track every asset referencing each candidate sidecar so a shared sidecar
+    # (e.g. original + "-edited" copy) is only trashed when NO surviving asset
+    # still references it.
+    sidecar_refs: dict[str, set[int]] = {}
+    if physical:
+        candidate_sidecars = list(
+            dict.fromkeys(sc for _, sc in asset_info.values() if sc is not None)
+        )
+        for chunk in _chunks(candidate_sidecars):
+            marks = ",".join("?" * len(chunk))
+            for ref_id, sc in conn.execute(
+                f"SELECT id, sidecar_relpath FROM assets WHERE sidecar_relpath IN ({marks})",  # noqa: S608
+                chunk,
+            ).fetchall():
+                sidecar_refs.setdefault(str(sc), set()).add(int(ref_id))
+
+    db_delete_ids: list[int] = []
+    for idx, aid in enumerate(existing_ids, start=1):
+        if cancel_check is not None and cancel_check():
+            result.cancelled = True
+            break
+        relpath, _sidecar_relpath = asset_info[aid]
+        if on_progress is not None:
+            on_progress(idx - 1, total, relpath)
+
+        if physical and photos_root is not None and root_resolved is not None:
+            assert trash_fn is not None
+            relpaths_to_trash: list[str] = [relpath, *alias_map.get(aid, [])]
+            seen_rel: set[str] = set()
+            asset_failed = False
+            for rp in relpaths_to_trash:
+                if rp in seen_rel:
+                    continue
+                seen_rel.add(rp)
+                target = photos_root / rp
+                if not _is_within_root(target, root_resolved):
+                    result.errors.append(f"Refused to delete path outside library: {rp}")
+                    asset_failed = True
+                    break
+                if target.exists():
+                    try:
+                        trash_fn(str(target))
+                        result.files_trashed += 1
+                    except Exception as exc:  # noqa: BLE001
+                        result.errors.append(f"{rp}: {exc}")
+                        asset_failed = True
+                        break
+            if asset_failed:
+                result.failed_assets += 1
+                if on_progress is not None:
+                    on_progress(idx, total, relpath)
+                continue
+
+        db_delete_ids.append(aid)
+        if on_progress is not None:
+            on_progress(idx, total, relpath)
+
+    # Trash sidecar files only when every asset referencing them is being deleted.
+    if physical and db_delete_ids and photos_root is not None and root_resolved is not None:
+        assert trash_fn is not None
+        deleted_set = set(db_delete_ids)
+        trashed_sidecars: set[str] = set()
+        for aid in db_delete_ids:
+            _, sidecar_relpath = asset_info[aid]
+            if not sidecar_relpath or sidecar_relpath in trashed_sidecars:
+                continue
+            surviving = sidecar_refs.get(sidecar_relpath, set()) - deleted_set
+            if surviving:
+                continue
+            trashed_sidecars.add(sidecar_relpath)
+            target = photos_root / sidecar_relpath
+            if not _is_within_root(target, root_resolved):
+                result.errors.append(f"Refused to delete path outside library: {sidecar_relpath}")
+                continue
+            if target.exists():
+                try:
+                    trash_fn(str(target))
+                    result.files_trashed += 1
+                except Exception as exc:  # noqa: BLE001
+                    result.errors.append(f"{sidecar_relpath}: {exc}")
+
+    if db_delete_ids:
+        refs = _non_cascading_asset_refs(conn)
+        conn.commit()
+        try:
+            conn.execute("BEGIN")
+            for chunk in _chunks(db_delete_ids):
+                marks = ",".join("?" * len(chunk))
+                for table, column in refs:
+                    conn.execute(
+                        f"DELETE FROM {table} WHERE {column} IN ({marks})",  # noqa: S608
+                        chunk,
+                    )
+                conn.execute(f"DELETE FROM assets WHERE id IN ({marks})", chunk)  # noqa: S608
+            _tidy_groupings(conn)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+        result.assets_deleted = len(db_delete_ids)
+        for aid in db_delete_ids:
+            thumb = _thumb_path(thumbs_dir, aid)
+            with contextlib.suppress(OSError):
+                if thumb.exists():
+                    thumb.unlink()
+                    result.thumbnails_removed += 1
+
     return result
 
 

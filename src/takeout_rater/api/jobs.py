@@ -30,11 +30,13 @@ POST /api/jobs/send_immich_scores/cancel – cancel the running send
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import sqlite3
 import sys
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -70,6 +72,7 @@ _JOB_TYPES = (
     "trips",
     "smart_albums",
     "embedding_map",
+    "delete",
 )
 
 
@@ -175,6 +178,17 @@ def cancel_all_jobs(app: object, wait_seconds: float = 5.0) -> list[str]:
     detached.extend(p for p in running if p.running)
     app.state.detached_jobs = detached  # type: ignore[union-attr]
     app.state.jobs = {}  # type: ignore[union-attr]
+    # Drop any queued deletion batches belonging to the previous library.
+    app_state = getattr(app, "state", None)
+    del_lock = getattr(app_state, "delete_runner_lock", None)
+    if del_lock is not None:
+        with del_lock:
+            pending = getattr(app_state, "delete_pending_batches", None)
+            if pending is not None:
+                pending.clear()
+            inflight = getattr(app_state, "delete_inflight_ids", None)
+            if inflight is not None:
+                inflight.clear()
     # The CLIP page shows the last map on load; it must not be the old library's.
     app.state.clip_embedding_map = None  # type: ignore[union-attr]
     return [p.job_type for p in running]
@@ -1549,6 +1563,7 @@ def start_rescan_job(body: _RescanStartBody, request: Request) -> JSONResponse:
                 _assets_with_phash: set[int] = set()
                 _assets_with_clip: set[int] = set()
                 _assets_with_siglip2: set[int] = set()
+                _assets_with_metadata: set[int] = set()
             else:
                 _assets_with_phash = {
                     r[0] for r in worker_conn.execute("SELECT asset_id FROM phash").fetchall()
@@ -1563,6 +1578,10 @@ def start_rescan_job(body: _RescanStartBody, request: Request) -> JSONResponse:
                         "SELECT asset_id FROM image_embeddings WHERE model_key = ?",
                         (SIGLIP2_MODEL_KEY,),
                     ).fetchall()
+                }
+                _assets_with_metadata = {
+                    r[0]
+                    for r in worker_conn.execute("SELECT asset_id FROM asset_metadata").fetchall()
                 }
 
             _perf = get_performance_settings()
@@ -1631,9 +1650,13 @@ def start_rescan_job(body: _RescanStartBody, request: Request) -> JSONResponse:
                         updates["sidecar_relpath"] = sidecar_relpath
 
                 # Re-parse sidecar when the library files are accessible.
+                sidecar_raw_json: str | None = None
                 if photos_root is not None and sidecar_relpath:
                     sidecar_path = photos_root / sidecar_relpath
                     if sidecar_path.exists():
+                        from takeout_rater.indexing.metadata import read_sidecar_json_text
+
+                        sidecar_raw_json = read_sidecar_json_text(sidecar_path)
                         try:
                             from takeout_rater.indexing.sidecar import (
                                 parse_sidecar,
@@ -1706,7 +1729,16 @@ def start_rescan_job(body: _RescanStartBody, request: Request) -> JSONResponse:
                 )
                 safe_updates = {k: v for k, v in updates.items() if k in _ALLOWED_ASSET_COLS}
 
-                set_clause = ", ".join(f"{k} = ?" for k in safe_updates)
+                set_clause = ", ".join(
+                    (
+                        "favorited = COALESCE("
+                        "(SELECT favorited FROM asset_favorite_overrides"
+                        " WHERE asset_id = assets.id), ?)"
+                    )
+                    if k == "favorited"
+                    else f"{k} = ?"
+                    for k in safe_updates
+                )
                 worker_conn.execute(
                     f"UPDATE assets SET {set_clause} WHERE id = ?",  # noqa: S608
                     [*safe_updates.values(), asset_id],
@@ -1759,6 +1791,28 @@ def start_rescan_job(body: _RescanStartBody, request: Request) -> JSONResponse:
                             thumbs_skip += 1
                     else:
                         thumbs_skip += 1
+
+                    # Store raw sidecar JSON, EXIF, and PNGInfo in asset_metadata (+ FTS5).
+                    if asset_id not in _assets_with_metadata:
+                        from takeout_rater.db.queries import upsert_asset_metadata
+                        from takeout_rater.indexing.metadata import (
+                            build_metadata_search_text,
+                            read_image_metadata_from_path,
+                            serialize_pnginfo,
+                        )
+
+                        exif_json, pnginfo_entries = read_image_metadata_from_path(image_path)
+                        upsert_asset_metadata(
+                            worker_conn,
+                            asset_id,
+                            sidecar_json=sidecar_raw_json,
+                            exif_json=exif_json,
+                            pnginfo_json=serialize_pnginfo(pnginfo_entries),
+                            search_text=build_metadata_search_text(
+                                sidecar_raw_json, exif_json, pnginfo_entries
+                            ),
+                            commit=False,
+                        )
 
                 # Compute phash for assets missing a stored perceptual hash, or
                 # always in full mode.  Mirrors the indexing pipeline and
@@ -3244,3 +3298,295 @@ def cancel_smart_albums_job(request: Request) -> JSONResponse:
         raise HTTPException(status_code=404, detail="No album suggestion job is running.")
     p.cancel_event.set()
     return JSONResponse({"status": "cancelling"})
+
+
+# ---------------------------------------------------------------------------
+# POST /api/jobs/delete/start  ·  POST /api/jobs/delete/cancel
+# ---------------------------------------------------------------------------
+
+
+class _DeleteStartBody(BaseModel):
+    physical: bool = False
+
+
+def _get_delete_runner_state(
+    app: object,
+) -> tuple[threading.Lock, deque[tuple[list[int], bool]], set[int]]:
+    """Return (lock, pending_batches_deque, inflight_ids_set) stored on *app.state*."""
+    state = app.state  # type: ignore[union-attr]
+    lock: threading.Lock | None = getattr(state, "delete_runner_lock", None)
+    if lock is None:
+        lock = threading.Lock()
+        state.delete_runner_lock = lock
+    pending: deque[tuple[list[int], bool]] | None = getattr(state, "delete_pending_batches", None)
+    if pending is None:
+        pending = deque()
+        state.delete_pending_batches = pending
+    inflight: set[int] | None = getattr(state, "delete_inflight_ids", None)
+    if inflight is None:
+        inflight = set()
+        state.delete_inflight_ids = inflight
+    return lock, pending, inflight
+
+
+def _requeue_surviving_assets(conn: sqlite3.Connection, asset_ids: list[int]) -> int:
+    """Return any still-existing *asset_ids* to ``deletion_candidates``."""
+    if not asset_ids:
+        return 0
+    from takeout_rater.db.queries import add_deletion_candidates
+
+    return add_deletion_candidates(conn, asset_ids)
+
+
+@router.post("/api/jobs/delete/start")
+def start_delete_job(
+    request: Request,
+    body: _DeleteStartBody | None = None,
+) -> JSONResponse:
+    """Detach the current staging deletion queue into a background FIFO runner.
+
+    Snapshotting and clearing ``deletion_candidates`` up front keeps the staging
+    queue immediately open for new selections.  If a deletion batch is already
+    running, the new batch is appended to the FIFO queue and executes right
+    after the current batch finishes (preserving each batch's own ``physical``
+    setting).  Any assets that fail or are cancelled before deletion are
+    automatically returned to ``deletion_candidates``.
+    """
+    _require_db(request)
+    physical = bool(body.physical) if body is not None else False
+    if physical:
+        _require_photos_root(request)
+
+    from takeout_rater.db.queries import list_deletion_candidates, remove_deletion_candidates
+
+    snap_conn = _open_worker_conn(request.app)
+    try:
+        candidates = list_deletion_candidates(snap_conn)
+        asset_ids = [int(c["asset_id"]) for c in candidates]
+        if asset_ids:
+            remove_deletion_candidates(snap_conn, asset_ids)
+    finally:
+        snap_conn.close()
+
+    jobs = _get_jobs(request.app)
+    lock, pending, inflight = _get_delete_runner_state(request.app)
+
+    with lock:
+        existing = jobs.get("delete")
+        if not asset_ids:
+            if existing is not None and existing.running:
+                raise HTTPException(status_code=400, detail="Deletion queue is empty.")
+            jobs["delete"] = JobProgress(
+                job_type="delete",
+                running=False,
+                done=True,
+                message="Deletion queue is empty.",
+            )
+            return JSONResponse({"status": "started"})
+
+        inflight.update(asset_ids)
+        pending.append((asset_ids, physical))
+
+        if existing is not None and existing.running:
+            existing.diagnostics = {
+                **existing.diagnostics,
+                "waiting_batches": len(pending),
+                "waiting_assets": sum(len(b[0]) for b in pending),
+            }
+            return JSONResponse(
+                {
+                    "status": "queued",
+                    "waiting_batches": len(pending),
+                    "batch_size": len(asset_ids),
+                }
+            )
+
+        progress = JobProgress(job_type="delete", running=True, message="Starting deletion…")
+        jobs["delete"] = progress
+
+    trash_fn = getattr(request.app.state, "delete_trash_fn", None)  # injectable for tests
+
+    def _worker() -> None:
+        from takeout_rater.api.search import invalidate_search_indexes
+        from takeout_rater.indexing.prune import delete_assets
+
+        worker_conn = _open_worker_conn(request.app)
+        total_deleted = 0
+        total_trashed = 0
+        total_failed = 0
+        batches_run = 0
+        any_physical = False
+        all_errors: list[str] = []
+        active_batch_ids: list[int] = []
+
+        def _finalize_unlocked() -> None:
+            """Finalize progress while holding *lock* so no new batch can strand."""
+            parts = [f"Deleted {total_deleted} photo(s) from database"]
+            if any_physical:
+                parts.append(f"moved {total_trashed} file(s) to Recycle Bin / Trash")
+            if batches_run > 1:
+                parts.append(f"across {batches_run} batches")
+            if total_failed:
+                parts.append(f"{total_failed} failed (returned to queue)")
+            if progress.cancel_event.is_set():
+                progress.message = f"Deletion cancelled — {'; '.join(parts)}."
+            else:
+                progress.message = f"Deletion complete — {'; '.join(parts)}."
+            progress.diagnostics = {
+                "assets_deleted": total_deleted,
+                "files_trashed": total_trashed,
+                "failed_assets": total_failed,
+                "batches_run": batches_run,
+                "waiting_batches": 0,
+                "waiting_assets": 0,
+                **({"errors": all_errors[:20]} if all_errors else {}),
+            }
+            progress.current_item = ""
+            progress.running = False
+            progress.done = True
+
+        try:
+            photos_root = _configured_photos_root(request.app)
+            thumbs_dir = _configured_thumbs_dir(request.app)
+
+            while True:
+                requeue_on_cancel: list[int] = []
+                next_batch: tuple[list[int], bool] | None = None
+                waiting_batches = 0
+                waiting_assets = 0
+                with lock:
+                    if progress.cancel_event.is_set():
+                        while pending:
+                            rem_ids, _ = pending.popleft()
+                            requeue_on_cancel.extend(rem_ids)
+                            inflight.difference_update(rem_ids)
+                        _finalize_unlocked()
+                    elif not pending:
+                        # Atomic check-and-idle under the same lock as start_delete_job.
+                        _finalize_unlocked()
+                    else:
+                        next_batch = pending.popleft()
+                        active_batch_ids = list(next_batch[0])
+                        waiting_batches = len(pending)
+                        waiting_assets = sum(len(b[0]) for b in pending)
+                if requeue_on_cancel:
+                    _requeue_surviving_assets(worker_conn, requeue_on_cancel)
+                if next_batch is None:
+                    break
+                batch_ids, batch_physical = next_batch
+
+                batches_run += 1
+                any_physical = any_physical or batch_physical
+                batch_total = len(batch_ids)
+                progress.processed = 0
+                progress.total = batch_total
+                progress.phase_started_at = time.time()
+                progress.diagnostics = {
+                    **progress.diagnostics,
+                    "waiting_batches": waiting_batches,
+                    "waiting_assets": waiting_assets,
+                }
+                action_verb = "Trashing & deleting" if batch_physical else "Deleting from database"
+                progress.message = f"{action_verb} {batch_total} photo(s)…"
+
+                def _cb(
+                    done_n: int,
+                    tot: int,
+                    relpath: str,
+                    verb: str = action_verb,
+                ) -> None:
+                    progress.processed = done_n
+                    progress.total = tot
+                    progress.current_item = relpath
+                    progress.message = f"{verb}… {done_n}\u202f/\u202f{tot}"
+
+                res = delete_assets(
+                    worker_conn,
+                    batch_ids,
+                    thumbs_dir,
+                    photos_root=photos_root,
+                    physical=batch_physical,
+                    trash_fn=trash_fn,
+                    on_progress=_cb,
+                    cancel_check=progress.cancel_event.is_set,
+                )
+
+                total_deleted += res.assets_deleted
+                total_trashed += res.files_trashed
+                total_failed += res.failed_assets
+                all_errors.extend(res.errors)
+
+                # Return failed or cancelled surviving assets back to the staging queue.
+                if res.failed_assets or res.cancelled:
+                    _requeue_surviving_assets(worker_conn, batch_ids)
+
+                requeue_after_cancel: list[int] = []
+                with lock:
+                    inflight.difference_update(batch_ids)
+                    active_batch_ids = []
+                    if res.cancelled:
+                        while pending:
+                            rem_ids, _ = pending.popleft()
+                            requeue_after_cancel.extend(rem_ids)
+                            inflight.difference_update(rem_ids)
+                        _finalize_unlocked()
+                        cancelled_now = True
+                    else:
+                        cancelled_now = False
+                        progress.diagnostics = {
+                            **progress.diagnostics,
+                            "waiting_batches": len(pending),
+                            "waiting_assets": sum(len(b[0]) for b in pending),
+                        }
+                if requeue_after_cancel:
+                    _requeue_surviving_assets(worker_conn, requeue_after_cancel)
+                if cancelled_now:
+                    break
+        except Exception as exc:  # noqa: BLE001
+            _log.exception("Deletion job failed")
+            if active_batch_ids:
+                with contextlib.suppress(Exception):
+                    _requeue_surviving_assets(worker_conn, active_batch_ids)
+            with lock:
+                inflight.difference_update(active_batch_ids)
+                while pending:
+                    rem_ids, _ = pending.popleft()
+                    with contextlib.suppress(Exception):
+                        _requeue_surviving_assets(worker_conn, rem_ids)
+                    inflight.difference_update(rem_ids)
+                progress.error = str(exc)
+                progress.message = f"Error: {exc}"
+                progress.current_item = ""
+                progress.running = False
+                progress.done = True
+        finally:
+            worker_conn.close()
+            _invalidate_clip_caches(request.app.state)
+            invalidate_search_indexes(request.app.state)
+
+    threading.Thread(target=_worker, daemon=True, name="takeout-rater-delete").start()
+    return JSONResponse({"status": "started"})
+
+
+@router.post("/api/jobs/delete/cancel")
+def cancel_delete_job(request: Request) -> JSONResponse:
+    """Request cancellation of a running deletion job."""
+    p = _get_jobs(request.app).get("delete")
+    if p is None or not p.running:
+        raise HTTPException(status_code=404, detail="No deletion job is running.")
+    p.cancel_event.set()
+    return JSONResponse({"status": "cancelling"})
+
+
+@router.post("/api/jobs/delete/dismiss")
+def dismiss_delete_job(request: Request) -> JSONResponse:
+    """Dismiss the completed deletion job summary banner and re-open the queue."""
+    jobs = _get_jobs(request.app)
+    p = jobs.get("delete")
+    if p is not None and p.running:
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot dismiss while the deletion job is still running.",
+        )
+    jobs.pop("delete", None)
+    return JSONResponse({"status": "dismissed"})

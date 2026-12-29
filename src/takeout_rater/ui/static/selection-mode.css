@@ -1,0 +1,266 @@
+/* ── Universal Selection Mode (checkboxes, blue outline, bottom toolbar) ─── */
+
+.sel-card {
+  position: relative !important;
+}
+
+.sel-card.sel-selected {
+  box-shadow: 0 0 0 3px #2563eb !important;
+  outline: 2px solid #2563eb;
+  outline-offset: -1px;
+}
+
+.sel-card.sel-queued-delete {
+  box-shadow: 0 0 0 3px #dc2626 !important;
+  outline: 2px solid #dc2626;
+  outline-offset: -1px;
+}
+
+.sel-card.sel-queued-delete.sel-selected {
+  box-shadow: 0 0 0 3px #2563eb, 0 0 0 6px #dc2626 !important;
+  outline: 2px solid #2563eb;
+  outline-offset: -1px;
+}
+
+.sel-card.sel-deleting {
+  box-shadow: 0 0 0 3px #7f1d1d !important;
+  outline: 2px dashed #991b1b;
+  outline-offset: -1px;
+  opacity: 0.42;
+  filter: grayscale(45%);
+}
+
+.sel-card.sel-deleting .sel-check {
+  display: none !important;
+}
+
+.sel-check {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  z-index: 6;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 5px;
+  border: 2px solid rgba(255, 255, 255, 0.92);
+  background: rgba(15, 23, 42, 0.52);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+  transition: opacity 0.12s ease, background 0.12s ease, border-color 0.12s ease, transform 0.1s ease;
+}
+
+.sel-card:hover .sel-check,
+.sel-card:focus-within .sel-check {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+body.sel-active .sel-card .sel-check {
+  opacity: 0.62;
+  pointer-events: auto;
+}
+
+body.sel-active .sel-card:hover .sel-check {
+  opacity: 1;
+}
+
+.sel-card.sel-selected .sel-check {
+  opacity: 1 !important;
+  pointer-events: auto;
+  background: #2563eb;
+  border-color: #ffffff;
+}
+
+.sel-check:hover {
+  transform: scale(1.08);
+  background: rgba(37, 99, 235, 0.85);
+}
+
+/* ── Floating selection action toolbar ─────────────────────────────────── */
+
+#sel-toolbar {
+  display: none;
+  position: fixed;
+  bottom: 1.25rem;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 900;
+  background: #1a1a2e;
+  color: #f1f5f9;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 999px;
+  padding: 0.45rem 0.75rem 0.45rem 1rem;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  max-width: calc(100vw - 2rem);
+}
+
+#sel-toolbar.visible {
+  display: flex;
+}
+
+#sel-toolbar .sel-count {
+  font-size: 0.88rem;
+  font-weight: 600;
+  white-space: nowrap;
+  margin-right: 0.25rem;
+  color: #93c5fd;
+}
+
+#sel-toolbar .sel-btn {
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+  border-radius: 999px;
+  padding: 0.32rem 0.75rem;
+  font-size: 0.84rem;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+#sel-toolbar .sel-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.18);
+  border-color: rgba(255, 255, 255, 0.4);
+}
+
+#sel-toolbar .sel-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+#sel-toolbar .sel-btn-danger {
+  background: #b91c1c;
+  border-color: #dc2626;
+}
+
+#sel-toolbar .sel-btn-danger:hover:not(:disabled) {
+  background: #991b1b;
+}
+
+#sel-toolbar .sel-btn-ghost {
+  background: transparent;
+  border-color: transparent;
+  color: #cbd5e1;
+}
+
+#sel-toolbar .sel-btn-ghost:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.1);
+  color: #fff;
+}
+
+/* ── Add-to-album modal ────────────────────────────────────────────────── */
+
+#sel-album-modal {
+  display: none;
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  background: rgba(15, 23, 42, 0.55);
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+}
+
+#sel-album-modal.open {
+  display: flex;
+}
+
+.sel-modal-card {
+  background: #fff;
+  color: #1a1a1a;
+  border-radius: 8px;
+  padding: 1.25rem 1.5rem;
+  width: 100%;
+  max-width: 420px;
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.3);
+}
+
+.sel-modal-card h3 {
+  font-size: 1.05rem;
+  margin-bottom: 0.75rem;
+}
+
+.sel-modal-field {
+  margin-bottom: 0.85rem;
+}
+
+.sel-modal-field label {
+  display: block;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: #444;
+  margin-bottom: 0.3rem;
+}
+
+.sel-modal-field select,
+.sel-modal-field input[type="text"] {
+  width: 100%;
+  padding: 0.45rem 0.6rem;
+  border: 1px solid #ccc;
+  border-radius: 4px;
+  font-size: 0.9rem;
+}
+
+.sel-modal-or {
+  text-align: center;
+  font-size: 0.78rem;
+  color: #888;
+  margin: 0.5rem 0;
+}
+
+.sel-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.5rem;
+  margin-top: 1rem;
+}
+
+.sel-modal-error {
+  color: #b91c1c;
+  font-size: 0.82rem;
+  min-height: 1.2em;
+  margin-top: 0.25rem;
+}
+
+/* ── Confirmation toast ────────────────────────────────────────────────── */
+
+#sel-toast {
+  display: none;
+  position: fixed;
+  bottom: 4.5rem;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 950;
+  background: #14532d;
+  color: #fff;
+  padding: 0.55rem 1rem;
+  border-radius: 6px;
+  font-size: 0.86rem;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
+  max-width: 90vw;
+}
+
+#sel-toast.visible {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+#sel-toast a {
+  color: #bbf7d0;
+  text-decoration: underline;
+  font-weight: 600;
+}

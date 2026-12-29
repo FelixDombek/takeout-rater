@@ -40,7 +40,9 @@ import regex
 #: thumbnail regeneration to the rescan pipeline (HEIC/orientation fixes).
 #: Version 3 finds the sidecars of edited and numbered photos.  Version 4
 #: computes SigLIP 2 embeddings alongside CLIP during indexing and rescan.
-CURRENT_INDEXER_VERSION: int = 4
+#: Version 5 stores raw sidecar JSON, EXIF, and PNGInfo metadata in
+#: ``asset_metadata`` with an FTS5 search index.
+CURRENT_INDEXER_VERSION: int = 5
 
 
 @dataclass
@@ -176,8 +178,19 @@ def upsert_asset(conn: sqlite3.Connection, asset: dict[str, Any]) -> int:
     insert_cols = [k for k in asset if k != "id"]
     columns = ", ".join(insert_cols)
     placeholders = ", ".join("?" for _ in insert_cols)
-    # On conflict, update all columns except relpath (the conflict key) and id
-    update_pairs = ", ".join(f"{k} = excluded.{k}" for k in insert_cols if k != "relpath")
+    # On conflict, update all columns except relpath (the conflict key) and id.
+    # Preserve explicit user favorite/unfavorite edits against sidecar re-imports.
+    update_pairs = ", ".join(
+        (
+            "favorited = COALESCE("
+            "(SELECT favorited FROM asset_favorite_overrides WHERE asset_id = assets.id),"
+            " excluded.favorited)"
+        )
+        if k == "favorited"
+        else f"{k} = excluded.{k}"
+        for k in insert_cols
+        if k != "relpath"
+    )
     sql = (
         f"INSERT INTO assets ({columns}) VALUES ({placeholders})"  # noqa: S608
         f" ON CONFLICT(relpath) DO UPDATE SET {update_pairs}"
@@ -4063,6 +4076,299 @@ def search_ocr_text(
         total = conn.execute("SELECT COUNT(*)" + from_where, like_args).fetchone()[0]
         rows = conn.execute(
             "SELECT o.asset_id, 0.0, o.text" + from_where + " ORDER BY o.asset_id LIMIT ? OFFSET ?",
+            [*like_args, limit, offset],
+        ).fetchall()
+
+    results = [
+        {"asset_id": int(r[0]), "rank": float(r[1]), "snippet": _highlight(r[2] or "", terms)}
+        for r in rows
+    ]
+    return results, int(total)
+
+
+# ---------------------------------------------------------------------------
+# Selection actions: favourites, manual albums, deletion candidates
+# ---------------------------------------------------------------------------
+
+
+def set_assets_favorited(conn: sqlite3.Connection, asset_ids: list[int], favorited: bool) -> int:
+    """Set ``assets.favorited`` for *asset_ids*; return count of updated rows."""
+    unique_ids = sorted({int(aid) for aid in asset_ids})
+    if not unique_ids:
+        return 0
+    val = 1 if favorited else 0
+    now = int(time.time())
+    updated = 0
+    for start in range(0, len(unique_ids), 900):
+        chunk = unique_ids[start : start + 900]
+        marks = ",".join("?" * len(chunk))
+        existing = [
+            int(r[0])
+            for r in conn.execute(
+                f"SELECT id FROM assets WHERE id IN ({marks})",  # noqa: S608
+                chunk,
+            ).fetchall()
+        ]
+        if not existing:
+            continue
+        emarks = ",".join("?" * len(existing))
+        cur = conn.execute(
+            f"UPDATE assets SET favorited = ? WHERE id IN ({emarks})",  # noqa: S608
+            [val, *existing],
+        )
+        conn.executemany(
+            "INSERT INTO asset_favorite_overrides (asset_id, favorited, updated_at)"
+            " VALUES (?, ?, ?)"
+            " ON CONFLICT(asset_id) DO UPDATE SET"
+            "   favorited = excluded.favorited, updated_at = excluded.updated_at",
+            [(aid, val, now) for aid in existing],
+        )
+        updated += cur.rowcount
+    conn.commit()
+    return updated
+
+
+def create_manual_album(conn: sqlite3.Connection, name: str) -> dict[str, Any]:
+    """Create (or return existing by name) a user-created album in ``albums``."""
+    clean = name.strip()
+    if not clean:
+        raise ValueError("Album name must not be empty.")
+    existing = conn.execute(
+        "SELECT id, name, relpath FROM albums WHERE LOWER(name) = LOWER(?) ORDER BY id LIMIT 1",
+        (clean,),
+    ).fetchone()
+    if existing is not None:
+        return {"id": int(existing[0]), "name": str(existing[1]), "relpath": str(existing[2])}
+
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", clean).strip(".-_") or "album"
+    relpath = f"manual/{slug}"
+    suffix = 2
+    while conn.execute("SELECT 1 FROM albums WHERE relpath = ?", (relpath,)).fetchone() is not None:
+        relpath = f"manual/{slug}-{suffix}"
+        suffix += 1
+    album_id = upsert_album(conn, clean, relpath)
+    return {"id": album_id, "name": clean, "relpath": relpath}
+
+
+def add_assets_to_album(conn: sqlite3.Connection, album_id: int, asset_ids: list[int]) -> int:
+    """Link existing *asset_ids* to *album_id*; return number of links ensured."""
+    unique_ids = sorted({int(aid) for aid in asset_ids})
+    if not unique_ids:
+        return 0
+    existing_ids: list[int] = []
+    for start in range(0, len(unique_ids), 900):
+        chunk = unique_ids[start : start + 900]
+        marks = ",".join("?" * len(chunk))
+        rows = conn.execute(
+            f"SELECT id FROM assets WHERE id IN ({marks})",  # noqa: S608
+            chunk,
+        ).fetchall()
+        existing_ids.extend(int(r[0]) for r in rows)
+    if not existing_ids:
+        return 0
+    conn.executemany(
+        "INSERT OR IGNORE INTO album_assets (album_id, asset_id) VALUES (?, ?)",
+        [(int(album_id), aid) for aid in existing_ids],
+    )
+    conn.commit()
+    return len(existing_ids)
+
+
+def add_deletion_candidates(conn: sqlite3.Connection, asset_ids: list[int]) -> int:
+    """Queue *asset_ids* as deletion candidates; return number of valid assets queued."""
+    unique_ids = sorted({int(aid) for aid in asset_ids})
+    if not unique_ids:
+        return 0
+    existing_ids: list[int] = []
+    for start in range(0, len(unique_ids), 900):
+        chunk = unique_ids[start : start + 900]
+        marks = ",".join("?" * len(chunk))
+        rows = conn.execute(
+            f"SELECT id FROM assets WHERE id IN ({marks})",  # noqa: S608
+            chunk,
+        ).fetchall()
+        existing_ids.extend(int(r[0]) for r in rows)
+    if not existing_ids:
+        return 0
+    now = int(time.time())
+    conn.executemany(
+        "INSERT OR IGNORE INTO deletion_candidates (asset_id, added_at) VALUES (?, ?)",
+        [(aid, now) for aid in existing_ids],
+    )
+    conn.commit()
+    return len(existing_ids)
+
+
+def remove_deletion_candidates(conn: sqlite3.Connection, asset_ids: list[int]) -> int:
+    """Remove *asset_ids* from ``deletion_candidates``; return count removed."""
+    unique_ids = sorted({int(aid) for aid in asset_ids})
+    if not unique_ids:
+        return 0
+    removed = 0
+    for start in range(0, len(unique_ids), 900):
+        chunk = unique_ids[start : start + 900]
+        marks = ",".join("?" * len(chunk))
+        cur = conn.execute(
+            f"DELETE FROM deletion_candidates WHERE asset_id IN ({marks})",  # noqa: S608
+            chunk,
+        )
+        removed += cur.rowcount
+    conn.commit()
+    return removed
+
+
+def clear_deletion_candidates(conn: sqlite3.Connection) -> int:
+    """Remove all entries from ``deletion_candidates``; return count removed."""
+    cur = conn.execute("DELETE FROM deletion_candidates")
+    conn.commit()
+    return cur.rowcount
+
+
+def count_deletion_candidates(conn: sqlite3.Connection) -> int:
+    """Return the number of assets currently queued in ``deletion_candidates``."""
+    row = conn.execute(
+        "SELECT COUNT(*) FROM deletion_candidates dc JOIN assets a ON a.id = dc.asset_id"
+    ).fetchone()
+    return int(row[0]) if row else 0
+
+
+def list_deletion_candidate_ids(conn: sqlite3.Connection) -> list[int]:
+    """Return asset IDs currently queued in ``deletion_candidates``."""
+    rows = conn.execute(
+        "SELECT dc.asset_id FROM deletion_candidates dc JOIN assets a ON a.id = dc.asset_id"
+    ).fetchall()
+    return [int(r[0]) for r in rows]
+
+
+def list_deletion_candidates(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Return queued deletion candidates with asset metadata, newest first."""
+    rows = conn.execute(
+        "SELECT a.id, a.filename, a.relpath, a.taken_at, a.size_bytes, dc.added_at"
+        " FROM deletion_candidates dc"
+        " JOIN assets a ON a.id = dc.asset_id"
+        " ORDER BY dc.added_at DESC, a.id DESC"
+    ).fetchall()
+    return [
+        {
+            "asset_id": int(r[0]),
+            "filename": str(r[1]),
+            "relpath": str(r[2]),
+            "taken_at": r[3],
+            "size_bytes": r[4],
+            "added_at": int(r[5]),
+        }
+        for r in rows
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Stored asset metadata (sidecar JSON, EXIF, PNGInfo) + FTS5 search
+# ---------------------------------------------------------------------------
+
+
+def upsert_asset_metadata(
+    conn: sqlite3.Connection,
+    asset_id: int,
+    *,
+    sidecar_json: str | None,
+    exif_json: str | None,
+    pnginfo_json: str | None,
+    search_text: str,
+    commit: bool = True,
+) -> None:
+    """Insert or update ``asset_metadata`` for *asset_id* (keeping FTS5 in sync)."""
+    now = int(time.time())
+    # ON CONFLICT DO UPDATE (not INSERT OR REPLACE) so the FTS update trigger fires.
+    conn.execute(
+        "INSERT INTO asset_metadata"
+        " (asset_id, sidecar_json, exif_json, pnginfo_json, search_text,"
+        "  search_text_folded, indexed_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?)"
+        " ON CONFLICT(asset_id) DO UPDATE SET"
+        "  sidecar_json = excluded.sidecar_json,"
+        "  exif_json = excluded.exif_json,"
+        "  pnginfo_json = excluded.pnginfo_json,"
+        "  search_text = excluded.search_text,"
+        "  search_text_folded = excluded.search_text_folded,"
+        "  indexed_at = excluded.indexed_at",
+        (
+            int(asset_id),
+            sidecar_json,
+            exif_json,
+            pnginfo_json,
+            search_text,
+            search_key(search_text),
+            now,
+        ),
+    )
+    if commit:
+        conn.commit()
+
+
+def get_asset_metadata(conn: sqlite3.Connection, asset_id: int) -> dict[str, Any] | None:
+    """Return the stored ``asset_metadata`` row for *asset_id*, or ``None``."""
+    row = conn.execute(
+        "SELECT asset_id, sidecar_json, exif_json, pnginfo_json, search_text, indexed_at"
+        " FROM asset_metadata WHERE asset_id = ?",
+        (int(asset_id),),
+    ).fetchone()
+    if row is None:
+        return None
+    keys = ("asset_id", "sidecar_json", "exif_json", "pnginfo_json", "search_text", "indexed_at")
+    return dict(zip(keys, tuple(row), strict=True))
+
+
+def get_metadata_stats(conn: sqlite3.Connection) -> dict[str, int]:
+    """Return metadata coverage counts: ``total_assets``, ``indexed``, ``with_metadata``."""
+    total = int(conn.execute("SELECT COUNT(*) FROM assets").fetchone()[0])
+    indexed, with_meta = conn.execute(
+        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN search_text != '' THEN 1 ELSE 0 END), 0)"
+        " FROM asset_metadata"
+    ).fetchone()
+    return {
+        "total_assets": total,
+        "indexed": int(indexed),
+        "with_metadata": int(with_meta),
+    }
+
+
+def search_metadata_text(
+    conn: sqlite3.Connection,
+    user_query: str,
+    *,
+    limit: int = 50,
+    offset: int = 0,
+) -> tuple[list[dict[str, Any]], int]:
+    """Substring search over stored sidecar JSON, EXIF, and PNGInfo metadata, ranked by BM25."""
+    terms = parse_ocr_query(user_query)
+    if not terms:
+        return [], 0
+    match = build_ocr_fts_query([search_key(t) for t in terms])
+    short_terms = [t for t in terms if len(search_key(t)) < _FTS_MIN_TERM_CHARS]
+    like_sql = "".join(" AND m.search_text_folded LIKE ? ESCAPE '\\'" for _ in short_terms)
+    like_args = [_like_pattern(search_key(t)) for t in short_terms]
+
+    if match:
+        from_where = (
+            " FROM asset_metadata_fts"
+            " JOIN asset_metadata m ON m.asset_id = asset_metadata_fts.rowid"
+            " WHERE asset_metadata_fts MATCH ?" + like_sql
+        )
+        args: list[Any] = [match, *like_args]
+        total = conn.execute("SELECT COUNT(*)" + from_where, args).fetchone()[0]
+        rows = conn.execute(
+            "SELECT m.asset_id, bm25(asset_metadata_fts), m.search_text"
+            + from_where
+            + " ORDER BY bm25(asset_metadata_fts), m.asset_id LIMIT ? OFFSET ?",
+            [*args, limit, offset],
+        ).fetchall()
+    else:
+        from_where = " FROM asset_metadata m WHERE m.search_text_folded != ''" + like_sql
+        total = conn.execute("SELECT COUNT(*)" + from_where, like_args).fetchone()[0]
+        rows = conn.execute(
+            "SELECT m.asset_id, 0.0, m.search_text"
+            + from_where
+            + " ORDER BY m.asset_id LIMIT ? OFFSET ?",
             [*like_args, limit, offset],
         ).fetchall()
 

@@ -24,9 +24,11 @@
   {% block head %}{% endblock %}
   <link rel="stylesheet" href="{{ static_url('sidebar.css') }}">
   <link rel="stylesheet" href="{{ static_url('jobs-shared.css') }}">
+  <link rel="stylesheet" href="{{ static_url('selection-mode.css') }}">
   <script src="{{ static_url('jobs-shared.js') }}"></script>
   <script src="{{ static_url('exclude-folder.js') }}"></script>
   <script src="{{ static_url('face-overlay.js') }}"></script>
+  <script src="{{ static_url('selection-mode.js') }}"></script>
 </head>
 <body>
   <div id="error-toast" role="alert" onclick="this.classList.remove('visible')"></div>
@@ -41,15 +43,89 @@
     <a href="/faces">🙂 Faces</a>
     <a href="/clip">🧠 Semantics</a>
     <a href="/scoring">⭐ Scoring</a>
-    <a href="/jobs">⚙️ Jobs</a>
+    <a href="/jobs">⚙️ Jobs<span id="nav-delete-pill" class="nav-delete-pill" style="display:none;" title="Photos queued for deletion"></span></a>
     <span id="lib-status" class="muted">local photo library</span>
     <a href="/setup" class="nav-setup" title="Change Takeout folder">📁 Setup</a>
   </header>
   <script>
+    window._deletionCandidatesCount = 0;
+    window._deletionJobRunning = false;
+    window._deletionResultKey = null;
+
+    window.renderJobsNavBadge = function () {
+      var n = window._deletionCandidatesCount || 0;
+      var hasBanner = !!window._deletionResultKey && !window._deletionJobRunning;
+      var total = n + (hasBanner ? 1 : 0);
+      var pill = document.getElementById('nav-delete-pill');
+      if (pill) {
+        if (total > 0) {
+          pill.textContent = String(total);
+          if (n > 0 && hasBanner) {
+            pill.title = n + ' photo' + (n === 1 ? '' : 's') + ' queued for deletion + 1 completed summary';
+          } else if (n > 0) {
+            pill.title = n + ' photo' + (n === 1 ? '' : 's') + ' queued for deletion';
+          } else {
+            pill.title = 'Deletion job summary ready to view';
+          }
+          pill.style.display = '';
+        } else {
+          pill.textContent = '';
+          pill.style.display = 'none';
+        }
+      }
+    };
+
+    window.updateDeletionCandidatesBadge = function (count) {
+      var n = parseInt(count, 10) || 0;
+      window._deletionCandidatesCount = n;
+      window.renderJobsNavBadge();
+      if (window.SelectionMode && typeof window.SelectionMode.onDeletionQueueCount === 'function') {
+        window.SelectionMode.onDeletionQueueCount(n, !!window._deletionJobRunning);
+      }
+    };
+
+    window.onDeleteJobStatus = function (job) {
+      var wasRunning = !!window._deletionJobRunning;
+      var isRunning = !!(job && job.running);
+      window._deletionJobRunning = isRunning;
+      if (job && !isRunning && (job.done || job.error)) {
+        window._deletionResultKey = String(Math.round(Number(job.started_at || 0) * 1000));
+      } else if (!job || (!isRunning && !job.done && !job.error)) {
+        window._deletionResultKey = null;
+      }
+      window.renderJobsNavBadge();
+      if (!wasRunning && isRunning) {
+        if (window.SelectionMode && typeof window.SelectionMode.onDeletionQueueCount === 'function') {
+          window.SelectionMode.onDeletionQueueCount(window._deletionCandidatesCount || 0, true);
+        }
+      }
+      if (wasRunning && !isRunning) {
+        fetch('/api/library/status')
+          .then(function (r) { return r.json(); })
+          .then(function (d) {
+            window._deletionJobRunning = !!d.deletion_job_running;
+            window._deletionResultKey = d.deletion_result_key || null;
+            if (typeof d.deletion_candidates_count === 'number') {
+              window.updateDeletionCandidatesBadge(d.deletion_candidates_count);
+            } else {
+              window.renderJobsNavBadge();
+            }
+          })
+          .catch(function () { /* ignore */ });
+      }
+    };
+
     (function () {
       fetch('/api/library/status')
         .then(function (r) { return r.json(); })
         .then(function (d) {
+          window._deletionJobRunning = !!d.deletion_job_running;
+          window._deletionResultKey = d.deletion_result_key || null;
+          if (typeof d.deletion_candidates_count === 'number') {
+            window.updateDeletionCandidatesBadge(d.deletion_candidates_count);
+          } else {
+            window.renderJobsNavBadge();
+          }
           var el = document.getElementById('lib-status');
           if (!el) return;
           if (!d.photos_root) {
