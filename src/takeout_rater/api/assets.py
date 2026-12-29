@@ -43,6 +43,7 @@ from takeout_rater.db.queries import (
     list_available_score_metrics_with_variants,
     list_clip_user_tags,
     list_excluded_folders,
+    list_folder_tree,
     list_place_facets,
     list_view_presets,
 )
@@ -356,12 +357,43 @@ def _clean_name_regex(name: str | None) -> tuple[str | None, str | None]:
     return name, None
 
 
+def _normalize_folder(raw: str | None) -> str | None:
+    """Normalize a relative folder path (forward slashes, no leading/trailing '/')."""
+    if raw is None:
+        return None
+    cleaned = raw.replace("\\", "/").strip("/")
+    return cleaned
+
+
 def _file_filter(
-    name_regex: str | None, name_not: str | None, excluded_folders: list[str]
+    name_regex: str | None,
+    name_not: str | None,
+    excluded_folders: list[str],
+    *,
+    folder: str | None = None,
+    folder_recursive: bool = True,
 ) -> FileFilter | None:
     """Build the :class:`FileFilter` for the browse queries (``None`` when unset)."""
-    ff = FileFilter(name_regex, name_not == "1", exclude_folders=bool(excluded_folders))
+    ff = FileFilter(
+        name_regex,
+        name_not == "1",
+        exclude_folders=bool(excluded_folders),
+        folder=_normalize_folder(folder),
+        folder_recursive=folder_recursive,
+    )
     return None if ff.is_empty() else ff
+
+
+@router.get("/api/assets/folders")
+def api_assets_folders(
+    request: Request,
+    conn: sqlite3.Connection = Depends(_get_conn),  # noqa: B008
+    photos_root: Path | None = Depends(_get_photos_root),  # noqa: B008
+) -> JSONResponse:
+    """Return the nested folder tree for Filesystem Mode on ``/assets``."""
+    tree = list_folder_tree(conn, exclude_folders=True)
+    root_label = photos_root.name if photos_root is not None and photos_root.name else "Library"
+    return JSONResponse({"root_label": root_label, **tree})
 
 
 @router.get("/assets", response_class=HTMLResponse)
@@ -391,6 +423,9 @@ def browse_assets(
     city: str | None = None,
     name: str | None = None,
     name_not: str | None = None,
+    view: str = "grid",
+    folder: str | None = None,
+    subfolders: str = "1",
     partial: str = "0",
     cursor_dir: str | None = None,
     cursor_key: str | None = None,
@@ -398,6 +433,7 @@ def browse_assets(
     range_start: int | None = None,
     range_end: int | None = None,
     conn: sqlite3.Connection = Depends(_get_conn),  # noqa: B008
+    photos_root: Path | None = Depends(_get_photos_root),  # noqa: B008
 ) -> Response:
     """Render the browse page with paginated asset thumbnails.
 
@@ -438,7 +474,23 @@ def browse_assets(
     place = _parse_place(country, region, city)
     name_regex, name_error = _clean_name_regex(name)
     excluded_folders = list_excluded_folders(conn)
-    files = _file_filter(name_regex, name_not, excluded_folders)
+    view_mode = "fs" if view == "fs" else "grid"
+    selected_folder = (
+        _normalize_folder(folder) if (view_mode == "fs" or folder is not None) else None
+    )
+    include_subfolders = subfolders != "0"
+    effective_folder = (
+        (selected_folder if selected_folder is not None else "")
+        if view_mode == "fs"
+        else selected_folder
+    )
+    files = _file_filter(
+        name_regex,
+        name_not,
+        excluded_folders,
+        folder=effective_folder,
+        folder_recursive=include_subfolders,
+    )
     page = max(1, page)
     is_range = range_start is not None and range_end is not None
     is_partial = partial == "1" and not is_range
@@ -699,6 +751,12 @@ def browse_assets(
             "place_facets": place_facets,
             "places_total": places_total,
             "has_geotagged": has_geotagged,
+            "view_mode": view_mode,
+            "selected_folder": selected_folder or "",
+            "include_subfolders": include_subfolders,
+            "fs_root_label": (
+                photos_root.name if photos_root is not None and photos_root.name else "Library"
+            ),
         },
     )
 
@@ -1509,6 +1567,8 @@ def timeline_seek(
     city: str | None = None,
     name: str | None = None,
     name_not: str | None = None,
+    folder: str | None = None,
+    subfolders: str = "1",
     conn: sqlite3.Connection = Depends(_get_conn),  # noqa: B008
 ) -> JSONResponse:
     """Return the 1-based page number for the given Unix timestamp.
@@ -1534,7 +1594,13 @@ def timeline_seek(
         timestamp,
         favorited=fav_filter,
         place=_parse_place(country, region, city),
-        files=_file_filter(_clean_name_regex(name)[0], name_not, list_excluded_folders(conn)),
+        files=_file_filter(
+            _clean_name_regex(name)[0],
+            name_not,
+            list_excluded_folders(conn),
+            folder=folder,
+            folder_recursive=(subfolders != "0"),
+        ),
         deduped=dedup_enabled,
     )
     page = max(1, count // _PAGE_SIZE + 1)

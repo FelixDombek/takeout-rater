@@ -323,6 +323,229 @@
   @media (min-width: 600px) {
     body.has-timeline main { padding-right: 60px; }
   }
+
+  /* ── Sidebar view-mode toggle ──────────────────────────────────────── */
+  .sidebar-view-toggle {
+    margin-bottom: 0.75rem;
+  }
+  .sidebar-view-toggle .seg-tabs {
+    display: flex;
+    width: 100%;
+  }
+  .sidebar-view-toggle .seg-tab {
+    flex: 1;
+    text-align: center;
+    padding: 0.32rem 0.45rem;
+    font-size: 0.8rem;
+  }
+
+  /* ── Filesystem mode (secondary Explorer tree sidebar inside main area) */
+  .browse-main.browse-main--fs {
+    padding: 0;
+  }
+  .fs-workspace {
+    display: flex;
+    align-items: stretch;
+    min-height: calc(100vh - 52px);
+  }
+  .fs-tree-sidebar {
+    width: 270px;
+    min-width: 190px;
+    max-width: 480px;
+    flex-shrink: 0;
+    background: #fafbfd;
+    border-right: 1px solid #dedede;
+    position: sticky;
+    top: 52px;
+    height: calc(100vh - 52px);
+    display: flex;
+    flex-direction: column;
+    user-select: none;
+  }
+  .fs-tree-header {
+    padding: 0.75rem 0.75rem 0.55rem;
+    border-bottom: 1px solid #e6e8ec;
+    background: #fff;
+    flex-shrink: 0;
+  }
+  .fs-tree-title-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.4rem;
+    margin-bottom: 0.45rem;
+  }
+  .fs-tree-title {
+    font-size: 0.72rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: #666;
+  }
+  .fs-tree-actions {
+    display: inline-flex;
+    gap: 0.25rem;
+  }
+  .fs-icon-btn {
+    border: 1px solid #d5d8de;
+    background: #fff;
+    color: #555;
+    border-radius: 3px;
+    padding: 0.08rem 0.35rem;
+    font-size: 0.72rem;
+    cursor: pointer;
+    line-height: 1.3;
+  }
+  .fs-icon-btn:hover { background: #f0f2f6; color: #222; }
+  .fs-subfolders-toggle {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    font-size: 0.8rem;
+    color: #333;
+    cursor: pointer;
+    margin-bottom: 0.45rem;
+  }
+  .fs-tree-filter {
+    width: 100%;
+    padding: 0.28rem 0.45rem;
+    border: 1px solid #d1d5db;
+    border-radius: 4px;
+    font-size: 0.8rem;
+    background: #fff;
+  }
+  .fs-tree-body {
+    flex: 1;
+    overflow-y: auto;
+    overflow-x: hidden;
+    padding: 0.35rem 0.25rem 1rem;
+  }
+  .fs-tree-status {
+    padding: 0.75rem;
+    color: #777;
+    font-size: 0.82rem;
+  }
+  .fs-node-row {
+    display: flex;
+    align-items: center;
+    gap: 0.2rem;
+    padding: 0.24rem 0.45rem 0.24rem 0.3rem;
+    border-radius: 4px;
+    cursor: pointer;
+    font-size: 0.82rem;
+    color: #222;
+    line-height: 1.35;
+    margin: 1px 0;
+  }
+  .fs-node-row:hover { background: #e9eef8; }
+  .fs-node-row.active {
+    background: #dbeafe;
+    color: #1e3a8a;
+    font-weight: 600;
+  }
+  .fs-caret {
+    width: 16px;
+    height: 16px;
+    flex-shrink: 0;
+    border: none;
+    background: transparent;
+    color: #666;
+    font-size: 0.68rem;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    border-radius: 3px;
+    padding: 0;
+  }
+  .fs-caret:hover { background: rgba(0, 0, 0, 0.08); color: #111; }
+  .fs-caret-spacer {
+    width: 16px;
+    flex-shrink: 0;
+    display: inline-block;
+  }
+  .fs-folder-icon {
+    flex-shrink: 0;
+    font-size: 0.86rem;
+    margin-right: 0.15rem;
+  }
+  .fs-folder-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .fs-count {
+    flex-shrink: 0;
+    font-size: 0.72rem;
+    color: #6b7280;
+    font-variant-numeric: tabular-nums;
+    padding-left: 0.35rem;
+  }
+  .fs-node-row.active .fs-count { color: #1e40af; }
+  .fs-resizer {
+    width: 5px;
+    cursor: col-resize;
+    flex-shrink: 0;
+    background: transparent;
+    margin-left: -2px;
+    margin-right: -3px;
+    z-index: 5;
+  }
+  .fs-resizer:hover,
+  .fs-resizer.dragging { background: rgba(37, 99, 235, 0.25); }
+  .fs-content-pane {
+    flex: 1;
+    min-width: 0;
+    padding: 1.15rem 1.5rem 1.5rem;
+  }
+  .fs-breadcrumb {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.25rem;
+    padding: 0.45rem 0.75rem;
+    margin-bottom: 1rem;
+    background: #fff;
+    border: 1px solid #e2e5ea;
+    border-radius: 6px;
+    font-size: 0.84rem;
+  }
+  .fs-crumb-btn {
+    border: none;
+    background: transparent;
+    color: #1a5cdb;
+    cursor: pointer;
+    padding: 0.1rem 0.25rem;
+    border-radius: 3px;
+    font-size: 0.84rem;
+  }
+  .fs-crumb-btn:hover { background: #eff6ff; text-decoration: underline; }
+  .fs-crumb-current {
+    color: #1f2937;
+    font-weight: 600;
+    padding: 0.1rem 0.25rem;
+  }
+  .fs-crumb-sep { color: #9ca3af; }
+  .fs-crumb-meta {
+    margin-left: auto;
+    color: #6b7280;
+    font-size: 0.78rem;
+    white-space: nowrap;
+  }
+  @media (max-width: 1050px) {
+    .fs-workspace { flex-direction: column; }
+    .fs-tree-sidebar {
+      width: 100% !important;
+      max-width: none;
+      height: 260px;
+      position: static;
+      border-right: none;
+      border-bottom: 1px solid #dedede;
+    }
+    .fs-resizer { display: none; }
+  }
 </style>
 <link rel="stylesheet" href="{{ static_url('lightbox.css') }}">
 {% endblock %}
@@ -341,6 +564,20 @@
 {# ── Sidebar ─────────────────────────────────────────────────────────────── #}
 <aside class="browse-sidebar app-sidebar">
 
+  {# View mode toggle (Photos vs Filesystem Explorer) #}
+  <div class="sidebar-view-toggle">
+    <div class="seg-tabs" role="tablist" aria-label="Browse view mode">
+      <button type="button" class="seg-tab{% if view_mode != 'fs' %} active{% endif %}"
+              id="view-mode-grid" role="tab"
+              aria-selected="{{ 'false' if view_mode == 'fs' else 'true' }}"
+              onclick="setBrowseView('grid')">🖼 Photos</button>
+      <button type="button" class="seg-tab{% if view_mode == 'fs' %} active{% endif %}"
+              id="view-mode-fs" role="tab"
+              aria-selected="{{ 'true' if view_mode == 'fs' else 'false' }}"
+              onclick="setBrowseView('fs')">🗂 Filesystem</button>
+    </div>
+  </div>
+
   {# Photo count #}
   <div class="sidebar-count">
     <span class="toolbar-count">
@@ -351,6 +588,7 @@
       {% else %}
         {{ total }} {% if dedupe %}unique {% endif %}photo{{ "s" if total != 1 else "" }}
       {% endif %}
+      {% if view_mode == 'fs' and selected_folder %}<br>in 📁 {{ selected_folder }}{% if not include_subfolders %} (direct only){% endif %}{% elif view_mode == 'fs' and not include_subfolders %}<br>in 🏠 {{ fs_root_label }} (direct only){% endif %}
       {% if favorited == "1" %}<br>(favorites only){% endif %}
       {% if name_regex and not name_error %}<br>filename {{ "does not match" if name_not else "matches" }} “{{ name_regex }}”{% endif %}
       {% if place %}<br>in {{ [place.city, place.admin1, (place_facets.countries | selectattr("code", "equalto", place.country_code) | map(attribute="name") | first) if place.country_code else none] | select | unique | join(", ") }}{% endif %}
@@ -564,7 +802,52 @@
 </aside>{# .browse-sidebar #}
 
 {# ── Main content ─────────────────────────────────────────────────────────── #}
-<div class="browse-main sidebar-main">
+<div class="browse-main sidebar-main{% if view_mode == 'fs' %} browse-main--fs{% endif %}">
+
+{% if view_mode == 'fs' %}
+<div class="fs-workspace">
+  <aside class="fs-tree-sidebar" id="fs-tree-sidebar" aria-label="Folder tree">
+    <div class="fs-tree-header">
+      <div class="fs-tree-title-row">
+        <span class="fs-tree-title">🗂 Folders</span>
+        <span class="fs-tree-actions">
+          <button type="button" class="fs-icon-btn" id="fs-expand-all" title="Expand all folders">⊞</button>
+          <button type="button" class="fs-icon-btn" id="fs-collapse-all" title="Collapse all folders">⊟</button>
+        </span>
+      </div>
+      <label class="fs-subfolders-toggle">
+        <input type="checkbox" id="fs-include-subfolders" onchange="onFsSubfoldersChange()"{% if include_subfolders %} checked{% endif %}>
+        Include subfolders
+      </label>
+      <input type="search" class="fs-tree-filter" id="fs-tree-filter" placeholder="Filter folders…" autocomplete="off">
+    </div>
+    <div class="fs-tree-body" id="fs-tree-body" role="tree">
+      <div class="fs-tree-status">Loading folders…</div>
+    </div>
+  </aside>
+  <div class="fs-resizer" id="fs-resizer" title="Drag to resize folder tree"></div>
+  <div class="fs-content-pane">
+    <nav class="fs-breadcrumb" aria-label="Current folder">
+      {% if selected_folder %}
+      <button type="button" class="fs-crumb-btn" onclick="selectFsFolder('')">🏠 {{ fs_root_label }}</button>
+      {% set parts = selected_folder.split('/') %}
+      {% for part in parts %}
+        <span class="fs-crumb-sep">›</span>
+        {% if loop.last %}
+        <span class="fs-crumb-current">{{ part }}</span>
+        {% else %}
+        {% set prefix = parts[:loop.index] | join('/') %}
+        <button type="button" class="fs-crumb-btn" onclick="selectFsFolder({{ prefix | tojson }})">{{ part }}</button>
+        {% endif %}
+      {% endfor %}
+      {% else %}
+      <span class="fs-crumb-current">🏠 {{ fs_root_label }}</span>
+      {% endif %}
+      <span class="fs-crumb-meta">
+        {{ total }} photo{{ 's' if total != 1 else '' }} · {{ 'incl. subfolders' if include_subfolders else 'direct only' }}
+      </span>
+    </nav>
+{% endif %}
 
 {% if assets %}
   <div id="photo-grid" data-page-size="{{ page_size }}">
@@ -600,7 +883,9 @@
 {% else %}
   <div class="empty-state">
     <h2>No photos found</h2>
-    {% if filters_active %}
+    {% if view_mode == 'fs' and not include_subfolders %}
+    <p>This folder has no direct photos. Check <strong>Include subfolders</strong> or choose a subfolder from the tree on the left.</p>
+    {% elif filters_active %}
     <p>No photos match the current filters. Change them in the sidebar.</p>
     {% elif sort_by and total_indexed %}
     <p>No photos have been scored with this metric yet.
@@ -615,6 +900,11 @@
     </p>
     {% endif %}
   </div>
+{% endif %}
+
+{% if view_mode == 'fs' %}
+  </div>{# .fs-content-pane #}
+</div>{# .fs-workspace #}
 {% endif %}
 
 </div>{# .browse-main #}
@@ -746,7 +1036,48 @@ function sortSelectChanged(level) {
 
 const PLACE_PARAMS = ["country", "region", "city"];
 
-const FILTER_PARAMS = ["favorited", "name", "name_not"].concat(PLACE_PARAMS);
+const FILTER_PARAMS = ["favorited", "name", "name_not", "view", "folder", "subfolders"].concat(PLACE_PARAMS);
+
+/** Switch between All Photos ('grid') and Filesystem ('fs') views while preserving filters & sort. */
+function setBrowseView(mode) {
+  const params = new URLSearchParams(window.location.search);
+  params.set("page", "1");
+  readFilterInputs(params);
+  if (mode === "fs") {
+    params.set("view", "fs");
+  } else {
+    params.delete("view");
+    params.delete("folder");
+    params.delete("subfolders");
+  }
+  window.location.href = "/assets?" + params.toString();
+}
+
+/** Navigate to a folder in Filesystem mode, keeping active filters & sort. */
+function selectFsFolder(folderPath) {
+  const params = new URLSearchParams(window.location.search);
+  params.set("page", "1");
+  params.set("view", "fs");
+  readFilterInputs(params);
+  if (folderPath) params.set("folder", folderPath);
+  else params.delete("folder");
+  const cb = document.getElementById("fs-include-subfolders");
+  if (cb && !cb.checked) params.set("subfolders", "0");
+  else params.delete("subfolders");
+  window.location.href = "/assets?" + params.toString();
+}
+
+/** Toggle recursive vs direct-only listing in Filesystem mode. */
+function onFsSubfoldersChange() {
+  const params = new URLSearchParams(window.location.search);
+  params.set("page", "1");
+  params.set("view", "fs");
+  readFilterInputs(params);
+  const cb = document.getElementById("fs-include-subfolders");
+  if (cb && !cb.checked) params.set("subfolders", "0");
+  else params.delete("subfolders");
+  window.location.href = "/assets?" + params.toString();
+}
 
 /** Copy the sidebar filter params from one query to another. */
 function copyFilterParams(from, to) {
@@ -1900,5 +2231,255 @@ function savePreset() {
     })
     .catch(function () { document.body.classList.remove('has-timeline'); });
 })();
+
+{% if view_mode == 'fs' %}
+(function () {
+  'use strict';
+
+  var treeBody = document.getElementById('fs-tree-body');
+  var treeSidebar = document.getElementById('fs-tree-sidebar');
+  var filterInput = document.getElementById('fs-tree-filter');
+  var expandAllBtn = document.getElementById('fs-expand-all');
+  var collapseAllBtn = document.getElementById('fs-collapse-all');
+  var resizer = document.getElementById('fs-resizer');
+  if (!treeBody) return;
+
+  var SELECTED_FOLDER = {{ selected_folder | tojson }};
+  var INCLUDE_SUBFOLDERS = {{ 'true' if include_subfolders else 'false' }};
+  var EXPANDED_KEY = 'takeout-rater-fs-expanded';
+  var WIDTH_KEY = 'takeout-rater-fs-width';
+
+  var treeData = null;
+  var expanded = new Set();
+
+  // Restore sidebar width if previously resized.
+  try {
+    var savedW = parseInt(localStorage.getItem(WIDTH_KEY) || '', 10);
+    if (treeSidebar && Number.isFinite(savedW) && savedW >= 190 && savedW <= 480) {
+      treeSidebar.style.width = savedW + 'px';
+    }
+  } catch (e) { /* ignore */ }
+
+  // Restore expanded folder paths and always expand ancestors of selected folder.
+  try {
+    var raw = sessionStorage.getItem(EXPANDED_KEY);
+    if (raw) {
+      JSON.parse(raw).forEach(function (p) { expanded.add(String(p)); });
+    }
+  } catch (e) { /* ignore */ }
+
+  if (SELECTED_FOLDER) {
+    var segs = SELECTED_FOLDER.split('/');
+    var cur = '';
+    for (var i = 0; i < segs.length; i++) {
+      cur = cur ? (cur + '/' + segs[i]) : segs[i];
+      expanded.add(cur);
+    }
+  }
+
+  function saveExpanded() {
+    try {
+      sessionStorage.setItem(EXPANDED_KEY, JSON.stringify(Array.from(expanded)));
+    } catch (e) { /* ignore */ }
+  }
+
+  function collectAllPaths(nodes, out) {
+    (nodes || []).forEach(function (n) {
+      if (n.children && n.children.length) {
+        out.push(n.path);
+        collectAllPaths(n.children, out);
+      }
+    });
+  }
+
+  function filterNodes(nodes, q) {
+    if (!q) return nodes || [];
+    var out = [];
+    (nodes || []).forEach(function (n) {
+      var kids = filterNodes(n.children, q);
+      var selfMatch = n.name.toLowerCase().indexOf(q) !== -1 || n.path.toLowerCase().indexOf(q) !== -1;
+      if (selfMatch || kids.length > 0) {
+        out.push({
+          name: n.name,
+          path: n.path,
+          direct_count: n.direct_count,
+          total_count: n.total_count,
+          children: selfMatch && kids.length === 0 ? n.children : kids,
+          _forceExpand: kids.length > 0,
+        });
+      }
+    });
+    return out;
+  }
+
+  function renderTree() {
+    if (!treeData) return;
+    var q = (filterInput ? filterInput.value : '').trim().toLowerCase();
+    var frag = document.createDocumentFragment();
+
+    // Root node
+    var rootRow = document.createElement('div');
+    rootRow.className = 'fs-node-row' + (SELECTED_FOLDER === '' ? ' active' : '');
+    rootRow.setAttribute('role', 'treeitem');
+    rootRow.setAttribute('aria-selected', SELECTED_FOLDER === '' ? 'true' : 'false');
+    rootRow.title = treeData.root_label || 'Library';
+    var rootSpacer = document.createElement('span');
+    rootSpacer.className = 'fs-caret-spacer';
+    var rootIcon = document.createElement('span');
+    rootIcon.className = 'fs-folder-icon';
+    rootIcon.textContent = '\ud83c\udfe0';
+    var rootName = document.createElement('span');
+    rootName.className = 'fs-folder-name';
+    rootName.textContent = treeData.root_label || 'Library';
+    var rootCount = document.createElement('span');
+    rootCount.className = 'fs-count';
+    rootCount.textContent = String(INCLUDE_SUBFOLDERS ? treeData.root_total_count : treeData.root_direct_count);
+    rootRow.appendChild(rootSpacer);
+    rootRow.appendChild(rootIcon);
+    rootRow.appendChild(rootName);
+    rootRow.appendChild(rootCount);
+    rootRow.addEventListener('click', function () { selectFsFolder(''); });
+    frag.appendChild(rootRow);
+
+    var filtered = filterNodes(treeData.folders, q);
+
+    function appendNodes(nodes, depth) {
+      nodes.forEach(function (node) {
+        var hasKids = node.children && node.children.length > 0;
+        var isOpen = hasKids && (expanded.has(node.path) || node._forceExpand);
+        var isActive = node.path === SELECTED_FOLDER;
+
+        var row = document.createElement('div');
+        row.className = 'fs-node-row' + (isActive ? ' active' : '');
+        row.style.paddingLeft = (6 + depth * 14) + 'px';
+        row.setAttribute('role', 'treeitem');
+        row.setAttribute('aria-selected', isActive ? 'true' : 'false');
+        if (hasKids) row.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+        row.dataset.folderPath = node.path;
+        row.title = node.path;
+
+        if (hasKids) {
+          var caret = document.createElement('button');
+          caret.type = 'button';
+          caret.className = 'fs-caret';
+          caret.textContent = isOpen ? '\u25be' : '\u25b8';
+          caret.setAttribute('aria-label', (isOpen ? 'Collapse ' : 'Expand ') + node.name);
+          caret.addEventListener('click', function (e) {
+            e.stopPropagation();
+            if (expanded.has(node.path)) expanded.delete(node.path);
+            else expanded.add(node.path);
+            saveExpanded();
+            renderTree();
+          });
+          row.appendChild(caret);
+        } else {
+          var sp = document.createElement('span');
+          sp.className = 'fs-caret-spacer';
+          row.appendChild(sp);
+        }
+
+        var icon = document.createElement('span');
+        icon.className = 'fs-folder-icon';
+        icon.textContent = (isOpen || isActive) ? '\ud83d\udcc2' : '\ud83d\udcc1';
+        var nameEl = document.createElement('span');
+        nameEl.className = 'fs-folder-name';
+        nameEl.textContent = node.name;
+        var cnt = document.createElement('span');
+        cnt.className = 'fs-count';
+        cnt.textContent = String(INCLUDE_SUBFOLDERS ? node.total_count : node.direct_count);
+
+        row.appendChild(icon);
+        row.appendChild(nameEl);
+        row.appendChild(cnt);
+        row.addEventListener('click', function () {
+          if (hasKids) {
+            expanded.add(node.path);
+            saveExpanded();
+          }
+          selectFsFolder(node.path);
+        });
+        frag.appendChild(row);
+
+        if (isOpen) {
+          appendNodes(node.children, depth + 1);
+        }
+      });
+    }
+
+    appendNodes(filtered, 1);
+
+    if (q && filtered.length === 0) {
+      var none = document.createElement('div');
+      none.className = 'fs-tree-status';
+      none.textContent = 'No matching folders.';
+      frag.appendChild(none);
+    }
+
+    treeBody.textContent = '';
+    treeBody.appendChild(frag);
+  }
+
+  if (filterInput) {
+    filterInput.addEventListener('input', renderTree);
+  }
+  if (expandAllBtn) {
+    expandAllBtn.addEventListener('click', function () {
+      if (!treeData) return;
+      var all = [];
+      collectAllPaths(treeData.folders, all);
+      all.forEach(function (p) { expanded.add(p); });
+      saveExpanded();
+      renderTree();
+    });
+  }
+  if (collapseAllBtn) {
+    collapseAllBtn.addEventListener('click', function () {
+      expanded.clear();
+      saveExpanded();
+      renderTree();
+    });
+  }
+
+  // Drag-resize handle for secondary sidebar.
+  if (resizer && treeSidebar) {
+    resizer.addEventListener('mousedown', function (e) {
+      e.preventDefault();
+      var startX = e.clientX;
+      var startW = treeSidebar.getBoundingClientRect().width;
+      resizer.classList.add('dragging');
+      function onMove(ev) {
+        var next = Math.max(190, Math.min(480, Math.round(startW + (ev.clientX - startX))));
+        treeSidebar.style.width = next + 'px';
+      }
+      function onUp() {
+        resizer.classList.remove('dragging');
+        document.removeEventListener('mousemove', onMove);
+        document.removeEventListener('mouseup', onUp);
+        try { localStorage.setItem(WIDTH_KEY, String(Math.round(treeSidebar.getBoundingClientRect().width))); } catch (err) { /* ignore */ }
+        window.dispatchEvent(new Event('resize'));
+      }
+      document.addEventListener('mousemove', onMove);
+      document.addEventListener('mouseup', onUp);
+    });
+  }
+
+  fetch('/api/assets/folders')
+    .then(function (r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    })
+    .then(function (data) {
+      treeData = data;
+      renderTree();
+      var activeRow = treeBody.querySelector('.fs-node-row.active');
+      if (activeRow && activeRow.scrollIntoView) {
+        activeRow.scrollIntoView({ block: 'nearest' });
+      }
+    })
+    .catch(function (err) {
+      treeBody.innerHTML = '<div class="fs-tree-status">Could not load folders (' + err.message + ').</div>';
+    });
+})();
+{% endif %}
 </script>
 {% endblock %}

@@ -300,20 +300,29 @@ class PlaceFilter:
 
 @dataclass(frozen=True)
 class FileFilter:
-    """Restrict asset queries by filename and by the user's excluded folders.
+    """Restrict asset queries by filename, folder, and excluded folders.
 
     ``name_regex`` is a regular expression (:mod:`regex` syntax) searched (case-insensitively)
     in ``assets.filename``; ``invert`` keeps the files that do *not* match.
     With ``exclude_folders``, assets are hidden when any of their paths, the
     main one or a duplicate's, lies in or below an ``excluded_folders`` entry.
+    ``folder`` restricts to assets having a path (canonical or duplicate alias)
+    inside that relative folder; ``folder_recursive=False`` keeps only direct
+    children of ``folder`` (``folder=""`` with ``folder_recursive=False`` means
+    root-level photos only).
     """
 
     name_regex: str | None = None
     invert: bool = False
     exclude_folders: bool = False
+    folder: str | None = None
+    folder_recursive: bool = True
+
+    def _has_folder_filter(self) -> bool:
+        return self.folder is not None and (self.folder != "" or not self.folder_recursive)
 
     def is_empty(self) -> bool:
-        return not (self.name_regex or self.exclude_folders)
+        return not (self.name_regex or self.exclude_folders or self._has_folder_filter())
 
     def sql_condition(self, conn: sqlite3.Connection, table: str) -> tuple[str, list[Any]]:
         """Return ``(condition, params)`` for a WHERE clause.
@@ -330,6 +339,41 @@ class FileFilter:
             conn.create_function("filename_matches", 1, _filename_matcher(self.name_regex))
             negate = "NOT " if self.invert else ""
             conds.append(f"{negate}filename_matches({table}.filename)")
+        if self._has_folder_filter():
+            norm = (self.folder or "").replace("\\", "/").strip("/")
+            if not norm:
+                # Root folder direct children only (no '/' in relpath).
+                conds.append(
+                    f"{table}.id IN ("  # noqa: S608
+                    "SELECT fa.id FROM assets fa WHERE instr(fa.relpath, '/') = 0"
+                    " UNION ALL"
+                    " SELECT fp.asset_id FROM asset_paths fp WHERE instr(fp.relpath, '/') = 0)"
+                )
+            else:
+                lo = f"{norm}/"
+                hi = f"{norm}0"
+                if self.folder_recursive:
+                    conds.append(
+                        f"{table}.id IN ("  # noqa: S608
+                        "SELECT fa.id FROM assets fa WHERE fa.relpath >= ? AND fa.relpath < ?"
+                        " UNION ALL"
+                        " SELECT fp.asset_id FROM asset_paths fp"
+                        " WHERE fp.relpath >= ? AND fp.relpath < ?)"
+                    )
+                    params.extend([lo, hi, lo, hi])
+                else:
+                    start_pos = len(lo) + 1
+                    conds.append(
+                        f"{table}.id IN ("  # noqa: S608
+                        "SELECT fa.id FROM assets fa"
+                        " WHERE fa.relpath >= ? AND fa.relpath < ?"
+                        "   AND instr(substr(fa.relpath, ?), '/') = 0"
+                        " UNION ALL"
+                        " SELECT fp.asset_id FROM asset_paths fp"
+                        " WHERE fp.relpath >= ? AND fp.relpath < ?"
+                        "   AND instr(substr(fp.relpath, ?), '/') = 0)"
+                    )
+                    params.extend([lo, hi, start_pos, lo, hi, start_pos])
         if self.exclude_folders:
             # Collect the hidden ids once per query from the relpath indexes, one
             # range per folder ("0" is the character after "/", so the range is
@@ -4377,3 +4421,90 @@ def search_metadata_text(
         for r in rows
     ]
     return results, int(total)
+
+
+# ---------------------------------------------------------------------------
+# Filesystem folder tree (canonical paths + duplicate aliases)
+# ---------------------------------------------------------------------------
+
+
+def list_folder_tree(
+    conn: sqlite3.Connection,
+    *,
+    exclude_folders: bool = True,
+) -> dict[str, Any]:
+    """Return a nested directory tree built from ``assets.relpath`` and ``asset_paths``.
+
+    Includes duplicate alias paths so each folder matches the real directory
+    structure on disk, while counting *unique* asset IDs per folder
+    (``direct_count`` and recursive ``total_count``).  When *exclude_folders* is
+    ``True``, assets hidden by ``excluded_folders`` are omitted.
+    """
+    excluded_asset_ids: set[int] = set()
+    if exclude_folders:
+        excluded_list = list_excluded_folders(conn)
+        if excluded_list:
+            below = "{0}.relpath >= xf.relpath || '/' AND {0}.relpath < xf.relpath || '0'"
+            rows_ex = conn.execute(
+                "SELECT xa.id FROM excluded_folders xf CROSS JOIN assets xa"
+                f" WHERE {below.format('xa')}"
+                " UNION"
+                " SELECT xp.asset_id FROM excluded_folders xf CROSS JOIN asset_paths xp"
+                f" WHERE {below.format('xp')}"
+            ).fetchall()
+            excluded_asset_ids = {int(r[0]) for r in rows_ex}
+
+    rows = conn.execute(
+        "SELECT id, relpath FROM assets UNION ALL SELECT asset_id, relpath FROM asset_paths"
+    ).fetchall()
+
+    direct_ids: dict[str, set[int]] = {"": set()}
+    children_map: dict[str, set[str]] = {"": set()}
+
+    for aid_raw, relpath_raw in rows:
+        aid = int(aid_raw)
+        if aid in excluded_asset_ids:
+            continue
+        rel = str(relpath_raw).replace("\\", "/").lstrip("/")
+        folder = rel.rsplit("/", 1)[0] if "/" in rel else ""
+
+        bucket = direct_ids.get(folder)
+        if bucket is None:
+            bucket = set()
+            direct_ids[folder] = bucket
+        bucket.add(aid)
+
+        if folder:
+            parts = folder.split("/")
+            parent = ""
+            for part in parts:
+                cur = f"{parent}/{part}" if parent else part
+                children_map.setdefault(parent, set()).add(cur)
+                children_map.setdefault(cur, set())
+                parent = cur
+
+    def _build(path: str) -> tuple[dict[str, Any], set[int]]:
+        total_ids = set(direct_ids.get(path, ()))
+        child_nodes: list[dict[str, Any]] = []
+        for child_path in sorted(
+            children_map.get(path, ()), key=lambda p: p.rsplit("/", 1)[-1].lower()
+        ):
+            child_node, child_ids = _build(child_path)
+            total_ids.update(child_ids)
+            child_nodes.append(child_node)
+        name = path.rsplit("/", 1)[-1] if path else ""
+        node = {
+            "name": name,
+            "path": path,
+            "direct_count": len(direct_ids.get(path, ())),
+            "total_count": len(total_ids),
+            "children": child_nodes,
+        }
+        return node, total_ids
+
+    root_node, _ = _build("")
+    return {
+        "root_direct_count": root_node["direct_count"],
+        "root_total_count": root_node["total_count"],
+        "folders": root_node["children"],
+    }
