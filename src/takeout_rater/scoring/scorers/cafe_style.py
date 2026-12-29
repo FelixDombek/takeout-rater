@@ -184,15 +184,10 @@ class CafeStyleScorer(BaseScorer):
 
     @classmethod
     def is_available(cls) -> bool:
-        """Return ``True`` when required runtime dependencies are importable."""
-        try:
-            import PIL  # noqa: F401
-            import torch  # noqa: F401
-            import transformers  # noqa: F401
+        """Return ``True`` when required runtime dependencies are installed."""
+        from takeout_rater.scoring.scorers.base import modules_available
 
-            return True
-        except ImportError:
-            return False
+        return modules_available("PIL", "torch", "transformers")
 
     # ------------------------------------------------------------------
     # Lazy model loading

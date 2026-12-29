@@ -502,3 +502,106 @@ def test_exif_usercomment_sd_parameters_parsed_below_exif_panel(tmp_path: Path) 
         assert "<td>3290214925</td>" in r.text
         assert "<td>cyberrealisticXL_v31</td>" in r.text
     conn.close()
+
+
+def test_exif_usercomment_swarmui_json_parsed_into_table(tmp_path: Path) -> None:
+    from takeout_rater.indexing.metadata import (
+        enrich_pnginfo_entries,
+        extract_sd_params_from_exif,
+    )
+
+    swarm_payload = json.dumps(
+        {
+            "sui_image_params": {
+                "prompt": "(selfie)+++, full body, RAW photo",
+                "model": "avalonTruvision_v4",
+                "images": 4,
+                "seed": 958358299,
+                "steps": 60,
+                "cfgscale": 7.0,
+                "aspectratio": "1:1",
+                "width": 512,
+                "height": 512,
+                "automaticvae": True,
+                "negativeprompt": "",
+                "swarm_version": "0.9.7.0",
+            },
+            "sui_extra_data": {
+                "date": "2025-10-03",
+                "prep_time": "5.97 sec",
+                "generation_time": "5.64 sec",
+            },
+            "sui_models": [
+                {
+                    "name": "avalonTruvision_v4.safetensors",
+                    "param": "model",
+                    "hash": "0x9f6776b86e838c3d5ca4c36bdcdc16abb5fe10fc2bff9d02c41637be6950d5b9",
+                }
+            ],
+        },
+        indent=2,
+    )
+    exif_json = json.dumps(
+        {"ExifOffset": 26, "ExifIFD": {"UserComment": swarm_payload}},
+        indent=2,
+    )
+    parsed = extract_sd_params_from_exif(exif_json)
+    assert parsed is not None
+    assert len(parsed) == 1
+    assert parsed[0]["source"] == "ExifIFD.UserComment"
+    rows = {r["key"]: r["value"] for r in parsed[0]["rows"]}  # type: ignore[union-attr]
+    assert rows["Prompt"] == "(selfie)+++, full body, RAW photo"
+    assert "Negative prompt" not in rows
+    assert rows["Model"] == "avalonTruvision_v4"
+    assert rows["Images"] == "4"
+    assert rows["Seed"] == "958358299"
+    assert rows["Steps"] == "60"
+    assert rows["CFG scale"] == "7"
+    assert rows["Aspect ratio"] == "1:1"
+    assert rows["Size"] == "512x512"
+    assert rows["Automatic VAE"] == "true"
+    assert rows["SwarmUI version"] == "0.9.7.0"
+    assert rows["Date"] == "2025-10-03"
+    assert rows["Prep time"] == "5.97 sec"
+    assert rows["Generation time"] == "5.64 sec"
+    assert rows["Model file"] == "avalonTruvision_v4.safetensors"
+    assert (
+        rows["Model hash"] == "0x9f6776b86e838c3d5ca4c36bdcdc16abb5fe10fc2bff9d02c41637be6950d5b9"
+    )
+
+    # Also parsed when stored as a JSON PNGInfo chunk.
+    enriched = enrich_pnginfo_entries(
+        [{"key": "parameters", "value": swarm_payload, "is_json": True}]
+    )
+    assert enriched is not None
+    assert "parsed_params" in enriched[0]
+
+    # End-to-end JPEG EXIF rendering in detail view + lightbox partial.
+    photos = tmp_path / "photos"
+    album = photos / "AI"
+    jpg_path = album / "swarm.jpg"
+    jpg_path.parent.mkdir(parents=True, exist_ok=True)
+    img = Image.new("RGB", (32, 24), (80, 90, 100))
+    exif = Image.Exif()
+    exif.get_ifd(0x8769)[0x9286] = b"ASCII\x00\x00\x00" + swarm_payload.encode("utf-8")
+    img.save(jpg_path, "JPEG", exif=exif.tobytes())
+
+    db_root = tmp_path / "state"
+    conn = open_library_db(db_root)
+    run_index(photos, conn, db_root=db_root)
+    aid = int(conn.execute("SELECT id FROM assets WHERE filename = 'swarm.jpg'").fetchone()[0])
+
+    app = create_app(photos, conn, db_root=db_root)
+    client = TestClient(app)
+
+    for url in (f"/assets/{aid}", f"/assets/{aid}?partial=1"):
+        r = client.get(url)
+        assert r.status_code == 200
+        assert "has-parsed-params" in r.text
+        assert "ExifIFD.UserComment" in r.text
+        assert '<div class="lb-pnginfo-prompt-label">Prompt</div>' in r.text
+        assert "<td>512x512</td>" in r.text
+        assert "<td>958358299</td>" in r.text
+        assert "<td>avalonTruvision_v4.safetensors</td>" in r.text
+        assert "<td>5.64 sec</td>" in r.text
+    conn.close()

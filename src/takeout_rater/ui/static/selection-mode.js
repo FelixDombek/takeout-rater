@@ -811,13 +811,20 @@
     });
 
     document.addEventListener('keydown', function (e) {
-      if (e.key !== 'Escape') return;
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
       if (modalEl && modalEl.classList.contains('open')) {
         closeAlbumModal();
         return;
       }
       var lb = document.getElementById('lightbox');
-      if (lb && lb.classList.contains('open')) return;
+      if (
+        lb &&
+        (lb.classList.contains('open') ||
+          lb.style.display === 'flex' ||
+          lb.getAttribute('aria-hidden') === 'false')
+      ) {
+        return;
+      }
       if (selectedIds.size > 0) {
         clearSelection();
       }

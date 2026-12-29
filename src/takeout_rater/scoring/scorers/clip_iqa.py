@@ -187,15 +187,10 @@ class CLIPIQAScorer(BaseScorer):
 
     @classmethod
     def is_available(cls) -> bool:
-        """Return ``True`` when CLIP dependencies are importable."""
-        try:
-            import open_clip  # noqa: F401
-            import PIL  # noqa: F401
-            import torch  # noqa: F401
+        """Return ``True`` when CLIP dependencies are installed."""
+        from takeout_rater.scoring.scorers.base import modules_available
 
-            return True
-        except ImportError:
-            return False
+        return modules_available("open_clip", "PIL", "torch")
 
     # ------------------------------------------------------------------
     # Lazy model loading

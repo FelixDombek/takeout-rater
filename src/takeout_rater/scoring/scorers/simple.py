@@ -176,12 +176,9 @@ class SimpleScorer(BaseScorer):
 
     @classmethod
     def is_available(cls) -> bool:
-        try:
-            from PIL import Image, ImageChops, ImageFilter, ImageStat  # noqa: F401
+        from takeout_rater.scoring.scorers.base import modules_available
 
-            return True
-        except ImportError:
-            return False
+        return modules_available("PIL")
 
     def close(self) -> None:
         """Shut down the worker thread pool if created."""

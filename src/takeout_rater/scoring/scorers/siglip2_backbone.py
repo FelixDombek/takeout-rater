@@ -294,13 +294,36 @@ def clear_siglip2_trt_sessions() -> None:
 
 @functools.cache
 def is_available() -> bool:
-    """Return ``True`` when open_clip is installed and knows the SigLIP 2 model."""
+    """Return ``True`` when open_clip>=2.31 (SigLIP 2) and torch are installed.
+
+    Avoids importing ``torch`` / ``open_clip`` on cold status checks when
+    ``open_clip`` is not already loaded.
+    """
+    import importlib.metadata
+    import re
+    import sys
+
+    from takeout_rater.scoring.scorers.base import modules_available
+
+    if not modules_available("open_clip", "torch"):
+        return False
+    if "open_clip" in sys.modules:
+        try:
+            import open_clip
+
+            return SIGLIP2_MODEL_NAME in open_clip.list_models()
+        except Exception:  # noqa: BLE001
+            return False
+    try:
+        ver_str = importlib.metadata.version("open-clip-torch")
+        nums = [int(x) for x in re.findall(r"\d+", ver_str)[:2]]
+        if len(nums) >= 2:
+            return tuple(nums) >= (2, 31)
+    except importlib.metadata.PackageNotFoundError:
+        pass
     try:
         import open_clip
-        import torch  # noqa: F401
-    except ImportError:
-        return False
-    try:
+
         return SIGLIP2_MODEL_NAME in open_clip.list_models()
     except Exception:  # noqa: BLE001
         return False

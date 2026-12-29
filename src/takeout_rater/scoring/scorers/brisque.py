@@ -108,14 +108,9 @@ class BRISQUEScorer(BaseScorer):
 
     @classmethod
     def is_available(cls) -> bool:
-        try:
-            import PIL  # noqa: F401
-            import piq  # noqa: F401
-            import torch  # noqa: F401
+        from takeout_rater.scoring.scorers.base import modules_available
 
-            return True
-        except ImportError:
-            return False
+        return modules_available("PIL", "piq", "torch")
 
     def score_batch(
         self,

@@ -37,9 +37,11 @@ from takeout_rater.db.queries import (
     OCR_SNIPPET_END,
     OCR_SNIPPET_START,
     count_image_embeddings,
+    get_caption_stats,
     get_metadata_stats,
     get_ocr_stats,
     load_embedding_matrix,
+    search_captions_text,
     search_metadata_text,
     search_ocr_text,
 )
@@ -239,12 +241,17 @@ def search_assets(
     ``total`` (number of embedded assets) and ``model`` (the backbone used),
     or an HTML partial when ``partial=1``.
     """
-    if mode not in ("visual", "clip", "text", "metadata"):
-        raise HTTPException(status_code=400, detail="mode must be 'visual', 'text', or 'metadata'.")
+    if mode not in ("visual", "clip", "text", "metadata", "captions"):
+        raise HTTPException(
+            status_code=400,
+            detail="mode must be 'visual', 'text', 'metadata', or 'captions'.",
+        )
     if mode == "text":
         return _search_ocr(request, conn, q, limit=limit, page=page, partial=partial == "1")
     if mode == "metadata":
         return _search_metadata(request, conn, q, limit=limit, page=page, partial=partial == "1")
+    if mode == "captions":
+        return _search_captions(request, conn, q, limit=limit, page=page, partial=partial == "1")
 
     templates = request.app.state.templates
     if not q.strip():
@@ -485,4 +492,86 @@ def ocr_status(
     stats_out: dict[str, object] = dict(stats)
     stats_out["rapidocr_installed"] = rapidocr_available()
     stats_out["cuda_available"] = cuda_available()
+    return JSONResponse(stats_out)
+
+
+def _search_captions(
+    request: Request,
+    conn: sqlite3.Connection,
+    q: str,
+    *,
+    limit: int,
+    page: int,
+    partial: bool,
+) -> JSONResponse | HTMLResponse:
+    """Full-text search over stored auto-generated captions (``mode=captions``)."""
+    stats = get_caption_stats(conn)
+    limit = max(1, min(limit, 200))
+    page = max(1, page)
+    results, total = ([], 0)
+    if q.strip() and stats["captioned"] > 0:
+        results, total = search_captions_text(conn, q, limit=limit, offset=(page - 1) * limit)
+
+    if partial:
+        from takeout_rater.db.queries import get_asset_by_id
+
+        items = []
+        for r in results:
+            asset = get_asset_by_id(conn, r["asset_id"])
+            if asset is not None:
+                items.append({"asset": asset, "snippet_html": _snippet_html(r["snippet"])})
+        templates = request.app.state.templates
+        return templates.TemplateResponse(
+            "search_results_partial.html",
+            {
+                "request": request,
+                "mode": "captions",
+                "results": items,
+                "query": q,
+                "total_embedded": stats["captioned"],
+                "total_results": total,
+                "no_captions": stats["captioned"] == 0,
+                "page": page,
+            },
+        )
+
+    return JSONResponse(
+        {
+            "mode": "captions",
+            "results": [
+                {
+                    "asset_id": r["asset_id"],
+                    "rank": round(r["rank"], 4),
+                    "snippet": r["snippet"]
+                    .replace(OCR_SNIPPET_START, "")
+                    .replace(OCR_SNIPPET_END, ""),
+                }
+                for r in results
+            ],
+            "total": total,
+            "captioned": stats["captioned"],
+            "query": q,
+            "page": page,
+        }
+    )
+
+
+@router.get("/api/captions/status")
+def captions_status(
+    conn: sqlite3.Connection = Depends(_get_conn),  # noqa: B008
+) -> JSONResponse:
+    """Return auto-captioning coverage, model list, and Florence-2 availability."""
+    from takeout_rater.captioning.engine import (
+        AVAILABLE_MODELS,
+        AVAILABLE_TASKS,
+        cuda_available,
+        florence2_available,
+    )
+
+    stats = get_caption_stats(conn)
+    stats_out: dict[str, object] = dict(stats)
+    stats_out["florence2_installed"] = florence2_available()
+    stats_out["cuda_available"] = cuda_available()
+    stats_out["models"] = [{"id": k, "label": v} for k, v in AVAILABLE_MODELS.items()]
+    stats_out["tasks"] = [{"id": k, "label": v} for k, v in AVAILABLE_TASKS.items()]
     return JSONResponse(stats_out)

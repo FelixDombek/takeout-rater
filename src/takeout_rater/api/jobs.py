@@ -69,6 +69,7 @@ _JOB_TYPES = (
     "send_immich_scores",
     "geocode",
     "ocr",
+    "caption",
     "trips",
     "smart_albums",
     "embedding_map",
@@ -609,6 +610,46 @@ def cancel_embed_job(request: Request) -> JSONResponse:
 # ---------------------------------------------------------------------------
 
 
+_SCORER_SPEC_CACHE: dict[type[object], dict[str, object]] = {}
+
+
+def _serialize_scorer_static(cls: type[Any]) -> dict[str, object]:
+    """Serialize static metadata for *cls* once (cached for fast ``/api/jobs/scorers``)."""
+    cached = _SCORER_SPEC_CACHE.get(cls)
+    if cached is not None:
+        return cached
+    spec = cls.spec()
+    entry: dict[str, object] = {
+        "id": spec.scorer_id,
+        "name": spec.display_name,
+        "description": spec.description,
+        "technical_description": spec.technical_description,
+        "version": spec.version,
+        "requires_extras": list(spec.requires_extras),
+        "variants": [
+            {
+                "id": v.variant_id,
+                "name": v.display_name,
+                "description": v.description,
+                "metrics": [
+                    {
+                        "key": m.key,
+                        "name": m.display_name,
+                        "description": m.description,
+                        "min_value": m.min_value,
+                        "max_value": m.max_value,
+                        "higher_is_better": m.higher_is_better,
+                    }
+                    for m in spec.metrics_for_variant(v.variant_id)
+                ],
+            }
+            for v in spec.variants
+        ],
+    }
+    _SCORER_SPEC_CACHE[cls] = entry
+    return entry
+
+
 @router.get("/api/jobs/scorers")
 def list_available_scorers() -> JSONResponse:
     """Return a list of scorers with metadata for the Scoring page.
@@ -620,37 +661,9 @@ def list_available_scorers() -> JSONResponse:
 
     result = []
     for cls in list_scorers():
-        spec = cls.spec()
-        result.append(
-            {
-                "id": spec.scorer_id,
-                "name": spec.display_name,
-                "description": spec.description,
-                "technical_description": spec.technical_description,
-                "version": spec.version,
-                "available": cls.is_available(),
-                "requires_extras": list(spec.requires_extras),
-                "variants": [
-                    {
-                        "id": v.variant_id,
-                        "name": v.display_name,
-                        "description": v.description,
-                        "metrics": [
-                            {
-                                "key": m.key,
-                                "name": m.display_name,
-                                "description": m.description,
-                                "min_value": m.min_value,
-                                "max_value": m.max_value,
-                                "higher_is_better": m.higher_is_better,
-                            }
-                            for m in spec.metrics_for_variant(v.variant_id)
-                        ],
-                    }
-                    for v in spec.variants
-                ],
-            }
-        )
+        item = dict(_serialize_scorer_static(cls))
+        item["available"] = cls.is_available()
+        result.append(item)
     return JSONResponse(result)
 
 
@@ -745,6 +758,13 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
             "score_job_seconds": 0.0,
             "score_batch_size": score_batch_size,
         }
+        state_lock = threading.Lock()
+        scorer_statuses: dict[str, dict[str, str]] = {}
+
+        def _set_scorer_status_locked(sid: str, text: str, kind: str = "ok") -> None:
+            scorer_statuses[sid] = {"text": text, "kind": kind}
+            progress.diagnostics["scorer_statuses"] = dict(scorer_statuses)
+
         try:
             asset_count_row = worker_conn.execute("SELECT COUNT(*) FROM assets").fetchone()
             asset_count = (
@@ -789,7 +809,6 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
                 ]
 
             total_pairs = len(scorer_variants)
-            progress.diagnostics["score_variants_total"] = total_pairs
             cls_by_id = {cls.spec().scorer_id: cls for cls in list_scorers()}
             for sid, _vid, _name in scorer_variants:
                 if not cls_by_id[sid].is_available():
@@ -798,18 +817,240 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
                         f"extras: {cls_by_id[sid].spec().requires_extras}"
                     )
 
-            # Variants whose models fit in memory together share one pass, so
-            # each thumbnail is decoded once per pass instead of once per variant.
+            from takeout_rater.db.queries import (
+                count_unscored_assets,
+                list_asset_ids_without_score,
+            )
+
+            # Count how many requested variants belong to each scorer so we know
+            # when a multi-variant scorer has finished all of its variants.
+            variants_per_scorer: dict[str, int] = {}
+            ordered_sids: list[str] = []
+            variants_by_sid: dict[str, list[tuple[str, str, str]]] = {}
+            for item in scorer_variants:
+                sid = item[0]
+                if sid not in variants_by_sid:
+                    ordered_sids.append(sid)
+                    variants_by_sid[sid] = []
+                variants_by_sid[sid].append(item)
+                variants_per_scorer[sid] = variants_per_scorer.get(sid, 0) + 1
+
+            completed_variants = 0
+            completed_passes = 0
+            already_complete_variants = 0
+            total_scored_all = 0
+            variants_done_by_scorer: dict[str, int] = {}
+            scored_by_scorer: dict[str, int] = {}
+            skipped_by_scorer: dict[str, str] = {}
+            progress.diagnostics["scorer_statuses"] = scorer_statuses
+            progress.diagnostics["score_variants_total"] = total_pairs
+            active_main_sids: list[str] = []
+            active_cpu_sids: list[str] = []
+            active_cpu_label = ""
+            cpu_errors: list[BaseException] = []
+            promptable_cache: dict[str, set[int]] = {}
+
+            def _get_promptable_ids(conn: sqlite3.Connection) -> set[int]:
+                cached = promptable_cache.get("ids")
+                if cached is not None:
+                    return cached
+                from takeout_rater.captioning.prompts import list_promptable_asset_ids
+
+                ids = list_promptable_asset_ids(conn)
+                promptable_cache["ids"] = ids
+                return ids
+
+            def _sync_active_scorers() -> None:
+                progress.current_scorer_ids = list(
+                    dict.fromkeys([*active_main_sids, *active_cpu_sids])
+                )
+
+            def _format_queued_status(total_requested: int, pending_counts: list[int]) -> str:
+                n_pending_vars = len(pending_counts)
+                if n_pending_vars == 1:
+                    n = pending_counts[0]
+                    noun = "asset" if n == 1 else "assets"
+                    if total_requested > 1:
+                        return f"Queued — {n:,} {noun} to score (1 of {total_requested} variants)"
+                    return f"Queued — {n:,} {noun} to score"
+                if len(set(pending_counts)) == 1:
+                    n = pending_counts[0]
+                    noun = "asset" if n == 1 else "assets"
+                    return f"Queued — {n_pending_vars} variants ({n:,} {noun} each)"
+                return f"Queued — {n_pending_vars} variants (up to {max(pending_counts):,} assets)"
+
+            def _record_variant_outcome(
+                sid: str,
+                *,
+                scored_count: int = 0,
+                skipped_reason: str | None = None,
+                cancelled_run: bool = False,
+            ) -> None:
+                nonlocal total_scored_all
+                with state_lock:
+                    total_scored_all += scored_count
+                    scored_by_scorer[sid] = scored_by_scorer.get(sid, 0) + scored_count
+                    variants_done_by_scorer[sid] = variants_done_by_scorer.get(sid, 0) + 1
+                    if skipped_reason:
+                        skipped_by_scorer[sid] = skipped_reason
+                    total_for_sid = variants_per_scorer.get(sid, 1)
+                    if variants_done_by_scorer[sid] < total_for_sid:
+                        if cancelled_run:
+                            _set_scorer_status_locked(sid, "Cancelled.", "warn")
+                        else:
+                            remaining = total_for_sid - variants_done_by_scorer[sid]
+                            done_n = scored_by_scorer[sid]
+                            v_word = "variant" if remaining == 1 else "variants"
+                            _set_scorer_status_locked(
+                                sid,
+                                f"Scored {done_n:,} asset{'s' if done_n != 1 else ''} so far "
+                                f"({remaining} {v_word} remaining)\u2026",
+                                "info",
+                            )
+                        return
+                    if cancelled_run:
+                        _set_scorer_status_locked(sid, "Cancelled.", "warn")
+                    elif sid in skipped_by_scorer and scored_by_scorer[sid] == 0:
+                        _set_scorer_status_locked(
+                            sid, f"Skipped — {skipped_by_scorer[sid]}", "warn"
+                        )
+                    elif scored_by_scorer[sid] > 0:
+                        n = scored_by_scorer[sid]
+                        _set_scorer_status_locked(
+                            sid, f"\u2713 Scored {n:,} asset{'s' if n != 1 else ''}.", "ok"
+                        )
+                    else:
+                        _set_scorer_status_locked(
+                            sid, "\u2713 All assets are already scored.", "ok"
+                        )
+
+            def _pending_count_for_variant(
+                conn: sqlite3.Connection, sid: str, vid: str
+            ) -> tuple[int, str | None]:
+                """Return ``(pending_assets, not_applicable_reason)`` without loading models."""
+                cls = cls_by_id[sid]
+                spec = cls.spec()
+                if issubclass(cls, LibraryScorer):
+                    inst = cls.create(variant_id=vid)
+                    na_reason = inst.check_applicable(conn)
+                    if na_reason is not None:
+                        return 0, na_reason
+                    if rerun:
+                        return asset_count, None
+                    try:
+                        return inst.pending_count(conn, scorer_version=spec.version), None
+                    except ScorerNotApplicableError as exc:
+                        return 0, str(exc)
+
+                variant_metrics = spec.metrics_for_variant(vid)
+                variant_spec = next((v for v in spec.variants if v.variant_id == vid), None)
+                first_metric = (
+                    variant_spec.primary_metric_key
+                    if variant_spec is not None and variant_spec.primary_metric_key is not None
+                    else (variant_metrics[0].key if variant_metrics else None)
+                )
+                if getattr(cls, "requires_prompt", False):
+                    promptable = _get_promptable_ids(conn)
+                    if not promptable:
+                        return (
+                            0,
+                            f"{spec.display_name} needs an embedded generation prompt or an "
+                            "auto-generated caption. Run Auto-Captioning (Florence-2) on the "
+                            "Jobs or Search page first.",
+                        )
+                    if rerun or first_metric is None:
+                        return len(promptable), None
+                    unscored = list_asset_ids_without_score(
+                        conn, sid, vid, first_metric, scorer_version=spec.version
+                    )
+                    return sum(1 for aid in unscored if aid in promptable), None
+
+                if rerun or first_metric is None:
+                    return asset_count, None
+                return (
+                    count_unscored_assets(
+                        conn,
+                        sid,
+                        vid,
+                        first_metric,
+                        scorer_version=spec.version,
+                        total_assets=asset_count,
+                    ),
+                    None,
+                )
+
+            # ── Upfront status scan (before loading any model) ───────────────
+            # Populate every included scorer's status line in display order right
+            # away ("✓ All assets are already scored.", "Skipped — …", or
+            # "Queued — N assets to score") and filter out already-complete /
+            # not-applicable variants so their models are never instantiated.
+            progress.message = "Checking unscored assets\u2026"
+            pending_variants: list[tuple[str, str, str]] = []
+            pending_by_variant: dict[tuple[str, str], int] = {}
+            for sid in ordered_sids:
+                if progress.cancel_event.is_set():
+                    break
+                sid_vars = variants_by_sid[sid]
+                runnable_for_sid: list[tuple[tuple[str, str, str], int]] = []
+                sid_na_reasons: list[str] = []
+                for item in sid_vars:
+                    _s, vid, name = item
+                    pending, na_reason = _pending_count_for_variant(worker_conn, sid, vid)
+                    if na_reason is not None:
+                        if scorer_id:
+                            with state_lock:
+                                _set_scorer_status_locked(sid, f"\u2717 {na_reason}", "error")
+                            raise ScorerNotApplicableError(na_reason)
+                        _log.info("Skipping %s: %s", name, na_reason)
+                        with state_lock:
+                            skipped = str(progress.diagnostics.get("score_skipped", ""))
+                            progress.diagnostics["score_skipped"] = (
+                                f"{skipped}, {name}" if skipped else name
+                            )
+                            completed_variants += 1
+                            variants_done_by_scorer[sid] = variants_done_by_scorer.get(sid, 0) + 1
+                            skipped_by_scorer[sid] = na_reason
+                        sid_na_reasons.append(na_reason)
+                        continue
+                    if not rerun and pending == 0:
+                        with state_lock:
+                            already_complete_variants += 1
+                            completed_variants += 1
+                            variants_done_by_scorer[sid] = variants_done_by_scorer.get(sid, 0) + 1
+                            progress.diagnostics["score_already_complete"] = (
+                                already_complete_variants
+                            )
+                        continue
+                    runnable_for_sid.append((item, pending))
+
+                with state_lock:
+                    progress.diagnostics["score_variants_completed"] = completed_variants
+                    if runnable_for_sid:
+                        for item, pending in runnable_for_sid:
+                            pending_variants.append(item)
+                            pending_by_variant[(item[0], item[1])] = pending
+                        _set_scorer_status_locked(
+                            sid,
+                            _format_queued_status(len(sid_vars), [p for _, p in runnable_for_sid]),
+                            "info",
+                        )
+                    elif sid_na_reasons:
+                        _set_scorer_status_locked(sid, f"Skipped — {sid_na_reasons[-1]}", "warn")
+                    else:
+                        _set_scorer_status_locked(
+                            sid, "\u2713 All assets are already scored.", "ok"
+                        )
+
+            # Plan passes only for variants that actually have work to do,
+            # keeping display order.
             def _cost(item: tuple[str, str, str]) -> tuple[int, str | None]:
                 cls = cls_by_id[item[0]]
                 return cls.gpu_memory_estimate_mb(item[1]), cls.gpu_memory_share_key(item[1])
 
-            # Whole-library scorers (outliers, personal taste) get a pass each,
-            # so one that cannot run is skipped without taking others with it.
             library_items = [
-                item for item in scorer_variants if issubclass(cls_by_id[item[0]], LibraryScorer)
+                item for item in pending_variants if issubclass(cls_by_id[item[0]], LibraryScorer)
             ]
-            image_items = [item for item in scorer_variants if item not in library_items]
+            image_items = [item for item in pending_variants if item not in library_items]
             planned_image_groups = plan_scorer_groups(image_items, _cost, default_group_budget_mb())
             cpu_groups = [g for g in planned_image_groups if all(_cost(item)[0] == 0 for item in g)]
             gpu_groups = [g for g in planned_image_groups if any(_cost(item)[0] > 0 for item in g)]
@@ -822,19 +1063,7 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
             )
             cpu_passes_total = len(cpu_groups)
             progress.diagnostics["score_passes_total"] = total_passes
-
-            state_lock = threading.Lock()
-            completed_variants = 0
-            completed_passes = 0
-            active_main_sids: list[str] = []
-            active_cpu_sids: list[str] = []
-            active_cpu_label = ""
-            cpu_errors: list[BaseException] = []
-
-            def _sync_active_scorers() -> None:
-                progress.current_scorer_ids = list(
-                    dict.fromkeys([*active_main_sids, *active_cpu_sids])
-                )
+            progress.diagnostics["score_passes_completed"] = 0
 
             def _run_group(
                 conn: sqlite3.Connection,
@@ -843,11 +1072,19 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
                 is_bg_cpu: bool,
                 pass_index: int,
             ) -> None:
-                nonlocal completed_variants, completed_passes, active_main_sids
-                nonlocal active_cpu_sids, active_cpu_label
+                nonlocal completed_variants, completed_passes
+                nonlocal active_main_sids, active_cpu_sids, active_cpu_label
 
-                names = ", ".join(name for _sid, _vid, name in group)
-                group_sids = list(dict.fromkeys(sid for sid, _v, _n in group))
+                active_items = list(group)
+                if not active_items or progress.cancel_event.is_set():
+                    return
+                pending_counts = [
+                    pending_by_variant.get((sid, vid), 0) for sid, vid, _name in active_items
+                ]
+
+                names = ", ".join(name for _sid, _vid, name in active_items)
+                group_sids = list(dict.fromkeys(sid for sid, _v, _n in active_items))
+                initial_total = max(pending_counts) if pending_counts else 0
                 if is_bg_cpu:
                     _cpu_lbl = (
                         f"CPU Scoring pass {pass_index}/{cpu_passes_total}: {names}"
@@ -860,7 +1097,7 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
                         progress.diagnostics["cpu_pass_scorer_ids"] = list(group_sids)
                         progress.diagnostics["cpu_pass_label"] = _cpu_lbl
                         progress.diagnostics["cpu_pass_processed"] = 0
-                        progress.diagnostics["cpu_pass_total"] = 0
+                        progress.diagnostics["cpu_pass_total"] = initial_total
                         _sync_active_scorers()
                 else:
                     _pass_label = (
@@ -870,12 +1107,16 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
                     )
                     with state_lock:
                         active_main_sids = group_sids
-                        progress.current_scorer_id = group[0][0]
-                        progress.current_variant_id = group[0][1] or ""
+                        progress.current_scorer_id = active_items[0][0]
+                        progress.current_variant_id = active_items[0][1] or ""
                         _sync_active_scorers()
-                        progress.message = f"Scoring {_pass_label}…"
                         progress.processed = 0
-                        progress.total = 0
+                        progress.total = initial_total
+                        progress.message = (
+                            f"Loading {_pass_label}\u2026 0\u202f/\u202f{initial_total:,}"
+                            if initial_total > 0
+                            else f"Scoring {_pass_label}\u2026"
+                        )
                         progress.phase_started_at = time.time()
                         progress.diagnostics.update(
                             {
@@ -900,12 +1141,15 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
                                 if main_passes_total > 1
                                 else names
                             )
-                            progress.message = f"Scoring {_lbl}… {scored}\u202f/\u202f{total}"
+                            progress.message = (
+                                f"Scoring {_lbl}\u2026 {scored:,}\u202f/\u202f{total:,}"
+                            )
 
                 def _diag_cb(diagnostics: dict[str, object]) -> None:
                     with state_lock:
                         if not is_bg_cpu:
                             progress.diagnostics.update(diagnostics)
+                        progress.diagnostics["scorer_statuses"] = dict(scorer_statuses)
                         progress.diagnostics["score_variants_total"] = total_pairs
                         progress.diagnostics["score_variants_completed"] = completed_variants
                         progress.diagnostics["score_passes_completed"] = completed_passes
@@ -914,14 +1158,17 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
                         )
 
                 scorers = []
+                group_counts: dict[tuple[str, str], int] = {}
                 try:
-                    for sid, vid, _name in group:
+                    for sid, vid, _name in active_items:
                         if progress.cancel_event.is_set():
                             break
                         scorers.append(cls_by_id[sid].create(variant_id=vid))
                     if progress.cancel_event.is_set():
+                        for sid, _vid, _name in active_items:
+                            _record_variant_outcome(sid, cancelled_run=True)
                         return
-                    run_scorer_group(
+                    group_counts = run_scorer_group(
                         conn,
                         scorers,
                         thumbs_dir,
@@ -931,13 +1178,17 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
                         on_diagnostics=_diag_cb,
                         cancel_check=progress.cancel_event.is_set,
                     )
+                    for sid, vid, _name in active_items:
+                        _record_variant_outcome(
+                            sid,
+                            scored_count=group_counts.get((sid, vid), 0),
+                            cancelled_run=progress.cancel_event.is_set(),
+                        )
                 except ScorerNotApplicableError as exc:
-                    # "Score all" skips scorers that cannot run on this library
-                    # (e.g. personal taste without favourites); an explicit run
-                    # of that scorer still fails with the explanation.  Library
-                    # scorers run in passes of their own, so a skip never drops
-                    # other scorers.
                     if scorer_id:
+                        with state_lock:
+                            for sid, _vid, _name in active_items:
+                                _set_scorer_status_locked(sid, f"\u2717 {exc}", "error")
                         raise
                     _log.info("Skipping %s: %s", names, exc)
                     with state_lock:
@@ -945,6 +1196,8 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
                         progress.diagnostics["score_skipped"] = (
                             f"{skipped}, {names}" if skipped else names
                         )
+                    for sid, _vid, _name in active_items:
+                        _record_variant_outcome(sid, skipped_reason=str(exc))
                 finally:
                     # Release models (VRAM, thread pools) before the next pass.
                     _close_scorers(scorers)
@@ -1023,13 +1276,32 @@ def start_score_job(body: _ScoreStartBody, request: Request) -> JSONResponse:
             progress.current_scorer_id = ""
             progress.current_variant_id = ""
             if progress.cancel_event.is_set():
+                with state_lock:
+                    for sid in ordered_sids:
+                        st = scorer_statuses.get(sid)
+                        if st is None or st.get("kind") == "info":
+                            _set_scorer_status_locked(sid, "Cancelled.", "warn")
                 progress.message = "Scoring cancelled."
+            elif total_scored_all == 0 and not rerun:
+                done_msg = "All assets are already scored."
+                if progress.diagnostics.get("score_skipped"):
+                    done_msg += f" (skipped: {progress.diagnostics['score_skipped']})"
+                progress.message = done_msg
             else:
                 progress.message = "Scoring complete."
             progress.current_item = ""
             progress.running = False
             progress.done = True
         except Exception as exc:  # noqa: BLE001
+            with state_lock:
+                failing_sids = list(progress.current_scorer_ids)
+                for sid in failing_sids:
+                    _set_scorer_status_locked(sid, f"\u2717 {exc}", "error")
+                for sid, st in list(scorer_statuses.items()):
+                    if st.get("kind") == "info":
+                        _set_scorer_status_locked(
+                            sid, "Not run (stopped on earlier error).", "warn"
+                        )
             progress.error = str(exc)
             progress.message = f"Error: {exc}"
             progress.current_item = ""
@@ -3152,6 +3424,291 @@ def cancel_ocr_job(request: Request) -> JSONResponse:
 
 
 # ---------------------------------------------------------------------------
+# POST /api/jobs/caption/start
+# ---------------------------------------------------------------------------
+
+
+class _CaptionStartBody(BaseModel):
+    model_id: str = "florence-community/Florence-2-base"
+    task: str = "<CAPTION>"
+    batch_size: int = 8
+    accelerator: str = "gpu"  # "gpu" | "cpu"
+    redo: bool = False
+    skip_with_embedded_prompt: bool = False
+
+
+@router.post("/api/jobs/caption/start")
+def start_caption_job(body: _CaptionStartBody, request: Request) -> JSONResponse:
+    """Start a background Florence-2 auto-captioning job.
+
+    Generates captions for photos using ``Florence2ForConditionalGeneration``
+    and stores them in ``asset_captions`` (with trigram FTS5 indexing) so they
+    can be searched and used as fallback prompts by AI quality scorers.
+
+    Returns ``409`` if a captioning job is already running.
+    """
+    from takeout_rater.captioning.engine import AVAILABLE_MODELS, AVAILABLE_TASKS
+
+    _require_photos_root(request)
+    jobs = _get_jobs(request.app)
+
+    if body.model_id not in AVAILABLE_MODELS:
+        raise HTTPException(status_code=400, detail=f"Unsupported model_id: {body.model_id!r}.")
+    if body.task not in AVAILABLE_TASKS:
+        raise HTTPException(status_code=400, detail=f"Unsupported task: {body.task!r}.")
+    if body.accelerator not in ("gpu", "cpu"):
+        raise HTTPException(status_code=400, detail="accelerator must be 'gpu' or 'cpu'.")
+    if not 1 <= body.batch_size <= 64:
+        raise HTTPException(status_code=400, detail="batch_size must be between 1 and 64.")
+
+    existing = jobs.get("caption")
+    if existing is not None and existing.running:
+        raise HTTPException(status_code=409, detail="A captioning job is already running.")
+
+    model_id = body.model_id
+    task = body.task
+    batch_size = body.batch_size
+    accelerator = body.accelerator
+    redo = body.redo
+    skip_with_embedded_prompt = body.skip_with_embedded_prompt
+    progress = JobProgress(job_type="caption", running=True, message="Starting…")
+    jobs["caption"] = progress
+
+    def _worker() -> None:
+        from collections import deque
+        from concurrent.futures import Future, ThreadPoolExecutor
+
+        from takeout_rater.captioning.engine import CaptionEngine, load_image_rgb
+        from takeout_rater.captioning.prompts import extract_embedded_prompt_from_metadata
+        from takeout_rater.config import get_performance_settings
+        from takeout_rater.db.queries import (
+            list_asset_ids_without_caption,
+            upsert_asset_captions,
+        )
+        from takeout_rater.indexing.thumbnailer import thumb_path_for_id
+
+        worker_conn = _open_worker_conn(request.app)
+        thumbs_dir = _configured_thumbs_dir(request.app)
+        photos_root = _configured_photos_root(request.app)
+        engine: CaptionEngine | None = None
+        try:
+            if redo:
+                asset_ids = [
+                    int(r[0])
+                    for r in worker_conn.execute("SELECT id FROM assets ORDER BY id").fetchall()
+                ]
+            else:
+                asset_ids = list_asset_ids_without_caption(worker_conn)
+
+            skipped_embedded = 0
+            if skip_with_embedded_prompt and asset_ids:
+                embedded_ids: set[int] = set()
+                for start in range(0, len(asset_ids), 500):
+                    chunk = asset_ids[start : start + 500]
+                    placeholders = ",".join("?" * len(chunk))
+                    meta_rows = worker_conn.execute(
+                        f"SELECT asset_id, exif_json, pnginfo_json FROM asset_metadata"
+                        f" WHERE asset_id IN ({placeholders})",
+                        chunk,
+                    ).fetchall()
+                    for r in meta_rows:
+                        if extract_embedded_prompt_from_metadata(
+                            {"exif_json": r[1], "pnginfo_json": r[2]}
+                        ):
+                            embedded_ids.add(int(r[0]))
+                if embedded_ids:
+                    before = len(asset_ids)
+                    asset_ids = [aid for aid in asset_ids if aid not in embedded_ids]
+                    skipped_embedded = before - len(asset_ids)
+
+            total = len(asset_ids)
+            progress.total = total
+            if total == 0:
+                if skipped_embedded:
+                    progress.message = (
+                        f"All remaining assets already have embedded prompts "
+                        f"({skipped_embedded} skipped)."
+                    )
+                else:
+                    progress.message = "All assets already have captions."
+                progress.running = False
+                progress.done = True
+                return
+
+            relpaths: dict[int, str] = {
+                int(r[0]): r[1]
+                for r in worker_conn.execute("SELECT id, relpath FROM assets").fetchall()
+            }
+
+            perf = get_performance_settings()
+            fp16 = bool(perf.get("clip_fp16", True))
+            progress.message = f"Loading {model_id.rsplit('/', 1)[-1]}…"
+            engine = CaptionEngine(
+                model_id=model_id,
+                task=task,
+                accelerator=accelerator,
+                fp16=fp16,
+            )
+            backend = "CUDA" if engine.active_accelerator == "gpu" else "CPU"
+            progress.diagnostics = {
+                "backend": backend,
+                "model_id": model_id,
+                "task": task,
+                "batch_size": batch_size,
+                "captioned": 0,
+                "unreadable": 0,
+                "skipped_embedded": skipped_embedded,
+            }
+
+            def _load(aid: int) -> tuple[int, str, object | None]:
+                label = relpaths.get(aid, f"asset {aid}")
+                thumb = thumb_path_for_id(thumbs_dir, aid)
+                if thumb.exists():
+                    img = load_image_rgb(thumb)
+                    if img is not None:
+                        return aid, label, img
+                if photos_root is not None:
+                    rel = relpaths.get(aid)
+                    if rel:
+                        img = load_image_rgb(photos_root / rel)
+                        if img is not None:
+                            return aid, label, img
+                return aid, label, None
+
+            processed = 0
+            captioned = 0
+            unreadable = 0
+
+            def _flush_batch(items: list[tuple[int, str, object | None]]) -> None:
+                nonlocal processed, captioned, unreadable
+                assert engine is not None
+                valid: list[tuple[int, str, object]] = []
+                for aid, label, img in items:
+                    progress.current_item = label
+                    if img is None:
+                        unreadable += 1
+                    else:
+                        valid.append((aid, label, img))
+
+                db_rows: list[tuple[int, str, str, str]] = []
+                if valid:
+                    try:
+                        texts = engine.caption_batch([img for _, _, img in valid])
+                        for (aid, _label, _img), text in zip(valid, texts, strict=True):
+                            db_rows.append((aid, text, task, model_id))
+                            if text:
+                                captioned += 1
+                    except Exception:  # noqa: BLE001
+                        # Fall back to one-by-one so one bad image does not poison the batch.
+                        _log.warning("Batch caption failed; retrying individually", exc_info=True)
+                        for aid, label, img in valid:
+                            if progress.cancel_event.is_set():
+                                break
+                            try:
+                                text = engine.caption_batch([img])[0]
+                                db_rows.append((aid, text, task, model_id))
+                                if text:
+                                    captioned += 1
+                            except Exception:  # noqa: BLE001
+                                _log.warning(
+                                    "Captioning failed for asset %s (%s)", aid, label, exc_info=True
+                                )
+                                unreadable += 1
+
+                if db_rows:
+                    upsert_asset_captions(worker_conn, db_rows)
+                processed += len(items)
+                progress.processed = processed
+                progress.diagnostics["captioned"] = captioned
+                progress.diagnostics["unreadable"] = unreadable
+                progress.message = (
+                    f"Captioning on {backend}… {processed}\u202f/\u202f{total} "
+                    f"({captioned} captioned)"
+                )
+
+            if threading.Thread is not _REAL_THREAD:
+                for start in range(0, total, batch_size):
+                    if progress.cancel_event.is_set():
+                        break
+                    chunk_ids = asset_ids[start : start + batch_size]
+                    _flush_batch([_load(aid) for aid in chunk_ids])
+            else:
+                prefetch_window = max(batch_size * 2, 16)
+                asset_iter = iter(asset_ids)
+                pending: deque[Future[tuple[int, str, object | None]]] = deque()
+
+                def _fill(executor: ThreadPoolExecutor) -> None:
+                    while len(pending) < prefetch_window and not progress.cancel_event.is_set():
+                        try:
+                            next_aid = next(asset_iter)
+                        except StopIteration:
+                            break
+                        pending.append(executor.submit(_load, next_aid))
+
+                with ThreadPoolExecutor(max_workers=4) as executor:
+                    _fill(executor)
+                    batch_buf: list[tuple[int, str, object | None]] = []
+                    while pending and not progress.cancel_event.is_set():
+                        future = pending.popleft()
+                        _fill(executor)
+                        try:
+                            batch_buf.append(future.result())
+                        except Exception:  # noqa: BLE001
+                            _log.warning("Caption image prefetch failed", exc_info=True)
+                            batch_buf.append((-1, "", None))
+                        if len(batch_buf) >= batch_size:
+                            _flush_batch(batch_buf)
+                            batch_buf.clear()
+                    if batch_buf and not progress.cancel_event.is_set():
+                        _flush_batch(batch_buf)
+                    for future in pending:
+                        future.cancel()
+
+            progress.current_item = ""
+            if progress.cancel_event.is_set():
+                progress.message = (
+                    f"Captioning cancelled — {processed} asset(s) processed, {captioned} captioned."
+                )
+            else:
+                progress.message = (
+                    f"Captioning complete — {processed} asset(s) processed, {captioned} captioned."
+                )
+                if skipped_embedded:
+                    progress.message += f" {skipped_embedded} skipped (embedded prompt)."
+                if unreadable:
+                    progress.message += f" {unreadable} could not be read."
+            progress.running = False
+            progress.done = True
+        except Exception as exc:  # noqa: BLE001
+            _log.exception("Captioning job failed")
+            progress.error = str(exc)
+            progress.message = f"Error: {exc}"
+            progress.current_item = ""
+            progress.running = False
+            progress.done = True
+        finally:
+            if engine is not None:
+                engine.close()
+            worker_conn.close()
+
+    thread = threading.Thread(target=_worker, daemon=True, name="takeout-rater-caption")
+    thread.start()
+
+    return JSONResponse({"status": "started"})
+
+
+@router.post("/api/jobs/caption/cancel")
+def cancel_caption_job(request: Request) -> JSONResponse:
+    """Request cancellation of the running captioning job (``404`` if none is running)."""
+    jobs = _get_jobs(request.app)
+    p = jobs.get("caption")
+    if p is None or not p.running:
+        raise HTTPException(status_code=404, detail="No captioning job is currently running.")
+    p.cancel_event.set()
+    return JSONResponse({"status": "cancelling"})
+
+
+# ---------------------------------------------------------------------------
 # POST /api/jobs/trips/start  ·  POST /api/jobs/trips/cancel
 # ---------------------------------------------------------------------------
 
@@ -3403,6 +3960,7 @@ def start_delete_job(
 
         progress = JobProgress(job_type="delete", running=True, message="Starting deletion…")
         jobs["delete"] = progress
+        request.app.state.delete_pending_disk = None
 
     trash_fn = getattr(request.app.state, "delete_trash_fn", None)  # injectable for tests
 
@@ -3416,8 +3974,12 @@ def start_delete_job(
         total_failed = 0
         batches_run = 0
         any_physical = False
+        untrashed_assets = 0
+        untrashed_relpaths: list[str] = []
+        untrashed_sidecars: list[str] = []
         all_errors: list[str] = []
         active_batch_ids: list[int] = []
+        photos_root: Path | None = None
 
         def _finalize_unlocked() -> None:
             """Finalize progress while holding *lock* so no new batch can strand."""
@@ -3432,6 +3994,20 @@ def start_delete_job(
                 progress.message = f"Deletion cancelled — {'; '.join(parts)}."
             else:
                 progress.message = f"Deletion complete — {'; '.join(parts)}."
+            can_delete_from_disk = bool(
+                untrashed_assets > 0
+                and untrashed_relpaths
+                and photos_root is not None
+                and photos_root.is_dir()
+            )
+            if can_delete_from_disk:
+                request.app.state.delete_pending_disk = {
+                    "relpaths": list(dict.fromkeys(untrashed_relpaths)),
+                    "sidecars": list(dict.fromkeys(untrashed_sidecars)),
+                    "asset_count": untrashed_assets,
+                }
+            else:
+                request.app.state.delete_pending_disk = None
             progress.diagnostics = {
                 "assets_deleted": total_deleted,
                 "files_trashed": total_trashed,
@@ -3439,6 +4015,8 @@ def start_delete_job(
                 "batches_run": batches_run,
                 "waiting_batches": 0,
                 "waiting_assets": 0,
+                "can_delete_from_disk": can_delete_from_disk,
+                "untrashed_assets": untrashed_assets if can_delete_from_disk else 0,
                 **({"errors": all_errors[:20]} if all_errors else {}),
             }
             progress.current_item = ""
@@ -3514,6 +4092,10 @@ def start_delete_job(
                 total_deleted += res.assets_deleted
                 total_trashed += res.files_trashed
                 total_failed += res.failed_assets
+                if not batch_physical and res.assets_deleted:
+                    untrashed_assets += res.assets_deleted
+                    untrashed_relpaths.extend(res.untrashed_relpaths)
+                    untrashed_sidecars.extend(res.untrashed_sidecars)
                 all_errors.extend(res.errors)
 
                 # Return failed or cancelled surviving assets back to the staging queue.
@@ -3568,6 +4150,208 @@ def start_delete_job(
     return JSONResponse({"status": "started"})
 
 
+@router.post("/api/jobs/delete/trash-last")
+def trash_last_deleted_files(request: Request) -> JSONResponse:
+    """Move files from the most recent DB-only deletion run to Recycle Bin / Trash."""
+    _require_db(request)
+    photos_root = _require_photos_root(request)
+    jobs = _get_jobs(request.app)
+    lock, pending, inflight = _get_delete_runner_state(request.app)
+
+    with lock:
+        existing = jobs.get("delete")
+        if existing is not None and existing.running:
+            raise HTTPException(
+                status_code=409,
+                detail="A deletion job is already running.",
+            )
+        pending_disk = getattr(request.app.state, "delete_pending_disk", None)
+        if not pending_disk or not pending_disk.get("relpaths"):
+            raise HTTPException(
+                status_code=400,
+                detail="No recently deleted database-only photos available to remove from disk.",
+            )
+        relpaths = list(pending_disk["relpaths"])
+        sidecars = list(pending_disk.get("sidecars", []))
+        asset_count = int(pending_disk.get("asset_count", len(relpaths)))
+        request.app.state.delete_pending_disk = None
+        progress = JobProgress(
+            job_type="delete",
+            running=True,
+            message=f"Moving files for {asset_count} photo(s) to Recycle Bin / Trash…",
+        )
+        jobs["delete"] = progress
+
+    trash_fn = getattr(request.app.state, "delete_trash_fn", None)
+
+    def _worker() -> None:
+        from takeout_rater.api.search import invalidate_search_indexes
+        from takeout_rater.indexing.prune import delete_assets, trash_relpaths
+
+        worker_conn = _open_worker_conn(request.app)
+        thumbs_dir = _configured_thumbs_dir(request.app)
+        try:
+            progress.processed = 0
+            progress.total = len(relpaths) + len(sidecars)
+            progress.phase_started_at = time.time()
+
+            def _cb(done_n: int, tot: int, relpath: str) -> None:
+                progress.processed = done_n
+                progress.total = tot
+                progress.current_item = relpath
+                progress.message = (
+                    f"Moving files to Recycle Bin / Trash… {done_n}\u202f/\u202f{tot}"
+                )
+
+            res = trash_relpaths(
+                worker_conn,
+                relpaths,
+                sidecars,
+                photos_root=photos_root,
+                trash_fn=trash_fn,
+                on_progress=_cb,
+                cancel_check=progress.cancel_event.is_set,
+            )
+
+            total_deleted = 0
+            total_trashed = res.files_trashed
+            total_failed = res.failed_files
+            all_errors = list(res.errors)
+            untrashed_relpaths = list(res.remaining_relpaths)
+            untrashed_sidecars = list(res.remaining_sidecars)
+            untrashed_assets = len(untrashed_relpaths)
+
+            # Drain any normal deletion batches queued while disk trashing was running.
+            extra_batches = 0
+            while True:
+                requeue_on_cancel: list[int] = []
+                next_batch: tuple[list[int], bool] | None = None
+                with lock:
+                    if progress.cancel_event.is_set():
+                        while pending:
+                            rem_ids, _ = pending.popleft()
+                            requeue_on_cancel.extend(rem_ids)
+                            inflight.difference_update(rem_ids)
+                    elif pending:
+                        next_batch = pending.popleft()
+                        progress.diagnostics = {
+                            **progress.diagnostics,
+                            "waiting_batches": len(pending),
+                            "waiting_assets": sum(len(b[0]) for b in pending),
+                        }
+                    if next_batch is None:
+                        parts: list[str] = []
+                        if total_deleted:
+                            parts.append(f"Deleted {total_deleted} photo(s) from database")
+                        if total_trashed or not total_deleted:
+                            parts.append(
+                                f"Moved {total_trashed} file(s) to Recycle Bin / Trash"
+                                if not parts
+                                else f"moved {total_trashed} file(s) to Recycle Bin / Trash"
+                            )
+                        if total_failed:
+                            parts.append(f"{total_failed} failed")
+                        prefix = (
+                            "Deletion cancelled"
+                            if (res.cancelled or progress.cancel_event.is_set())
+                            else "Deletion complete"
+                        )
+                        progress.message = f"{prefix} — {'; '.join(parts)}."
+                        can_retry_disk = bool(untrashed_relpaths)
+                        if can_retry_disk:
+                            request.app.state.delete_pending_disk = {
+                                "relpaths": list(dict.fromkeys(untrashed_relpaths)),
+                                "sidecars": list(dict.fromkeys(untrashed_sidecars)),
+                                "asset_count": untrashed_assets,
+                            }
+                        else:
+                            request.app.state.delete_pending_disk = None
+                        progress.diagnostics = {
+                            "assets_deleted": total_deleted,
+                            "files_trashed": total_trashed,
+                            "failed_assets": total_failed,
+                            "batches_run": extra_batches,
+                            "waiting_batches": 0,
+                            "waiting_assets": 0,
+                            "can_delete_from_disk": can_retry_disk,
+                            "untrashed_assets": untrashed_assets if can_retry_disk else 0,
+                            **({"errors": all_errors[:20]} if all_errors else {}),
+                        }
+                        progress.current_item = ""
+                        progress.running = False
+                        progress.done = True
+                if requeue_on_cancel:
+                    _requeue_surviving_assets(worker_conn, requeue_on_cancel)
+                if next_batch is None:
+                    break
+
+                batch_ids, batch_physical = next_batch
+                extra_batches += 1
+                action_verb = "Trashing & deleting" if batch_physical else "Deleting from database"
+                progress.processed = 0
+                progress.total = len(batch_ids)
+                progress.phase_started_at = time.time()
+
+                def _bcb(
+                    done_n: int,
+                    tot: int,
+                    rp: str,
+                    verb: str = action_verb,
+                ) -> None:
+                    progress.processed = done_n
+                    progress.total = tot
+                    progress.current_item = rp
+                    progress.message = f"{verb}… {done_n}\u202f/\u202f{tot}"
+
+                bres = delete_assets(
+                    worker_conn,
+                    batch_ids,
+                    thumbs_dir,
+                    photos_root=photos_root,
+                    physical=batch_physical,
+                    trash_fn=trash_fn,
+                    on_progress=_bcb,
+                    cancel_check=progress.cancel_event.is_set,
+                )
+                total_deleted += bres.assets_deleted
+                total_trashed += bres.files_trashed
+                total_failed += bres.failed_assets
+                all_errors.extend(bres.errors)
+                if not batch_physical and bres.assets_deleted:
+                    untrashed_assets += bres.assets_deleted
+                    untrashed_relpaths.extend(bres.untrashed_relpaths)
+                    untrashed_sidecars.extend(bres.untrashed_sidecars)
+                if bres.failed_assets or bres.cancelled:
+                    _requeue_surviving_assets(worker_conn, batch_ids)
+                with lock:
+                    inflight.difference_update(batch_ids)
+        except Exception as exc:  # noqa: BLE001
+            _log.exception("Disk deletion job failed")
+            with lock:
+                request.app.state.delete_pending_disk = {
+                    "relpaths": relpaths,
+                    "sidecars": sidecars,
+                    "asset_count": asset_count,
+                }
+                while pending:
+                    rem_ids, _ = pending.popleft()
+                    with contextlib.suppress(Exception):
+                        _requeue_surviving_assets(worker_conn, rem_ids)
+                    inflight.difference_update(rem_ids)
+                progress.error = str(exc)
+                progress.message = f"Error: {exc}"
+                progress.current_item = ""
+                progress.running = False
+                progress.done = True
+        finally:
+            worker_conn.close()
+            _invalidate_clip_caches(request.app.state)
+            invalidate_search_indexes(request.app.state)
+
+    threading.Thread(target=_worker, daemon=True, name="takeout-rater-delete-disk").start()
+    return JSONResponse({"status": "started"})
+
+
 @router.post("/api/jobs/delete/cancel")
 def cancel_delete_job(request: Request) -> JSONResponse:
     """Request cancellation of a running deletion job."""
@@ -3582,11 +4366,14 @@ def cancel_delete_job(request: Request) -> JSONResponse:
 def dismiss_delete_job(request: Request) -> JSONResponse:
     """Dismiss the completed deletion job summary banner and re-open the queue."""
     jobs = _get_jobs(request.app)
-    p = jobs.get("delete")
-    if p is not None and p.running:
-        raise HTTPException(
-            status_code=409,
-            detail="Cannot dismiss while the deletion job is still running.",
-        )
-    jobs.pop("delete", None)
+    lock, _pending, _inflight = _get_delete_runner_state(request.app)
+    with lock:
+        p = jobs.get("delete")
+        if p is not None and p.running:
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot dismiss while the deletion job is still running.",
+            )
+        jobs.pop("delete", None)
+        request.app.state.delete_pending_disk = None
     return JSONResponse({"status": "dismissed"})

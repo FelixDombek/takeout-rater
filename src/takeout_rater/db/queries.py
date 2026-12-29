@@ -390,9 +390,8 @@ class FileFilter:
         return " AND ".join(conds) or "1 = 1", params
 
 
-#: Wall-clock seconds one query may spend with a filename regex.  Ordinary
-#: expressions need well under one second for 200k photos.
-NAME_REGEX_TIMEOUT = 5.0
+#: Wall-clock seconds one query may spend evaluating a filename regex.
+NAME_REGEX_TIMEOUT = 60.0
 
 #: Expressions that ran into the timeout; not tried again until a restart.
 _slow_name_regexes: set[str] = set()
@@ -412,11 +411,15 @@ def _filename_matcher(pattern: str) -> Callable[[str], bool]:
     with :class:`sqlite3.OperationalError`.
     """
     compiled = regex.compile(pattern, regex.IGNORECASE)
-    deadline = time.monotonic() + NAME_REGEX_TIMEOUT
+    deadline: float | None = None
 
     def matches(filename: str) -> bool:
+        nonlocal deadline
+        now = time.monotonic()
+        if deadline is None:
+            deadline = now + NAME_REGEX_TIMEOUT
         try:
-            remaining = deadline - time.monotonic()
+            remaining = deadline - now
             if remaining <= 0:
                 raise TimeoutError
             return compiled.search(filename, timeout=remaining, concurrent=True) is not None
@@ -1174,13 +1177,49 @@ def list_available_score_metrics_with_variants(
 ) -> set[tuple[str, str, str]]:
     """Return the set of (scorer_id, variant_id, metric_key) triples with scored results.
 
+    Uses a 3-level B-tree skip-scan over ``idx_asset_scores_metric_value``
+    ``(scorer_id, variant_id, metric_key, value, asset_id)`` so libraries with
+    millions of score rows resolve in ~1 ms instead of scanning the entire index.
+
     Returns:
         A set of ``(scorer_id, variant_id, metric_key)`` tuples.
     """
-    rows = conn.execute(
-        "SELECT DISTINCT scorer_id, variant_id, metric_key FROM asset_scores"
-    ).fetchall()
-    return {(row[0], row[1], row[2]) for row in rows}
+    triples: set[tuple[str, str, str]] = set()
+    row_s = conn.execute("SELECT scorer_id FROM asset_scores ORDER BY scorer_id LIMIT 1").fetchone()
+    while row_s is not None:
+        s = str(row_s[0])
+        row_v = conn.execute(
+            "SELECT variant_id FROM asset_scores WHERE scorer_id = ? ORDER BY variant_id LIMIT 1",
+            (s,),
+        ).fetchone()
+        while row_v is not None:
+            v = str(row_v[0])
+            row_m = conn.execute(
+                "SELECT metric_key FROM asset_scores"
+                " WHERE scorer_id = ? AND variant_id = ?"
+                " ORDER BY metric_key LIMIT 1",
+                (s, v),
+            ).fetchone()
+            while row_m is not None:
+                m = str(row_m[0])
+                triples.add((s, v, m))
+                row_m = conn.execute(
+                    "SELECT metric_key FROM asset_scores"
+                    " WHERE scorer_id = ? AND variant_id = ? AND metric_key > ?"
+                    " ORDER BY metric_key LIMIT 1",
+                    (s, v, m),
+                ).fetchone()
+            row_v = conn.execute(
+                "SELECT variant_id FROM asset_scores"
+                " WHERE scorer_id = ? AND variant_id > ?"
+                " ORDER BY variant_id LIMIT 1",
+                (s, v),
+            ).fetchone()
+        row_s = conn.execute(
+            "SELECT scorer_id FROM asset_scores WHERE scorer_id > ? ORDER BY scorer_id LIMIT 1",
+            (s,),
+        ).fetchone()
+    return triples
 
 
 def list_assets_by_score(
@@ -2139,6 +2178,71 @@ def list_asset_ids_without_score(
             (scorer_id, variant_id, metric_key),
         ).fetchall()
     return [row[0] for row in rows]
+
+
+def count_unscored_assets(
+    conn: sqlite3.Connection,
+    scorer_id: str,
+    variant_id: str,
+    metric_key: str,
+    scorer_version: str | None = None,
+    *,
+    total_assets: int | None = None,
+) -> int:
+    """Return the number of assets lacking a current-version score for this variant."""
+    if total_assets is None:
+        row_t = conn.execute("SELECT COUNT(*) FROM assets").fetchone()
+        total_assets = int(row_t[0]) if row_t is not None and row_t[0] is not None else 0
+    if total_assets <= 0:
+        return 0
+    if scorer_version is not None:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM asset_scores"
+            " WHERE scorer_id = ? AND variant_id = ? AND metric_key = ?"
+            "   AND scorer_version = ?",
+            (scorer_id, variant_id, metric_key, scorer_version),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM asset_scores"
+            " WHERE scorer_id = ? AND variant_id = ? AND metric_key = ?",
+            (scorer_id, variant_id, metric_key),
+        ).fetchone()
+    scored = int(row[0]) if row is not None and row[0] is not None else 0
+    return max(0, total_assets - scored)
+
+
+def has_unscored_assets(
+    conn: sqlite3.Connection,
+    scorer_id: str,
+    variant_id: str,
+    metric_key: str,
+    scorer_version: str | None = None,
+) -> bool:
+    """Return ``True`` if at least one asset lacks a current-version score."""
+    if scorer_version is not None:
+        row = conn.execute(
+            "SELECT 1 FROM assets a"
+            " WHERE NOT EXISTS ("
+            "   SELECT 1 FROM asset_scores s"
+            "   WHERE s.asset_id = a.id AND s.scorer_id = ? AND s.variant_id = ?"
+            "     AND s.metric_key = ? AND s.scorer_version = ?"
+            " )"
+            " LIMIT 1",
+            (scorer_id, variant_id, metric_key, scorer_version),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT 1 FROM assets a"
+            " WHERE NOT EXISTS ("
+            "   SELECT 1 FROM asset_scores s"
+            "   WHERE s.asset_id = a.id AND s.scorer_id = ? AND s.variant_id = ?"
+            "     AND s.metric_key = ?"
+            " )"
+            " LIMIT 1",
+            (scorer_id, variant_id, metric_key),
+        ).fetchone()
+    return row is not None
 
 
 # ---------------------------------------------------------------------------
@@ -4413,6 +4517,129 @@ def search_metadata_text(
             "SELECT m.asset_id, 0.0, m.search_text"
             + from_where
             + " ORDER BY m.asset_id LIMIT ? OFFSET ?",
+            [*like_args, limit, offset],
+        ).fetchall()
+
+    results = [
+        {"asset_id": int(r[0]), "rank": float(r[1]), "snippet": _highlight(r[2] or "", terms)}
+        for r in rows
+    ]
+    return results, int(total)
+
+
+# ---------------------------------------------------------------------------
+# Auto-generated image captions (Florence-2) + FTS5 search
+# ---------------------------------------------------------------------------
+
+
+def upsert_asset_captions(
+    conn: sqlite3.Connection,
+    rows: list[tuple[int, str, str, str]],
+    *,
+    commit: bool = True,
+) -> None:
+    """Batch-upsert ``asset_captions`` rows ``(asset_id, caption, task, model_id)``.
+
+    Uses ``INSERT ... ON CONFLICT DO UPDATE`` (not ``INSERT OR REPLACE``) so
+    the FTS5 update triggers fire reliably.
+    """
+    if not rows:
+        return
+    now = int(time.time())
+    conn.executemany(
+        "INSERT INTO asset_captions"
+        " (asset_id, caption, caption_folded, task, model_id, computed_at)"
+        " VALUES (?, ?, ?, ?, ?, ?)"
+        " ON CONFLICT(asset_id) DO UPDATE SET"
+        "  caption = excluded.caption,"
+        "  caption_folded = excluded.caption_folded,"
+        "  task = excluded.task,"
+        "  model_id = excluded.model_id,"
+        "  computed_at = excluded.computed_at",
+        [
+            (int(aid), caption, search_key(caption), task, model_id, now)
+            for aid, caption, task, model_id in rows
+        ],
+    )
+    if commit:
+        conn.commit()
+
+
+def get_asset_caption(conn: sqlite3.Connection, asset_id: int) -> dict[str, Any] | None:
+    """Return the stored ``asset_captions`` row for *asset_id*, or ``None``."""
+    row = conn.execute(
+        "SELECT asset_id, caption, task, model_id, computed_at"
+        " FROM asset_captions WHERE asset_id = ?",
+        (int(asset_id),),
+    ).fetchone()
+    if row is None:
+        return None
+    keys = ("asset_id", "caption", "task", "model_id", "computed_at")
+    return dict(zip(keys, tuple(row), strict=True))
+
+
+def list_asset_ids_without_caption(conn: sqlite3.Connection) -> list[int]:
+    """Return asset IDs (in ascending order) that do not yet have a caption row."""
+    rows = conn.execute(
+        "SELECT a.id FROM assets a"
+        " LEFT JOIN asset_captions c ON c.asset_id = a.id"
+        " WHERE c.asset_id IS NULL"
+        " ORDER BY a.id"
+    ).fetchall()
+    return [int(r[0]) for r in rows]
+
+
+def get_caption_stats(conn: sqlite3.Connection) -> dict[str, int]:
+    """Return caption coverage counts: ``total_assets``, ``captioned``, ``with_caption``."""
+    total = int(conn.execute("SELECT COUNT(*) FROM assets").fetchone()[0])
+    captioned, with_caption = conn.execute(
+        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN caption != '' THEN 1 ELSE 0 END), 0)"
+        " FROM asset_captions"
+    ).fetchone()
+    return {
+        "total_assets": total,
+        "captioned": int(captioned),
+        "with_caption": int(with_caption),
+    }
+
+
+def search_captions_text(
+    conn: sqlite3.Connection,
+    user_query: str,
+    *,
+    limit: int = 50,
+    offset: int = 0,
+) -> tuple[list[dict[str, Any]], int]:
+    """Substring search over stored auto-generated captions, ranked by BM25."""
+    terms = parse_ocr_query(user_query)
+    if not terms:
+        return [], 0
+    match = build_ocr_fts_query([search_key(t) for t in terms])
+    short_terms = [t for t in terms if len(search_key(t)) < _FTS_MIN_TERM_CHARS]
+    like_sql = "".join(" AND c.caption_folded LIKE ? ESCAPE '\\'" for _ in short_terms)
+    like_args = [_like_pattern(search_key(t)) for t in short_terms]
+
+    if match:
+        from_where = (
+            " FROM asset_captions_fts"
+            " JOIN asset_captions c ON c.asset_id = asset_captions_fts.rowid"
+            " WHERE asset_captions_fts MATCH ?" + like_sql
+        )
+        args: list[Any] = [match, *like_args]
+        total = conn.execute("SELECT COUNT(*)" + from_where, args).fetchone()[0]
+        rows = conn.execute(
+            "SELECT c.asset_id, bm25(asset_captions_fts), c.caption"
+            + from_where
+            + " ORDER BY bm25(asset_captions_fts), c.asset_id LIMIT ? OFFSET ?",
+            [*args, limit, offset],
+        ).fetchall()
+    else:
+        from_where = " FROM asset_captions c WHERE c.caption_folded != ''" + like_sql
+        total = conn.execute("SELECT COUNT(*)" + from_where, like_args).fetchone()[0]
+        rows = conn.execute(
+            "SELECT c.asset_id, 0.0, c.caption"
+            + from_where
+            + " ORDER BY c.asset_id LIMIT ? OFFSET ?",
             [*like_args, limit, offset],
         ).fetchall()
 

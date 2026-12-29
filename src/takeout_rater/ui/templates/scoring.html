@@ -179,6 +179,7 @@
   }
   .scorer-options label { font-size: 0.8rem; color: #555; }
   /* .job-status and .job-current-item are defined in jobs-shared.css */
+  .job-status.warn { color: #92400e; }
 
   .btn-cancel {
     background: #fef2f2;
@@ -785,6 +786,9 @@
     }
 
     // Update each scorer card
+    var scorerStatuses = (diag && typeof diag.scorer_statuses === 'object' && diag.scorer_statuses)
+      ? diag.scorer_statuses
+      : {};
     scorers.forEach(function (s) {
       var isThisScorer = running && activeSids.indexOf(s.id) !== -1;
       var btn = document.getElementById('btn-' + s.id);
@@ -836,7 +840,7 @@
           statusMsg = cancelled
             ? 'Cancelling\u2026'
             : (cpuTot > 0
-                ? cpuLabel + '\u2026 ' + cpuDone + '\u202f/\u202f' + cpuTot
+                ? cpuLabel + '\u2026 ' + cpuDone.toLocaleString() + '\u202f/\u202f' + cpuTot.toLocaleString()
                 : cpuLabel + '\u2026');
         } else {
           statusMsg = cancelled
@@ -850,20 +854,21 @@
           pb.style.width = (cardPct !== null ? Math.min(100, cardPct) : 0) + '%';
         }
         if (ciEl) ciEl.textContent = isCpuBg ? '' : (data.current_item || '');
-      } else if (running) {
-        // A scorer that finished earlier in a multi-pass run: clear its stale running bar.
-        if (pbWrap && pbWrap.classList.contains('visible')) {
+      } else {
+        var cardOutcome = scorerStatuses[s.id];
+        if (cardOutcome && statusEl) {
+          statusEl.textContent = cardOutcome.text || '';
+          statusEl.className = 'job-status ' + (cardOutcome.kind || 'ok');
+          if (pbWrap && pbWrap.classList.contains('visible')) {
+            if (pb) pb.style.width = '100%';
+            pbWrap.className = 'progress-bar-wrap';
+          }
+        } else if (running && pbWrap && pbWrap.classList.contains('visible')) {
           if (pb) pb.style.width = '100%';
           if (statusEl) { statusEl.textContent = '\u2713 Done'; statusEl.className = 'job-status ok'; }
           pbWrap.className = 'progress-bar-wrap';
         }
         if (ciEl) ciEl.textContent = '';
-      } else {
-        // Job finished — update the card that was active last
-        if (ciEl) ciEl.textContent = '';
-        if (pbWrap) {
-          // Leave final bar visible briefly; will be cleared by the card's own status
-        }
       }
     });
 
@@ -998,6 +1003,13 @@
     var statusArea = document.getElementById('global-status');
     if (statusArea) statusArea.style.display = 'none';
 
+    // Clear previous per-card statuses for the scorer(s) about to run
+    var targetIds = body.scorer_id ? [body.scorer_id] : scorers.map(function (s) { return s.id; });
+    targetIds.forEach(function (sid) {
+      var el = document.getElementById('status-' + sid);
+      if (el) { el.textContent = ''; el.className = 'job-status'; }
+    });
+
     // Reset per-scorer job stats so ETA starts fresh
     delete _jobStats.score;
 
@@ -1016,6 +1028,7 @@
       })
       .then(function () {
         pollStatus();
+        setTimeout(pollStatus, 250);
       })
       .catch(function (err) {
         showError(err.message);

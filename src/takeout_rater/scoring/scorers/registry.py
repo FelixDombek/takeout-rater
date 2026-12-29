@@ -19,10 +19,13 @@ from takeout_rater.scoring.scorers.brisque import BRISQUEScorer
 from takeout_rater.scoring.scorers.cafe_style import CafeStyleScorer
 from takeout_rater.scoring.scorers.clip_iqa import CLIPIQAScorer
 from takeout_rater.scoring.scorers.face_quality import FaceQualityScorer
+from takeout_rater.scoring.scorers.hpsv2 import HPSv2Scorer
+from takeout_rater.scoring.scorers.imagereward import ImageRewardScorer
 from takeout_rater.scoring.scorers.laion import AestheticScorer
 from takeout_rater.scoring.scorers.nima import NIMAScorer
 from takeout_rater.scoring.scorers.nsfw import NSFWScorer
 from takeout_rater.scoring.scorers.personal_taste import PersonalTasteScorer
+from takeout_rater.scoring.scorers.pickscore import PickScoreScorer
 from takeout_rater.scoring.scorers.pyiqa_adapter import PyIQAScorer
 from takeout_rater.scoring.scorers.semantic_outlier import SemanticOutlierScorer
 from takeout_rater.scoring.scorers.simple import SimpleScorer
@@ -38,6 +41,9 @@ _SCORER_CLASSES: list[type[BaseScorer]] = [
     PyIQAScorer,
     CafeStyleScorer,
     FaceQualityScorer,
+    PickScoreScorer,
+    HPSv2Scorer,
+    ImageRewardScorer,
     SemanticOutlierScorer,
     PersonalTasteScorer,
 ]

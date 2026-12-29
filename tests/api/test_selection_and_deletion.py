@@ -669,3 +669,81 @@ def test_user_favorite_override_survives_reindex_with_sidecar(tmp_path: Path) ->
     assert after[ids["fav_me.jpg"]] == 1
     assert after[ids["unfav_me.jpg"]] == 0
     conn.close()
+
+
+def test_also_delete_from_disk_after_db_only_deletion(tmp_path: Path) -> None:
+    photos = tmp_path / "photos"
+    album = photos / "AlbumA"
+    _write_photo(album / "img0.jpg", 10)
+    _write_photo(album / "img1.jpg", 20)
+    _write_photo(album / "img2.jpg", 30)
+    (album / "img0.jpg.supplemental-metadata.json").write_text(
+        '{"title": "img0.jpg"}', encoding="utf-8"
+    )
+
+    db_root = tmp_path / "state"
+    conn = open_library_db(db_root)
+    run_index(photos, conn, db_root=db_root)
+    ids = _ids_by_name(conn)
+
+    app = create_app(photos, conn, db_root=db_root)
+    trashed: list[str] = []
+
+    def fake_trash(path_str: str) -> None:
+        trashed.append(Path(path_str).name)
+        Path(path_str).unlink()
+
+    app.state.delete_trash_fn = fake_trash
+    client = TestClient(app)
+
+    # Banner includes the follow-up disk-delete button.
+    r_jobs = client.get("/jobs")
+    assert r_jobs.status_code == 200
+    assert 'id="btn-delete-from-disk"' in r_jobs.text
+
+    # Before any DB-only deletion, trash-last returns 400.
+    assert client.post("/api/jobs/delete/trash-last").status_code == 400
+
+    # 1) DB-only deletion of img0.jpg + img1.jpg.
+    client.post(
+        "/api/deletion-candidates",
+        json={"asset_ids": [ids["img0.jpg"], ids["img1.jpg"]]},
+    )
+    r1 = client.post("/api/jobs/delete/start", json={"physical": False})
+    assert r1.status_code == 200
+    st1 = _wait_for_job(client, "delete")
+    assert st1["done"] is True
+    assert st1["error"] is None
+    assert st1["diagnostics"]["can_delete_from_disk"] is True
+    assert st1["diagnostics"]["untrashed_assets"] == 2
+    assert (album / "img0.jpg").exists()
+    assert (album / "img1.jpg").exists()
+    assert (album / "img0.jpg.supplemental-metadata.json").exists()
+    assert trashed == []
+
+    # 2) Trigger follow-up "Also delete from disk".
+    r_disk = client.post("/api/jobs/delete/trash-last")
+    assert r_disk.status_code == 200
+    st_disk = _wait_for_job(client, "delete")
+    assert st_disk["done"] is True
+    assert st_disk["error"] is None
+    assert "Recycle Bin / Trash" in st_disk["message"]
+    assert st_disk["diagnostics"]["can_delete_from_disk"] is False
+    assert set(trashed) == {"img0.jpg", "img1.jpg", "img0.jpg.supplemental-metadata.json"}
+    assert not (album / "img0.jpg").exists()
+    assert not (album / "img1.jpg").exists()
+    assert not (album / "img0.jpg.supplemental-metadata.json").exists()
+    assert (album / "img2.jpg").exists()
+
+    # Clicking again is rejected since nothing remains pending on disk.
+    assert client.post("/api/jobs/delete/trash-last").status_code == 400
+
+    # 3) DB-only deletion followed by banner dismiss clears the pending disk list.
+    client.post("/api/deletion-candidates", json={"asset_ids": [ids["img2.jpg"]]})
+    assert client.post("/api/jobs/delete/start", json={"physical": False}).status_code == 200
+    st2 = _wait_for_job(client, "delete")
+    assert st2["diagnostics"]["can_delete_from_disk"] is True
+    assert client.post("/api/jobs/delete/dismiss").status_code == 200
+    assert client.post("/api/jobs/delete/trash-last").status_code == 400
+    assert (album / "img2.jpg").exists()
+    conn.close()

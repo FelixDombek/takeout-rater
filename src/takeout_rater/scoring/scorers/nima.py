@@ -236,15 +236,10 @@ class NIMAScorer(BaseScorer):
 
     @classmethod
     def is_available(cls) -> bool:
-        """Return ``True`` when required dependencies are importable."""
-        try:
-            import PIL  # noqa: F401
-            import pyiqa  # noqa: F401
-            import torch  # noqa: F401
+        """Return ``True`` when required dependencies are installed."""
+        from takeout_rater.scoring.scorers.base import modules_available
 
-            return True
-        except ImportError:
-            return False
+        return modules_available("PIL", "pyiqa", "torch")
 
     # ------------------------------------------------------------------
     # Lazy model loading

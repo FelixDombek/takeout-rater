@@ -131,6 +131,29 @@ class PersonalTasteScorer(LibraryScorer):
             return "SELECT asset_id FROM clip_embeddings", ()
         return "SELECT asset_id FROM image_embeddings WHERE model_key = ?", (self.model_key,)
 
+    def check_applicable(self, conn: sqlite3.Connection) -> str | None:
+        from takeout_rater.clustering.taste import MIN_POSITIVES
+
+        source_sql, params = self._embedding_source()
+        row = conn.execute(
+            f"SELECT COUNT(*), SUM(CASE WHEN a.favorited = 1 THEN 1 ELSE 0 END)"
+            f" FROM ({source_sql}) e JOIN assets a ON a.id = e.asset_id",
+            params,
+        ).fetchone()
+        total = int(row[0] or 0) if row else 0
+        n_pos = int(row[1] or 0) if row else 0
+        if total == 0:
+            return None
+        if n_pos < MIN_POSITIVES:
+            return (
+                f"Personal taste needs at least {MIN_POSITIVES} favourite photos with "
+                f"embeddings; found {n_pos}. Mark favourites in Google Photos before "
+                "exporting your Takeout, then re-index."
+            )
+        if total - n_pos == 0:
+            return "Personal taste needs some photos that are not favourites."
+        return None
+
     def pending_count(self, conn: sqlite3.Connection, *, scorer_version: str) -> int:
         source_sql, params = self._embedding_source()
         row = conn.execute(

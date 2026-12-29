@@ -209,16 +209,10 @@ class AestheticScorer(BaseScorer):
 
     @classmethod
     def is_available(cls) -> bool:
-        """Return ``True`` when required runtime dependencies are importable."""
-        try:
-            import huggingface_hub  # noqa: F401
-            import open_clip  # noqa: F401
-            import PIL  # noqa: F401
-            import torch  # noqa: F401
+        """Return ``True`` when required runtime dependencies are installed."""
+        from takeout_rater.scoring.scorers.base import modules_available
 
-            return True
-        except ImportError:
-            return False
+        return modules_available("huggingface_hub", "open_clip", "PIL", "torch")
 
     # ------------------------------------------------------------------
     # Lazy model loading

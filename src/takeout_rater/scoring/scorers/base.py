@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import queue
 import threading
 from abc import ABC, abstractmethod
@@ -148,6 +149,19 @@ class ScorerSpec:
         return tuple(metrics)
 
 
+def modules_available(*module_names: str) -> bool:
+    """Return ``True`` when every top-level module in *module_names* is installed.
+
+    Uses :func:`importlib.util.find_spec` so availability checks complete in
+    <1 ms without importing heavy ML frameworks (``torch``, ``transformers``,
+    ``open_clip``, ``pyiqa``) when listing scorers on ``/scoring``.
+    """
+    try:
+        return all(importlib.util.find_spec(name) is not None for name in module_names)
+    except (ImportError, ValueError):
+        return False
+
+
 def group_indices_by_shape(tensors: list[Any]) -> list[list[int]]:
     """Group positions of non-``None`` tensors that share the same ``shape``.
 
@@ -286,6 +300,12 @@ class BaseScorer(ABC):
     #: to :meth:`score_batch` on the thumbnail for the rest.
     consumes_clip_embeddings: bool = False
 
+    #: ``True`` for prompt-conditioned AI quality scorers (e.g. PickScore,
+    #: HPS v2.1, ImageReward).  The pipeline resolves each asset's prompt from
+    #: embedded PNGInfo/EXIF metadata or Florence-2 captions and calls
+    #: :meth:`score_batch_with_prompts`, skipping assets that have neither.
+    requires_prompt: bool = False
+
     #: ``False`` for scorers that decode images with something other than
     #: :func:`takeout_rater.scoring.shared_decode.open_rgb` (e.g. OpenCV), so
     #: a shared pass does not decode thumbnails on their behalf.
@@ -398,6 +418,19 @@ class BaseScorer(ABC):
         """
         raise NotImplementedError
 
+    def score_batch_with_prompts(
+        self,
+        image_paths: list[Path],
+        prompts: list[str],
+        *,
+        variant_id: str | None = None,
+    ) -> list[dict[str, float]]:
+        """Score a batch of ``(image_path, prompt)`` pairs.
+
+        Only called when :attr:`requires_prompt` is ``True``.
+        """
+        raise NotImplementedError
+
     def score_one(
         self,
         image_path: Path,
@@ -436,6 +469,10 @@ class LibraryScorer(BaseScorer):
         raise NotImplementedError(
             f"{type(self).__name__} scores the whole library; use score_library()"
         )
+
+    def check_applicable(self, conn: Any) -> str | None:
+        """Return a human-readable skip reason if this scorer cannot run, else ``None``."""
+        return None
 
     @abstractmethod
     def pending_count(self, conn: Any, *, scorer_version: str) -> int:

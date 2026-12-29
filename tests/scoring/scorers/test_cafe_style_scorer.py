@@ -85,16 +85,16 @@ def test_is_available_returns_bool() -> None:
 
 
 def test_is_available_false_when_transformers_missing() -> None:
-    import builtins
+    import importlib.util
 
-    real_import = builtins.__import__
+    real_find_spec = importlib.util.find_spec
 
-    def _mock_import(name: str, *args: Any, **kwargs: Any) -> Any:
+    def _mock_find_spec(name: str, *args: Any, **kwargs: Any) -> Any:
         if name == "transformers":
-            raise ImportError("mocked missing transformers")
-        return real_import(name, *args, **kwargs)
+            return None
+        return real_find_spec(name, *args, **kwargs)
 
-    with patch("builtins.__import__", side_effect=_mock_import):
+    with patch("importlib.util.find_spec", side_effect=_mock_find_spec):
         assert CafeStyleScorer.is_available() is False
 
 

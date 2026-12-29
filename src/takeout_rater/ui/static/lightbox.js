@@ -210,7 +210,7 @@ window.SharedLightbox = (function () {
 
     document.addEventListener('keydown', function (e) {
       if (lightbox.style.display !== 'flex') return;
-      if (e.key === 'Escape')     { e.preventDefault(); lbClose(); }
+      if (e.key === 'Escape')     { e.preventDefault(); e.stopImmediatePropagation(); lbClose(); }
       if (e.key === 'ArrowLeft')  { e.preventDefault(); lbPrev(); }
       if (e.key === 'ArrowRight') { e.preventDefault(); lbNext(); }
     });

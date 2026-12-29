@@ -179,8 +179,8 @@
   <h1>🔎 Search</h1>
   <p class="subtitle">
     Search your photos by describing what you're looking for (SigLIP 2 / CLIP),
-    by words written inside them (OCR), or by stored metadata (EXIF, PNGInfo,
-    and Takeout sidecar JSON).
+    by words written inside them (OCR), by auto-generated captions (Florence-2),
+    or by stored metadata (EXIF, PNGInfo, and Takeout sidecar JSON).
   </p>
 
   <div class="search-mode-row">
@@ -191,6 +191,9 @@
       <button class="seg-tab{% if mode == 'text' %} active{% endif %}" role="tab"
               aria-selected="{{ 'true' if mode == 'text' else 'false' }}"
               data-search-mode="text" id="search-mode-text">Text in photo (OCR)</button>
+      <button class="seg-tab{% if mode == 'captions' %} active{% endif %}" role="tab"
+              aria-selected="{{ 'true' if mode == 'captions' else 'false' }}"
+              data-search-mode="captions" id="search-mode-captions">Captions</button>
       <button class="seg-tab{% if mode == 'metadata' %} active{% endif %}" role="tab"
               aria-selected="{{ 'true' if mode == 'metadata' else 'false' }}"
               data-search-mode="metadata" id="search-mode-metadata">Metadata</button>
@@ -233,6 +236,48 @@
     </div>
   </details>
 
+  <details class="ocr-panel" id="caption-panel"{% if mode != 'captions' %} style="display:none"{% endif %}>
+    <summary>Auto-Captioning (Florence-2) <span class="ocr-coverage" id="caption-coverage"></span></summary>
+    <div class="job-card" id="card-caption">
+      <div class="job-card-header">
+        <h2>Generate Photo Captions</h2>
+        <span class="badge-running" id="badge-caption" style="display:none;">Running…</span>
+        <button class="btn" id="btn-cancel-caption" style="display:none;" onclick="cancelCaptionJob()">Cancel</button>
+        <button class="btn btn-primary btn-run" id="btn-caption" onclick="startCaptionJob()">Run Captioning</button>
+      </div>
+      <p class="desc">
+        Generates factual descriptions for photos using <strong>Florence-2</strong> (native PyTorch /
+        Transformers). Captions are indexed for full-text search, shown in the detail view, and used
+        automatically as fallback prompts for prompt-conditioned AI quality scorers when an image has
+        no embedded PNGInfo/EXIF prompt.
+      </p>
+      <div class="job-options">
+        <label for="caption-model">Model:</label>
+        <select id="caption-model">
+          <option value="florence-community/Florence-2-base">Florence-2 Base (0.23B, fast · ~1.5 GB VRAM)</option>
+          <option value="florence-community/Florence-2-large">Florence-2 Large (0.77B, richer · ~3.5 GB VRAM)</option>
+        </select>
+        <label for="caption-task">Style:</label>
+        <select id="caption-task">
+          <option value="&lt;CAPTION&gt;">Concise caption (recommended for AI scoring)</option>
+          <option value="&lt;DETAILED_CAPTION&gt;">Detailed caption</option>
+        </select>
+        <label for="caption-batch-size">Batch:</label>
+        <input type="number" id="caption-batch-size" value="8" min="1" max="64" style="width:64px;">
+        <label for="caption-accelerator">Backend:</label>
+        <select id="caption-accelerator">
+          <option value="gpu">CUDA (falls back to CPU)</option>
+          <option value="cpu">CPU</option>
+        </select>
+        <label><input type="checkbox" id="caption-skip-embedded"> Skip photos with embedded prompt</label>
+        <label><input type="checkbox" id="caption-redo"> Re-caption all photos</label>
+      </div>
+      <div class="progress-bar-wrap" id="prog-wrap-caption"><div class="progress-bar" id="prog-bar-caption"></div></div>
+      <div class="job-current-item" id="current-item-caption"></div>
+      <div class="job-status" id="status-caption"></div>
+    </div>
+  </details>
+
   <div id="backbone-card" class="backbone-card visual-only" style="display:none">
     <p id="backbone-card-text" style="margin:0"></p>
   </div>
@@ -265,6 +310,7 @@
   var hintEl = document.getElementById('search-hint');
   var modeDescEl = document.getElementById('search-mode-desc');
   var ocrPanel = document.getElementById('ocr-panel');
+  var captionPanel = document.getElementById('caption-panel');
   var debounceTimer = null;
   var currentQuery = '';
   var currentPage = 1;
@@ -274,6 +320,7 @@
   var searchGeneration = 0;
   var PAGE_SIZE = 50;
   var rapidocrMissing = false;
+  var florence2Missing = false;
 
   var modelSel = document.getElementById('search-model');
   var card = document.getElementById('backbone-card');
@@ -363,6 +410,11 @@
       placeholder: 'e.g. Sony, 50mm, Lightroom, cyberpunk, KSampler…',
       hint: 'Matches stored EXIF tags, PNGInfo prompts/parameters, and Takeout sidecar JSON, ignoring case. Parts of words match too; use "quotes" for a phrase.',
       desc: 'Finds photos by stored EXIF, PNGInfo, and sidecar JSON metadata.'
+    },
+    captions: {
+      placeholder: 'e.g. woman standing on a rocky cliff, red vintage car, wooden bridge…',
+      hint: 'Matches Florence-2 auto-generated captions, ignoring case. Parts of words match too; use "quotes" for a phrase.',
+      desc: 'Finds photos by their auto-generated Florence-2 captions.'
     }
   };
 
@@ -385,11 +437,13 @@
     hintEl.textContent = MODES[mode].hint;
     modeDescEl.textContent = MODES[mode].desc;
     ocrPanel.style.display = mode === 'text' ? '' : 'none';
+    captionPanel.style.display = mode === 'captions' ? '' : 'none';
     // The backbone card manages its own visibility; only show it in visual mode.
     document.getElementById('search-options').style.display = mode === 'visual' ? '' : 'none';
     if (mode !== 'visual') card.style.display = 'none';
     else if (backbonesLoaded) loadBackbones();
     if (mode === 'text') refreshOcrStatus();
+    if (mode === 'captions') refreshCaptionStatus();
   }
 
   document.querySelectorAll('.seg-tab[data-search-mode]').forEach(function(btn) {
@@ -465,6 +519,7 @@
           var noEmbed = meta.getAttribute('data-no-embeddings');
           var noOcr = meta.getAttribute('data-no-ocr');
           var noMetadata = meta.getAttribute('data-no-metadata');
+          var noCaptions = meta.getAttribute('data-no-captions');
           var usedModel = meta.getAttribute('data-model') || '';
           var usedLabel = backboneLabels[usedModel] || usedModel;
           meta.remove();
@@ -480,15 +535,21 @@
             statusEl.textContent = '⚠️ No photos have been read yet. Run OCR below to make text searchable.';
             statusEl.className = 'search-status';
             ocrPanel.open = true;
+          } else if (noCaptions === 'true') {
+            statusEl.textContent = '⚠️ No photos have captions yet. Run Auto-Captioning above to generate searchable captions.';
+            statusEl.className = 'search-status';
+            captionPanel.open = true;
           } else if (noMetadata === 'true') {
             statusEl.innerHTML = '⚠️ No photo metadata has been indexed yet. Run <strong>Rescan</strong> on the <a href="/jobs">Jobs page</a> to index EXIF, PNGInfo, and sidecar JSON.';
             statusEl.className = 'search-status';
           } else if (totalResults) {
             var noun = modeAtRequest === 'text'
               ? ' photos read by OCR'
-              : modeAtRequest === 'metadata'
-                ? ' photos with indexed metadata'
-                : ' embedded images, ' + usedLabel;
+              : modeAtRequest === 'captions'
+                ? ' captioned photos'
+                : modeAtRequest === 'metadata'
+                  ? ' photos with indexed metadata'
+                  : ' embedded images, ' + usedLabel;
             statusEl.textContent = 'Showing ' + shown + ' of ' + totalResults + ' results (from ' + totalEmbedded + noun + ')';
             statusEl.className = 'search-status';
           } else if (shown === 0) {
@@ -644,6 +705,120 @@
     });
   };
 
+  // ── Captioning job card ───────────────────────────────────────────────
+  var captionPoller = null;
+  var captionWasRunning = false;
+
+  function refreshCaptionStatus() {
+    fetch('/api/captions/status')
+      .then(function(r) { return r.ok ? r.json() : null; })
+      .then(function(s) {
+        if (!s) return;
+        var el = document.getElementById('caption-coverage');
+        el.textContent = '— ' + s.captioned.toLocaleString() + ' of ' +
+          s.total_assets.toLocaleString() + ' photos captioned';
+        if (!s.florence2_installed) {
+          setCaptionStatus('Florence-2 requires transformers with Florence2ForConditionalGeneration and PyTorch.', 'error');
+          florence2Missing = true;
+          document.getElementById('btn-caption').disabled = true;
+        }
+        if (!s.cuda_available) {
+          document.getElementById('caption-accelerator').value = 'cpu';
+        }
+        if (s.captioned === 0) captionPanel.open = true;
+      })
+      .catch(function() {});
+  }
+
+  function setCaptionStatus(text, cls) {
+    var el = document.getElementById('status-caption');
+    el.textContent = text;
+    el.className = 'job-status' + (cls ? ' ' + cls : '');
+  }
+
+  function applyCaptionState(d) {
+    var wrap = document.getElementById('prog-wrap-caption');
+    var bar = document.getElementById('prog-bar-caption');
+    document.getElementById('badge-caption').style.display = d.running ? '' : 'none';
+    document.getElementById('btn-cancel-caption').style.display = d.running ? '' : 'none';
+    document.getElementById('btn-caption').disabled = !!d.running || florence2Missing;
+    document.getElementById('current-item-caption').textContent = d.running ? (d.current_item || '') : '';
+    if (d.running && d.total > 0) {
+      wrap.classList.add('visible');
+      bar.style.width = Math.min(100, (100 * d.processed / d.total)).toFixed(1) + '%';
+    } else {
+      wrap.classList.remove('visible');
+    }
+    if (d.message) setCaptionStatus(d.message, d.error ? 'error' : (d.running ? 'info' : 'ok'));
+    if (d.running) {
+      captionWasRunning = true;
+    } else if (captionWasRunning) {
+      captionWasRunning = false;
+      stopCaptionPolling();
+      refreshCaptionStatus();
+      if (searchMode === 'captions' && currentQuery) {
+        currentPage = 1;
+        doSearch(currentQuery, 1);
+      }
+    }
+  }
+
+  function pollCaption() {
+    fetch('/api/jobs/status?job_type=caption')
+      .then(function(r) { return r.json(); })
+      .then(applyCaptionState)
+      .catch(function() {});
+  }
+
+  function startCaptionPolling() {
+    if (captionPoller) return;
+    pollCaption();
+    captionPoller = setInterval(function() {
+      pollCaption();
+      if (captionWasRunning) refreshCaptionStatus();
+    }, 1500);
+  }
+
+  function stopCaptionPolling() {
+    if (captionPoller) { clearInterval(captionPoller); captionPoller = null; }
+  }
+
+  window.startCaptionJob = function() {
+    var batchSize = parseInt(document.getElementById('caption-batch-size').value, 10);
+    if (!Number.isFinite(batchSize) || batchSize < 1) batchSize = 8;
+    var body = {
+      model_id: document.getElementById('caption-model').value,
+      task: document.getElementById('caption-task').value,
+      batch_size: batchSize,
+      accelerator: document.getElementById('caption-accelerator').value,
+      skip_with_embedded_prompt: document.getElementById('caption-skip-embedded').checked,
+      redo: document.getElementById('caption-redo').checked
+    };
+    if (body.redo && !confirm('Overwrite all existing captions and re-caption every photo?')) return;
+    document.getElementById('btn-caption').disabled = true;
+    setCaptionStatus('Starting…', 'info');
+    fetch('/api/jobs/caption/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    })
+      .then(function(r) {
+        if (!r.ok) return r.json().then(function(d) { throw new Error(d.detail || r.statusText); });
+        return r.json();
+      })
+      .then(function() { captionWasRunning = true; startCaptionPolling(); })
+      .catch(function(err) {
+        setCaptionStatus('✗ ' + err.message, 'error');
+        document.getElementById('btn-caption').disabled = florence2Missing;
+      });
+  };
+
+  window.cancelCaptionJob = function() {
+    fetch('/api/jobs/caption/cancel', { method: 'POST' }).then(function() {
+      setCaptionStatus('Cancelling…', 'info');
+    });
+  };
+
   // Initial state: mode from the URL, resume polling if a job is running.
   applyMode(searchMode);
   fetch('/api/jobs/status?job_type=ocr')
@@ -651,6 +826,13 @@
     .then(function(d) {
       if (d.running) { ocrPanel.open = true; startOcrPolling(); }
       else if (d.message) applyOcrState(d);
+    })
+    .catch(function() {});
+  fetch('/api/jobs/status?job_type=caption')
+    .then(function(r) { return r.json(); })
+    .then(function(d) {
+      if (d.running) { captionPanel.open = true; startCaptionPolling(); }
+      else if (d.message) applyCaptionState(d);
     })
     .catch(function() {});
   if (input.value.trim()) {
