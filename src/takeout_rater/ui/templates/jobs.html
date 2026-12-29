@@ -156,7 +156,7 @@
   </p>
 
   <!-- ── Deletion Queue ────────────────────────────────────────────────── -->
-  <div class="job-card" id="card-delete">
+  <div class="job-card" id="card-delete" style="display:none;">
     <div class="job-card-header">
       <h2>🗑 Deletion Queue <span id="delete-queue-count" class="muted"></span></h2>
       <span class="badge-running" id="badge-delete" style="display:none;">Running…</span>
@@ -285,6 +285,7 @@
   var _deleteQueueItems = [];
   var _deleteJobRunning = false;
   var _wasDeleteRunning = false;
+  var _deleteJustFinished = false;
 
   function formatBytes(n) {
     if (n == null || !isFinite(n)) return '';
@@ -304,9 +305,13 @@
 
   function syncDeleteControls() {
     var count = _deleteQueueItems.length;
+    var cardEl = document.getElementById('card-delete');
     var countEl = document.getElementById('delete-queue-count');
     var clearBtn = document.getElementById('btn-clear-delete-queue');
     var runBtn = document.getElementById('btn-delete');
+    if (cardEl) {
+      cardEl.style.display = (count > 0 || _deleteJobRunning || _deleteJustFinished) ? '' : 'none';
+    }
     if (countEl) {
       countEl.textContent = count > 0 ? '(' + count + ')' : '';
     }
@@ -738,6 +743,9 @@
       var finishedNow = _wasDeleteRunning && !data.running;
       _deleteJobRunning = !!data.running;
       _wasDeleteRunning = !!data.running;
+      if (finishedNow) {
+        _deleteJustFinished = true;
+      }
       syncDeleteControls();
       if (finishedNow) {
         loadDeleteQueue();
