@@ -539,6 +539,9 @@ def run_index(
             (SIGLIP2_MODEL_KEY,),
         ).fetchall()
     )
+    _ids_with_metadata: frozenset[int] = frozenset(
+        r[0] for r in conn.execute("SELECT asset_id FROM asset_metadata").fetchall()
+    )
     # Serialize GPU forward passes across CLIP and SigLIP 2 workers so both
     # keep full preprocessed batches ready without CUDA stream contention.
     _gpu_infer_lock = threading.Lock()
@@ -1357,6 +1360,26 @@ def run_index(
                     except Exception:  # noqa: BLE001
                         _log.warning("pHash write failed", exc_info=True)
                     phash_seconds += time.perf_counter() - item_start
+                elif kind == "metadata":
+                    try:
+                        from takeout_rater.db.queries import upsert_asset_metadata
+
+                        _run_in_savepoint(
+                            wconn,
+                            lambda item=item: upsert_asset_metadata(
+                                wconn,
+                                item["asset_id"],  # type: ignore[index]
+                                sidecar_json=item["sidecar_json"],  # type: ignore[index]
+                                exif_json=item["exif_json"],  # type: ignore[index]
+                                pnginfo_json=item["pnginfo_json"],  # type: ignore[index]
+                                search_text=item["search_text"],  # type: ignore[index]
+                                commit=False,
+                            ),
+                        )
+                    except _BatchAbortedError:
+                        raise
+                    except Exception:  # noqa: BLE001
+                        _log.warning("Asset metadata write failed", exc_info=True)
             commit_start = time.perf_counter()
             wconn.commit()
             commit_seconds = time.perf_counter() - commit_start
@@ -1478,8 +1501,12 @@ def run_index(
 
         # Step 2: Parse sidecar if present (parallel, no locking)
         sidecar_updates: dict = {}
+        sidecar_raw_json: str | None = None
         _sidecar_start = time.perf_counter()
         if asset_file.sidecar_path is not None:  # type: ignore[union-attr]
+            from takeout_rater.indexing.metadata import read_sidecar_json_text
+
+            sidecar_raw_json = read_sidecar_json_text(asset_file.sidecar_path)  # type: ignore[union-attr]
             with contextlib.suppress(ValueError):
                 sidecar = parse_sidecar(asset_file.sidecar_path)  # type: ignore[union-attr]
                 sidecar_updates = {
@@ -1549,6 +1576,9 @@ def run_index(
         # CLIP — avoiding a second round-trip to disk for new assets.
         thumb = thumb_path_for_id(thumbs_dir, asset_id)
         thumb_img = None  # PIL thumbnail image, reused for phash + CLIP
+        extracted_img_meta = False
+        exif_json: str | None = None
+        pnginfo_entries: list[dict[str, object]] | None = None
 
         # Always regenerate the thumbnail for new assets, even if a file
         # already exists at the expected path.  When the user deletes the
@@ -1568,10 +1598,17 @@ def run_index(
 
                     from PIL import Image
 
+                    from takeout_rater.indexing.metadata import (
+                        extract_exif_from_image,
+                        extract_pnginfo_from_image,
+                    )
                     from takeout_rater.indexing.thumbnailer import allow_large_local_images
 
                     allow_large_local_images()
                     with Image.open(io.BytesIO(file_bytes)) as full_img:
+                        exif_json = extract_exif_from_image(full_img)
+                        pnginfo_entries = extract_pnginfo_from_image(full_img)
+                        extracted_img_meta = True
                         thumb_img, thumb_timings = generate_thumbnail_from_image_timed(
                             full_img, thumb
                         )
@@ -1608,6 +1645,49 @@ def run_index(
                     with contextlib.suppress(OSError):
                         thumb.unlink(missing_ok=True)
             _diag_add("thumbnail_seconds", time.perf_counter() - _thumb_start)
+
+        # Store raw sidecar JSON, EXIF, and PNGInfo metadata in asset_metadata (+ FTS5).
+        if is_new or asset_id not in _ids_with_metadata:
+            from takeout_rater.indexing.metadata import (
+                build_metadata_search_text,
+                extract_exif_from_image,
+                extract_pnginfo_from_image,
+                read_image_metadata_from_path,
+                serialize_pnginfo,
+            )
+
+            if not extracted_img_meta:
+                if file_bytes:
+                    try:
+                        import io
+
+                        from PIL import Image
+
+                        from takeout_rater.indexing.thumbnailer import allow_large_local_images
+
+                        allow_large_local_images()
+                        with Image.open(io.BytesIO(file_bytes)) as full_img:
+                            exif_json = extract_exif_from_image(full_img)
+                            pnginfo_entries = extract_pnginfo_from_image(full_img)
+                    except Exception:  # noqa: BLE001
+                        exif_json, pnginfo_entries = None, None
+                else:
+                    exif_json, pnginfo_entries = read_image_metadata_from_path(
+                        asset_file.abspath  # type: ignore[union-attr]
+                    )
+
+            _db_queue.put(
+                {
+                    "kind": "metadata",
+                    "asset_id": asset_id,
+                    "sidecar_json": sidecar_raw_json,
+                    "exif_json": exif_json,
+                    "pnginfo_json": serialize_pnginfo(pnginfo_entries),
+                    "search_text": build_metadata_search_text(
+                        sidecar_raw_json, exif_json, pnginfo_entries
+                    ),
+                }
+            )
 
         # Compute phash + CLIP for assets that are missing these records.
         # For new assets both are always absent.  For assets already in the DB

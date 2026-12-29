@@ -37,8 +37,10 @@ from takeout_rater.db.queries import (
     OCR_SNIPPET_END,
     OCR_SNIPPET_START,
     count_image_embeddings,
+    get_metadata_stats,
     get_ocr_stats,
     load_embedding_matrix,
+    search_metadata_text,
     search_ocr_text,
 )
 from takeout_rater.embeddings import search_backbones
@@ -237,10 +239,12 @@ def search_assets(
     ``total`` (number of embedded assets) and ``model`` (the backbone used),
     or an HTML partial when ``partial=1``.
     """
-    if mode not in ("visual", "clip", "text"):
-        raise HTTPException(status_code=400, detail="mode must be 'visual' or 'text'.")
+    if mode not in ("visual", "clip", "text", "metadata"):
+        raise HTTPException(status_code=400, detail="mode must be 'visual', 'text', or 'metadata'.")
     if mode == "text":
         return _search_ocr(request, conn, q, limit=limit, page=page, partial=partial == "1")
+    if mode == "metadata":
+        return _search_metadata(request, conn, q, limit=limit, page=page, partial=partial == "1")
 
     templates = request.app.state.templates
     if not q.strip():
@@ -402,6 +406,67 @@ def _search_ocr(
             ],
             "total": total,
             "processed": stats["processed"],
+            "query": q,
+            "page": page,
+        }
+    )
+
+
+def _search_metadata(
+    request: Request,
+    conn: sqlite3.Connection,
+    q: str,
+    *,
+    limit: int,
+    page: int,
+    partial: bool,
+) -> JSONResponse | HTMLResponse:
+    """Full-text search over stored EXIF, PNGInfo, and sidecar JSON metadata."""
+    stats = get_metadata_stats(conn)
+    limit = max(1, min(limit, 200))
+    page = max(1, page)
+    results, total = ([], 0)
+    if q.strip() and stats["indexed"] > 0:
+        results, total = search_metadata_text(conn, q, limit=limit, offset=(page - 1) * limit)
+
+    if partial:
+        from takeout_rater.db.queries import get_asset_by_id
+
+        items = []
+        for r in results:
+            asset = get_asset_by_id(conn, r["asset_id"])
+            if asset is not None:
+                items.append({"asset": asset, "snippet_html": _snippet_html(r["snippet"])})
+        templates = request.app.state.templates
+        return templates.TemplateResponse(
+            "search_results_partial.html",
+            {
+                "request": request,
+                "mode": "metadata",
+                "results": items,
+                "query": q,
+                "total_embedded": stats["indexed"],
+                "total_results": total,
+                "no_metadata": stats["indexed"] == 0,
+                "page": page,
+            },
+        )
+
+    return JSONResponse(
+        {
+            "mode": "metadata",
+            "results": [
+                {
+                    "asset_id": r["asset_id"],
+                    "rank": round(r["rank"], 4),
+                    "snippet": r["snippet"]
+                    .replace(OCR_SNIPPET_START, "")
+                    .replace(OCR_SNIPPET_END, ""),
+                }
+                for r in results
+            ],
+            "total": total,
+            "indexed": stats["indexed"],
             "query": q,
             "page": page,
         }

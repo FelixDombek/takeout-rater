@@ -40,7 +40,9 @@ import regex
 #: thumbnail regeneration to the rescan pipeline (HEIC/orientation fixes).
 #: Version 3 finds the sidecars of edited and numbered photos.  Version 4
 #: computes SigLIP 2 embeddings alongside CLIP during indexing and rescan.
-CURRENT_INDEXER_VERSION: int = 4
+#: Version 5 stores raw sidecar JSON, EXIF, and PNGInfo metadata in
+#: ``asset_metadata`` with an FTS5 search index.
+CURRENT_INDEXER_VERSION: int = 5
 
 
 @dataclass
@@ -4257,3 +4259,121 @@ def list_deletion_candidates(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         }
         for r in rows
     ]
+
+
+# ---------------------------------------------------------------------------
+# Stored asset metadata (sidecar JSON, EXIF, PNGInfo) + FTS5 search
+# ---------------------------------------------------------------------------
+
+
+def upsert_asset_metadata(
+    conn: sqlite3.Connection,
+    asset_id: int,
+    *,
+    sidecar_json: str | None,
+    exif_json: str | None,
+    pnginfo_json: str | None,
+    search_text: str,
+    commit: bool = True,
+) -> None:
+    """Insert or update ``asset_metadata`` for *asset_id* (keeping FTS5 in sync)."""
+    now = int(time.time())
+    # ON CONFLICT DO UPDATE (not INSERT OR REPLACE) so the FTS update trigger fires.
+    conn.execute(
+        "INSERT INTO asset_metadata"
+        " (asset_id, sidecar_json, exif_json, pnginfo_json, search_text,"
+        "  search_text_folded, indexed_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?)"
+        " ON CONFLICT(asset_id) DO UPDATE SET"
+        "  sidecar_json = excluded.sidecar_json,"
+        "  exif_json = excluded.exif_json,"
+        "  pnginfo_json = excluded.pnginfo_json,"
+        "  search_text = excluded.search_text,"
+        "  search_text_folded = excluded.search_text_folded,"
+        "  indexed_at = excluded.indexed_at",
+        (
+            int(asset_id),
+            sidecar_json,
+            exif_json,
+            pnginfo_json,
+            search_text,
+            search_key(search_text),
+            now,
+        ),
+    )
+    if commit:
+        conn.commit()
+
+
+def get_asset_metadata(conn: sqlite3.Connection, asset_id: int) -> dict[str, Any] | None:
+    """Return the stored ``asset_metadata`` row for *asset_id*, or ``None``."""
+    row = conn.execute(
+        "SELECT asset_id, sidecar_json, exif_json, pnginfo_json, search_text, indexed_at"
+        " FROM asset_metadata WHERE asset_id = ?",
+        (int(asset_id),),
+    ).fetchone()
+    if row is None:
+        return None
+    keys = ("asset_id", "sidecar_json", "exif_json", "pnginfo_json", "search_text", "indexed_at")
+    return dict(zip(keys, tuple(row), strict=True))
+
+
+def get_metadata_stats(conn: sqlite3.Connection) -> dict[str, int]:
+    """Return metadata coverage counts: ``total_assets``, ``indexed``, ``with_metadata``."""
+    total = int(conn.execute("SELECT COUNT(*) FROM assets").fetchone()[0])
+    indexed, with_meta = conn.execute(
+        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN search_text != '' THEN 1 ELSE 0 END), 0)"
+        " FROM asset_metadata"
+    ).fetchone()
+    return {
+        "total_assets": total,
+        "indexed": int(indexed),
+        "with_metadata": int(with_meta),
+    }
+
+
+def search_metadata_text(
+    conn: sqlite3.Connection,
+    user_query: str,
+    *,
+    limit: int = 50,
+    offset: int = 0,
+) -> tuple[list[dict[str, Any]], int]:
+    """Substring search over stored sidecar JSON, EXIF, and PNGInfo metadata, ranked by BM25."""
+    terms = parse_ocr_query(user_query)
+    if not terms:
+        return [], 0
+    match = build_ocr_fts_query([search_key(t) for t in terms])
+    short_terms = [t for t in terms if len(search_key(t)) < _FTS_MIN_TERM_CHARS]
+    like_sql = "".join(" AND m.search_text_folded LIKE ? ESCAPE '\\'" for _ in short_terms)
+    like_args = [_like_pattern(search_key(t)) for t in short_terms]
+
+    if match:
+        from_where = (
+            " FROM asset_metadata_fts"
+            " JOIN asset_metadata m ON m.asset_id = asset_metadata_fts.rowid"
+            " WHERE asset_metadata_fts MATCH ?" + like_sql
+        )
+        args: list[Any] = [match, *like_args]
+        total = conn.execute("SELECT COUNT(*)" + from_where, args).fetchone()[0]
+        rows = conn.execute(
+            "SELECT m.asset_id, bm25(asset_metadata_fts), m.search_text"
+            + from_where
+            + " ORDER BY bm25(asset_metadata_fts), m.asset_id LIMIT ? OFFSET ?",
+            [*args, limit, offset],
+        ).fetchall()
+    else:
+        from_where = " FROM asset_metadata m WHERE m.search_text_folded != ''" + like_sql
+        total = conn.execute("SELECT COUNT(*)" + from_where, like_args).fetchone()[0]
+        rows = conn.execute(
+            "SELECT m.asset_id, 0.0, m.search_text"
+            + from_where
+            + " ORDER BY m.asset_id LIMIT ? OFFSET ?",
+            [*like_args, limit, offset],
+        ).fetchall()
+
+    results = [
+        {"asset_id": int(r[0]), "rank": float(r[1]), "snippet": _highlight(r[2] or "", terms)}
+        for r in rows
+    ]
+    return results, int(total)

@@ -1550,6 +1550,7 @@ def start_rescan_job(body: _RescanStartBody, request: Request) -> JSONResponse:
                 _assets_with_phash: set[int] = set()
                 _assets_with_clip: set[int] = set()
                 _assets_with_siglip2: set[int] = set()
+                _assets_with_metadata: set[int] = set()
             else:
                 _assets_with_phash = {
                     r[0] for r in worker_conn.execute("SELECT asset_id FROM phash").fetchall()
@@ -1564,6 +1565,10 @@ def start_rescan_job(body: _RescanStartBody, request: Request) -> JSONResponse:
                         "SELECT asset_id FROM image_embeddings WHERE model_key = ?",
                         (SIGLIP2_MODEL_KEY,),
                     ).fetchall()
+                }
+                _assets_with_metadata = {
+                    r[0]
+                    for r in worker_conn.execute("SELECT asset_id FROM asset_metadata").fetchall()
                 }
 
             _perf = get_performance_settings()
@@ -1632,9 +1637,13 @@ def start_rescan_job(body: _RescanStartBody, request: Request) -> JSONResponse:
                         updates["sidecar_relpath"] = sidecar_relpath
 
                 # Re-parse sidecar when the library files are accessible.
+                sidecar_raw_json: str | None = None
                 if photos_root is not None and sidecar_relpath:
                     sidecar_path = photos_root / sidecar_relpath
                     if sidecar_path.exists():
+                        from takeout_rater.indexing.metadata import read_sidecar_json_text
+
+                        sidecar_raw_json = read_sidecar_json_text(sidecar_path)
                         try:
                             from takeout_rater.indexing.sidecar import (
                                 parse_sidecar,
@@ -1769,6 +1778,28 @@ def start_rescan_job(body: _RescanStartBody, request: Request) -> JSONResponse:
                             thumbs_skip += 1
                     else:
                         thumbs_skip += 1
+
+                    # Store raw sidecar JSON, EXIF, and PNGInfo in asset_metadata (+ FTS5).
+                    if asset_id not in _assets_with_metadata:
+                        from takeout_rater.db.queries import upsert_asset_metadata
+                        from takeout_rater.indexing.metadata import (
+                            build_metadata_search_text,
+                            read_image_metadata_from_path,
+                            serialize_pnginfo,
+                        )
+
+                        exif_json, pnginfo_entries = read_image_metadata_from_path(image_path)
+                        upsert_asset_metadata(
+                            worker_conn,
+                            asset_id,
+                            sidecar_json=sidecar_raw_json,
+                            exif_json=exif_json,
+                            pnginfo_json=serialize_pnginfo(pnginfo_entries),
+                            search_text=build_metadata_search_text(
+                                sidecar_raw_json, exif_json, pnginfo_entries
+                            ),
+                            commit=False,
+                        )
 
                 # Compute phash for assets missing a stored perceptual hash, or
                 # always in full mode.  Mirrors the indexing pipeline and
