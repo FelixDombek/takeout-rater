@@ -263,11 +263,12 @@ def test_caption_job_search_and_detail_ui(tmp_path: Path) -> None:
     assert r_partial.status_code == 200
     assert "<mark>ocean</mark>" in r_partial.text
 
-    # Search page & Jobs page include the new caption UI controls.
-    r_search_page = client.get("/search?mode=captions")
+    # Unified browse/search page & Jobs page include the new caption UI controls.
+    r_search_page = client.get("/search?mode=captions", follow_redirects=True)
     assert r_search_page.status_code == 200
-    assert 'id="search-mode-captions"' in r_search_page.text
-    assert 'id="caption-panel"' in r_search_page.text
+    assert 'id="search-mode-text"' in r_search_page.text
+    assert 'id="search-field-captions" checked' in r_search_page.text
+    assert 'id="search-caption-coverage"' in r_search_page.text
 
     r_jobs_page = client.get("/jobs")
     assert r_jobs_page.status_code == 200

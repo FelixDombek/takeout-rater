@@ -198,7 +198,8 @@ def test_index_stores_sidecar_exif_pnginfo_and_detail_works_without_originals(
     # Search page accepts mode=metadata.
     r_page = client.get("/search?mode=metadata")
     assert r_page.status_code == 200
-    assert 'id="search-mode-metadata"' in r_page.text
+    assert 'id="search-mode-text"' in r_page.text
+    assert 'id="search-field-metadata" checked' in r_page.text
     conn.close()
 
 

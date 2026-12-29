@@ -434,10 +434,13 @@ class TestTextSearchApi:
 
     def test_search_page_text_mode(self, tmp_path: Path) -> None:
         client, _ = _make_client(tmp_path)
-        resp = client.get("/search", params={"mode": "text", "q": "menu"})
+        resp = client.get("/search", params={"mode": "text", "q": "menu"}, follow_redirects=True)
         assert resp.status_code == 200
-        assert 'id="card-ocr"' in resp.text
+        assert 'id="search-mode-text"' in resp.text
         assert 'value="menu"' in resp.text
+        jobs_resp = client.get("/jobs")
+        assert jobs_resp.status_code == 200
+        assert 'id="card-ocr"' in jobs_resp.text
 
     def test_detail_page_shows_text_tab(self, tmp_path: Path) -> None:
         conn = open_library_db(tmp_path)

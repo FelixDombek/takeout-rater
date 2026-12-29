@@ -72,19 +72,218 @@
   .filter-entry { margin-bottom: 0.7rem; font-size: 0.82rem; }
   .filter-title { font-size: 0.78rem; font-weight: 600; color: #555; margin-bottom: 0.25rem; }
   .filter-check { display: flex; align-items: center; gap: 0.35rem; cursor: pointer; }
-  .filter-name-row { display: flex; gap: 0.3rem; margin-bottom: 0.3rem; }
-  .filter-name-row input {
+  .filter-error { color: #c0392b; font-size: 0.75rem; margin-top: 0.25rem; margin-bottom: 0.25rem; }
+  .filter-clear { font-size: 0.78rem; }
+
+  /* ── Unified sidebar search + expanding overlay ───────────────────────── */
+  .search-sidebar-box { margin-bottom: 0.75rem; }
+  .search-sidebar-input {
+    width: 100%;
+    font-size: 0.84rem;
+    padding: 0.32rem 0.5rem;
+    border: 1px solid #c7cdd8;
+    border-radius: 5px;
+    background: #fff;
+    outline: none;
+    transition: border-color 0.15s, box-shadow 0.15s;
+  }
+  .search-sidebar-input:focus {
+    border-color: #1a5cdb;
+    box-shadow: 0 0 0 2px rgba(26, 92, 219, 0.15);
+  }
+  .search-sidebar-input[aria-invalid="true"] { border-color: #c0392b; }
+  .search-summary-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.35rem;
+    margin-top: 0.25rem;
+    font-size: 0.73rem;
+    color: #5b6472;
+    line-height: 1.3;
+  }
+  .search-summary-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+  .search-summary-clear {
+    flex-shrink: 0;
+    color: #1a5cdb;
+    text-decoration: none;
+    font-size: 0.73rem;
+  }
+  .search-summary-clear:hover { text-decoration: underline; }
+  .search-notice-box {
+    margin-top: 0.35rem;
+    padding: 0.4rem 0.5rem;
+    border-radius: 5px;
+    background: #fffbeb;
+    border: 1px solid #fcd34d;
+    color: #92400e;
+    font-size: 0.75rem;
+    line-height: 1.35;
+  }
+  .search-notice-box a { color: #92400e; font-weight: 600; }
+
+  .search-overlay {
+    position: fixed;
+    z-index: 600;
+    width: min(560px, calc(100vw - 24px));
+    background: #fff;
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    box-shadow: 0 12px 32px rgba(15, 23, 42, 0.22), 0 2px 6px rgba(15, 23, 42, 0.08);
+    padding: 0.75rem 0.85rem 0.8rem;
+    display: none;
+  }
+  .search-overlay.open { display: block; }
+  .search-overlay-top {
+    display: flex;
+    gap: 0.45rem;
+    align-items: center;
+    margin-bottom: 0.65rem;
+  }
+  .search-overlay-top input[type="text"] {
     flex: 1;
     min-width: 0;
-    font-size: 0.82rem;
-    padding: 0.22rem 0.35rem;
-    border: 1px solid #ccc;
-    border-radius: 4px;
+    font-size: 0.94rem;
+    padding: 0.42rem 0.65rem;
+    border: 2px solid #1a5cdb;
+    border-radius: 6px;
+    outline: none;
   }
-  .filter-name-row input[aria-invalid="true"] { border-color: #c0392b; }
-  .filter-name-row .btn { font-size: 0.78rem; padding: 0.2rem 0.5rem; }
-  .filter-error { color: #c0392b; font-size: 0.75rem; margin-bottom: 0.3rem; }
-  .filter-clear { font-size: 0.78rem; }
+  .search-overlay-top .btn {
+    padding: 0.44rem 0.9rem;
+    font-size: 0.88rem;
+    flex-shrink: 0;
+  }
+  .search-overlay-modes {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+    margin-bottom: 0.6rem;
+  }
+  .search-overlay-modes .seg-tabs { flex-wrap: wrap; }
+  .search-overlay-options {
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 6px;
+    padding: 0.55rem 0.65rem;
+    font-size: 0.8rem;
+    color: #334155;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.55rem 0.85rem;
+    margin-bottom: 0.5rem;
+  }
+  .search-overlay-options label {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    font-size: 0.8rem;
+    color: #334155;
+  }
+  .search-overlay-options select,
+  .search-overlay-options input[type="number"] {
+    font-size: 0.8rem;
+    padding: 0.2rem 0.4rem;
+    border: 1px solid #cbd5e1;
+    border-radius: 4px;
+    background: #fff;
+  }
+  .search-overlay-options input[type="number"] { width: 72px; }
+  .search-overlay-coverage {
+    width: 100%;
+    font-size: 0.77rem;
+    color: #475569;
+  }
+  .search-overlay-coverage a { color: #1a5cdb; font-weight: 600; }
+  .search-text-fields {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.35rem;
+    width: 100%;
+  }
+  .search-field-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    padding: 0.22rem 0.55rem;
+    border: 1px solid #cbd5e1;
+    border-radius: 999px;
+    background: #fff;
+    color: #334155;
+    font-size: 0.78rem;
+    cursor: pointer;
+    user-select: none;
+    transition: background 0.12s, border-color 0.12s, color 0.12s;
+  }
+  .search-field-toggle:hover { background: #eff6ff; border-color: #93c5fd; }
+  .search-field-toggle.active {
+    background: #dbeafe;
+    border-color: #3b82f6;
+    color: #1e3a8a;
+    font-weight: 600;
+  }
+  .search-field-toggle input[type="checkbox"] {
+    margin: 0;
+    accent-color: #1a5cdb;
+  }
+  .search-field-all-btn {
+    margin-left: auto;
+    border: none;
+    background: transparent;
+    color: #1a5cdb;
+    font-size: 0.76rem;
+    cursor: pointer;
+    padding: 0.15rem 0.3rem;
+  }
+  .search-field-all-btn:hover { text-decoration: underline; }
+  .search-overlay-global {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    margin-bottom: 0.45rem;
+    font-size: 0.8rem;
+    color: #334155;
+  }
+  .search-overlay-hint {
+    font-size: 0.76rem;
+    color: #64748b;
+    line-height: 1.35;
+  }
+  .sim-badge {
+    display: inline-block;
+    background: #0f766e;
+    color: #fff;
+    font-size: 0.65rem;
+    padding: 0.08rem 0.32rem;
+    border-radius: 3px;
+    margin-right: 0.2rem;
+    font-variant-numeric: tabular-nums;
+  }
+  .ocr-snippet {
+    padding: 0 0.5rem 0.45rem;
+    font-size: 0.72rem;
+    color: #555;
+    line-height: 1.35;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    word-break: break-word;
+  }
+  .ocr-snippet mark {
+    background: #fde68a;
+    color: inherit;
+    padding: 0 1px;
+    border-radius: 2px;
+  }
   .excluded-folders { list-style: none; max-height: 12rem; overflow-y: auto; }
   .excluded-folders li {
     display: flex;
@@ -186,6 +385,38 @@
     color: #888;
   }
   .empty-state h2 { font-size: 1.5rem; margin-bottom: 0.5rem; }
+
+  .browse-loading {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 0.75rem;
+    padding: 5rem 1rem;
+    color: #475569;
+    text-align: center;
+  }
+  .browse-spinner {
+    width: 34px;
+    height: 34px;
+    border: 3px solid #dbe4f3;
+    border-top-color: #1a5cdb;
+    border-radius: 50%;
+    animation: browse-spin 0.8s linear infinite;
+  }
+  @keyframes browse-spin {
+    to { transform: rotate(360deg); }
+  }
+  .browse-loading-title {
+    font-size: 1rem;
+    font-weight: 600;
+    color: #1e293b;
+  }
+  .browse-loading-sub {
+    font-size: 0.85rem;
+    color: #64748b;
+    max-width: 420px;
+  }
 
   /* ── Day header ───────────────────────────────────────────────────────── */
   .day-header {
@@ -594,18 +825,55 @@
         {{ total }} {% if dedupe %}unique {% endif %}photo{{ "s" if total != 1 else "" }}
       {% endif %}
       {% if view_mode == 'fs' and selected_folder %}<br>in 📁 {{ selected_folder }}{% if not include_subfolders %} (direct only){% endif %}{% elif view_mode == 'fs' and not include_subfolders %}<br>in 🏠 {{ fs_root_label }} (direct only){% endif %}
+      {% if search_active and not search_error %}
+        {% if search_mode == 'visual' %}<br>visual{{ " (inverted)" if search_invert else "" }}: “{{ search_query }}”{% if visual_top_k_applied %} (top {{ visual_top_k_applied }}){% elif min_sim is not none %} (sim {{ "<" if search_invert else "≥" }} {{ min_sim }}){% endif %}
+        {% elif search_mode == 'text' %}
+          {% set _field_names = {'ocr': 'OCR', 'captions': 'captions', 'metadata': 'metadata', 'filename': 'filename'} %}
+          {% if search_fields | length == all_text_fields | length %}
+          <br>all text {{ "does not match" if search_invert else "matches" }} “{{ search_query }}”
+          {% else %}
+          <br>{% for f in search_fields %}{{ _field_names.get(f, f) }}{% if not loop.last %}, {% endif %}{% endfor %} {{ "does not match" if search_invert else "matches" }} “{{ search_query }}”
+          {% endif %}
+        {% endif %}
+      {% endif %}
       {% if favorited == "1" %}<br>(favorites only){% endif %}
-      {% if name_regex and not name_error %}<br>filename {{ "does not match" if name_not else "matches" }} “{{ name_regex }}”{% endif %}
       {% if place %}<br>in {{ [place.city, place.admin1, (place_facets.countries | selectattr("code", "equalto", place.country_code) | map(attribute="name") | first) if place.country_code else none] | select | unique | join(", ") }}{% endif %}
       {% if excluded_folders %}<br>{{ excluded_folders | length }} folder{{ "s" if excluded_folders | length != 1 else "" }} excluded{% endif %}
-      {% if sort_by %}<br>sorted by score{% endif %}
+      {% if sort_by == 'date' %}<br>sorted by date{% elif sort_by %}<br>sorted by score{% elif ranked_search_active %}<br>sorted by relevance{% endif %}
       {% if min_score is not none or max_score is not none %}<br>filtered by range{% endif %}
     </span>
   </div>
 
   <div class="sidebar-divider"></div>
   {# autocomplete=off: a reload must show the URL's filters, not leftover input #}
-  <form id="filter-form" autocomplete="off" onsubmit="applyFilters(); return false;">
+  <form id="filter-form" autocomplete="off" onsubmit="submitUnifiedSearch(); return false;">
+  <div class="sidebar-section-title">🔎 Search</div>
+  <div class="search-sidebar-box" id="search-filter">
+    <input type="text" id="search-sidebar-input" class="search-sidebar-input"
+           value="{{ search_query }}" maxlength="500" spellcheck="false"
+           placeholder="Search photos…"
+           aria-label="Search photos"
+           aria-expanded="false"
+           aria-controls="search-overlay"
+           {%- if search_error %} aria-invalid="true" aria-describedby="search-error-msg"{% endif %}>
+    <div class="search-summary-row" id="search-summary-row">
+      <span class="search-summary-text" id="search-summary-text"></span>
+      {% if search_active %}
+      <a class="search-summary-clear" href="#" onclick="clearUnifiedSearch(); return false;">✕ Clear</a>
+      {% endif %}
+    </div>
+    {% if search_error %}
+    <div class="filter-error" id="search-error-msg">{{ search_error }}</div>
+    {% endif %}
+    {% if search_notice %}
+    <div class="search-notice-box" id="search-notice-box">
+      ⚠️ {{ search_notice.text }}
+      <a href="{{ search_notice.href }}">{{ search_notice.link_label }}</a>
+    </div>
+    {% endif %}
+  </div>
+
+  <div class="sidebar-divider"></div>
   <div class="sidebar-section-title">Filters</div>
 
   <div class="filter-entry">
@@ -613,27 +881,6 @@
       <input type="checkbox" id="filter-favorited" onchange="applyFilters()"{% if favorited == "1" %} checked{% endif %}>
       ⭐ Favorites only
     </label>
-  </div>
-
-  <div class="filter-entry" id="name-filter">
-    <label class="filter-title" for="filter-name">🔤 Filename</label>
-    <div class="filter-name-row">
-      <input type="text" id="filter-name" value="{{ name_regex }}" maxlength="500" spellcheck="false"
-             placeholder="regex, e.g. ^IMG_2019"
-             title="Regular expression searched anywhere in the filename, ignoring upper/lower case. Use ^ and $ to match the start and end."
-             {%- if name_error %} aria-invalid="true" aria-describedby="filter-name-error"{% endif %}>
-      <button type="submit" class="btn">Go</button>
-    </div>
-    {% if name_error %}
-    <div class="filter-error" id="filter-name-error">{{ name_error }}</div>
-    {% endif %}
-    <label class="filter-check">
-      <input type="checkbox" id="filter-name-not" onchange="nameNotChanged()"{% if name_not %} checked{% endif %}>
-      Invert (hide matches)
-    </label>
-    {% if name_regex %}
-    <a class="filter-clear" href="#" onclick="clearNameFilter(); return false;">✕ Clear filename filter</a>
-    {% endif %}
   </div>
 
   {% if places_total %}
@@ -687,7 +934,7 @@
   </div>
   </form>
 
-  {% if sort_options %}
+  {% if sort_options or ranked_search_active %}
   <div class="sidebar-divider"></div>
   <div class="sidebar-section-title">Sort</div>
 
@@ -695,10 +942,14 @@
   <div id="sort-panels">
     {# Panel 1: primary sort #}
     {% set level1_active = sort_by is not none and sort_by != "" %}
+    {% set level1_is_score = level1_active and sort_by != "date" %}
     <div class="sort-panel" data-level="1">
       <div class="sort-panel-title">Sort by</div>
       <select class="sort-select" id="sort-select-1" onchange="sortSelectChanged(1)">
-        <option value="">— date taken —</option>
+        <option value="">{{ "— search relevance —" if ranked_search_active else "— date taken —" }}</option>
+        {% if ranked_search_active %}
+        <option value="date"{% if sort_by == "date" %} selected{% endif %}>Date taken</option>
+        {% endif %}
         {% for value, label in sort_options %}
         <option value="{{ value }}"{% if sort_by == value %} selected{% endif %}>{{ label }}</option>
         {% endfor %}
@@ -707,7 +958,7 @@
         <input type="checkbox" id="sort-desc-cb-1"{% if sort_desc %} checked{% endif %}>
         <label for="sort-desc-cb-1">Descending</label>
       </div>
-      <div class="sort-panel-range{% if not level1_active %} hidden{% endif %}" id="sort-range-1">
+      <div class="sort-panel-range{% if not level1_is_score %} hidden{% endif %}" id="sort-range-1">
         <label>Min
           <input type="number" id="min-score-1" step="any" placeholder="—"
                  value="{{ min_score if min_score is not none else '' }}">
@@ -747,9 +998,9 @@
     </div>
     {% endfor %}
 
-    {# Empty "add next level" panel – shown when primary is active and there's room #}
-    {% set active_levels = 1 + (extra_sort_criteria | length) if level1_active else 0 %}
-    {% if level1_active and active_levels < 4 %}
+    {# Empty "add next level" panel – shown when primary score sort is active and there's room #}
+    {% set active_levels = 1 + (extra_sort_criteria | length) if level1_is_score else 0 %}
+    {% if level1_is_score and active_levels < 4 %}
     {% set next_lv = active_levels + 1 %}
     <div class="sort-panel" data-level="{{ next_lv }}">
       <div class="sort-panel-title">Then by</div>
@@ -795,7 +1046,7 @@
   </div>
   {% endif %}
 
-  {% if sort_by %}
+  {% if sort_by and sort_by != 'date' %}
   <div class="sidebar-divider"></div>
   <div class="sidebar-save-preset">
     <div class="sidebar-section-title">💾 Save as</div>
@@ -875,11 +1126,17 @@
         <div class="card-thumb-placeholder" style="display:none">🖼</div>
         <div class="card-body">
           {% if asset.favorited %}<span class="fav-badge">⭐</span>{% endif %}
+          {% if sim_map and asset.id in sim_map %}
+          <span class="sim-badge" title="Visual similarity">{{ "%.2f"|format(sim_map[asset.id]) }}</span>
+          {% endif %}
           {% if score_map and asset.id in score_map %}
           <span class="score-badge">{{ "%.1f"|format(score_map[asset.id]) }}</span>
           {% endif %}
           {{ asset.filename }}
         </div>
+        {% if snippet_map and asset.id in snippet_map %}
+        <div class="ocr-snippet">{{ snippet_map[asset.id] }}</div>
+        {% endif %}
       </a>
     </div>
     {% endfor %}
@@ -914,6 +1171,76 @@
 
 </div>{# .browse-main #}
 </div>{# .browse-layout #}
+
+{# ── Expanding Search Overlay (anchored to sidebar search input) ─────────── #}
+<div id="search-overlay" class="search-overlay" role="dialog" aria-label="Search options" aria-hidden="true">
+  <form id="search-overlay-form" autocomplete="off" onsubmit="submitUnifiedSearch(); return false;">
+    <div class="search-overlay-top">
+      <input type="text" id="search-overlay-input" value="{{ search_query }}" maxlength="500"
+             spellcheck="false" placeholder="Search photos…">
+      <button type="submit" class="btn btn-primary" id="search-overlay-go">Go</button>
+    </div>
+    <div class="search-overlay-modes">
+      <div class="seg-tabs" role="tablist" aria-label="Search mode">
+        <button type="button" class="seg-tab{% if search_mode == 'visual' %} active{% endif %}"
+                role="tab" aria-selected="{{ 'true' if search_mode == 'visual' else 'false' }}"
+                data-search-mode="visual" id="search-mode-visual">Visual</button>
+        <button type="button" class="seg-tab{% if search_mode == 'text' %} active{% endif %}"
+                role="tab" aria-selected="{{ 'true' if search_mode == 'text' else 'false' }}"
+                data-search-mode="text" id="search-mode-text">Text</button>
+      </div>
+    </div>
+
+    <div class="search-overlay-options" id="search-opts-visual"{% if search_mode != 'visual' %} style="display:none"{% endif %}>
+      <label for="search-model">Model
+        <select id="search-model" aria-label="Search model">
+          <option value="auto">Auto (best available)</option>
+        </select>
+      </label>
+      <label for="search-min-sim" title="Optional minimum cosine similarity cutoff">Min sim
+        <input type="number" id="search-min-sim" step="any" min="-1" max="1" placeholder="any"
+               value="{{ min_sim if min_sim is not none else '' }}">
+      </label>
+      <label for="search-top-k" title="Maximum visual matches kept when re-sorting by Date or Score without Min sim">Top N (re-sort)
+        <input type="number" id="search-top-k" step="1" min="1" max="10000"
+               value="{{ top_k }}">
+      </label>
+      <div class="search-overlay-coverage" id="search-visual-coverage" style="display:none"></div>
+    </div>
+
+    <div class="search-overlay-options" id="search-opts-text"{% if search_mode != 'text' %} style="display:none"{% endif %}>
+      <div class="search-text-fields" id="search-text-fields" role="group" aria-label="Text sources">
+        {% for fkey, flabel in [('ocr', 'OCR'), ('captions', 'Captions'), ('metadata', 'Metadata'), ('filename', 'Filename')] %}
+        <label class="search-field-toggle{% if fkey in search_fields %} active{% endif %}" data-field-pill="{{ fkey }}">
+          <input type="checkbox" class="search-field-cb" data-search-field="{{ fkey }}"
+                 id="search-field-{{ fkey }}"{% if fkey in search_fields %} checked{% endif %}>
+          {{ flabel }}
+        </label>
+        {% endfor %}
+        <button type="button" class="search-field-all-btn" id="search-field-all-btn"
+                {% if search_fields | length == all_text_fields | length %}style="display:none"{% endif %}>All</button>
+      </div>
+      <div class="search-overlay-coverage" id="search-ocr-coverage">
+        OCR: <a href="/jobs#card-ocr">Run / manage on Jobs →</a>
+      </div>
+      <div class="search-overlay-coverage" id="search-caption-coverage">
+        Captions: <a href="/jobs#card-caption">Run / manage on Jobs →</a>
+      </div>
+      <div class="search-overlay-coverage" id="search-metadata-coverage">
+        Metadata (EXIF, PNGInfo, sidecar JSON): <a href="/jobs#card-rescan">Re-index via Rescan →</a>
+      </div>
+    </div>
+
+    <div class="search-overlay-global">
+      <label class="filter-check">
+        <input type="checkbox" id="filter-name-not"{% if search_invert %} checked{% endif %}>
+        Invert (hide matches)
+      </label>
+    </div>
+
+    <div class="search-overlay-hint" id="search-overlay-hint"></div>
+  </form>
+</div>
 
 {# ── Lightbox overlay ────────────────────────────────────────────────────── #}
 <div id="lightbox" role="dialog" aria-modal="true" aria-label="Image viewer" aria-hidden="true">
@@ -968,12 +1295,13 @@ function applySortFilters() {
     params.set("sort_by" + suffix, sel.value);
     const descCb = document.getElementById("sort-desc-cb-" + (i + 1));
     if (descCb && !descCb.checked) params.set("sort_desc" + suffix, "0");
+    if (sel.value === "date") break;
     const minIn = document.getElementById("min-score-" + (i + 1));
     const maxIn = document.getElementById("max-score-" + (i + 1));
     if (minIn && minIn.value.trim()) params.set("min_score" + suffix, minIn.value.trim());
     if (maxIn && maxIn.value.trim()) params.set("max_score" + suffix, maxIn.value.trim());
   }
-  window.location.href = "/assets?" + params.toString();
+  navigateBrowse("/assets?" + params.toString(), "Updating results\u2026", "");
 }
 
 /**
@@ -1018,7 +1346,17 @@ function sortSelectChanged(level) {
   const sel   = document.getElementById("sort-select-" + level);
   const range = document.getElementById("sort-range-" + level);
   const desc  = document.getElementById("sort-desc-" + level);
-  if (sel.value) {
+  if (sel.value === "date") {
+    if (desc) desc.classList.remove("hidden");
+    if (range) {
+      range.classList.add("hidden");
+      const minIn = document.getElementById("min-score-" + level);
+      const maxIn = document.getElementById("max-score-" + level);
+      if (minIn) minIn.value = "";
+      if (maxIn) maxIn.value = "";
+    }
+    removePanelsAboveLevel(level);
+  } else if (sel.value) {
     if (desc)  desc.classList.remove("hidden");
     if (range) range.classList.remove("hidden");
     // Keep only one empty "Then by" panel below this level.
@@ -1041,7 +1379,449 @@ function sortSelectChanged(level) {
 
 const PLACE_PARAMS = ["country", "region", "city"];
 
-const FILTER_PARAMS = ["favorited", "name", "name_not", "view", "folder", "subfolders"].concat(PLACE_PARAMS);
+const FILTER_PARAMS = [
+  "favorited", "q", "search_mode", "search_fields", "search_invert",
+  "search_model", "min_sim", "top_k", "name_not", "view", "folder", "subfolders",
+].concat(PLACE_PARAMS);
+
+const _ALL_TEXT_FIELDS = ["ocr", "captions", "metadata", "filename"];
+const _TEXT_FIELD_LABELS = {
+  ocr: "OCR",
+  captions: "Captions",
+  metadata: "Metadata",
+  filename: "Filename",
+};
+let _activeSearchMode = {{ search_mode | tojson }};
+let _searchBackbonesLoaded = false;
+let _searchBackbonesReady = false;
+let _searchOcrLoaded = false;
+let _searchCaptionLoaded = false;
+const _searchModelLabels = {};
+const _SEARCH_MODE_META = {
+  visual: {
+    placeholder: "e.g. sunset over the ocean, dog in snow…",
+    hint: "Matches the semantic meaning of your description using SigLIP 2 / CLIP embeddings. Invert hides matches above Min sim (or shows least similar first).",
+  },
+  text: {
+    placeholder: "text or regex, e.g. sunset|beach, ^IMG_2019…",
+    hint: "Case-insensitive regex matched across the selected text sources (OCR, Captions, Metadata, Filename). Invert hides photos matching any selected source.",
+  },
+};
+
+function getSelectedTextFields() {
+  const checked = [];
+  _ALL_TEXT_FIELDS.forEach(function (f) {
+    const cb = document.getElementById("search-field-" + f);
+    if (cb && cb.checked) checked.push(f);
+  });
+  return checked.length ? checked : _ALL_TEXT_FIELDS.slice();
+}
+
+function syncTextFieldPills() {
+  const selected = getSelectedTextFields();
+  const selSet = {};
+  selected.forEach(function (f) { selSet[f] = true; });
+  _ALL_TEXT_FIELDS.forEach(function (f) {
+    const cb = document.getElementById("search-field-" + f);
+    const pill = document.querySelector('[data-field-pill="' + f + '"]');
+    if (cb && pill) pill.classList.toggle("active", !!cb.checked);
+  });
+  const allBtn = document.getElementById("search-field-all-btn");
+  if (allBtn) {
+    allBtn.style.display = selected.length < _ALL_TEXT_FIELDS.length ? "" : "none";
+  }
+  const ocrCov = document.getElementById("search-ocr-coverage");
+  if (ocrCov) ocrCov.style.display = selSet.ocr ? "" : "none";
+  const capCov = document.getElementById("search-caption-coverage");
+  if (capCov) capCov.style.display = selSet.captions ? "" : "none";
+  const metaCov = document.getElementById("search-metadata-coverage");
+  if (metaCov) metaCov.style.display = selSet.metadata ? "" : "none";
+  if (_activeSearchMode === "text") {
+    if (selSet.ocr) _loadOcrCoverageOnce();
+    if (selSet.captions) _loadCaptionCoverageOnce();
+  }
+}
+
+function _effectiveSearchModelValue() {
+  const sel = document.getElementById("search-model");
+  if (_searchBackbonesReady && sel) return sel.value;
+  const urlModel = new URLSearchParams(window.location.search).get("search_model");
+  return urlModel || {{ search_model | tojson }};
+}
+
+function _currentSearchModelShort() {
+  const val = _effectiveSearchModelValue();
+  if (!val || val === "auto") {
+    const used = {{ search_used_model | tojson }};
+    if (used && _searchModelLabels[used]) return "Auto (" + _searchModelLabels[used] + ")";
+    if (used === "siglip2-so400m-16-256") return "Auto (SigLIP 2)";
+    if (used === "clip-vit-l-14") return "Auto (CLIP)";
+    return "Auto";
+  }
+  if (_searchModelLabels[val]) return _searchModelLabels[val];
+  if (val === "siglip2-so400m-16-256") return "SigLIP 2";
+  if (val === "clip-vit-l-14") return "CLIP ViT-L/14";
+  return val;
+}
+
+function renderSearchSummary() {
+  const el = document.getElementById("search-summary-text");
+  if (!el) return;
+  const inv = document.getElementById("filter-name-not");
+  const isInv = !!(inv && inv.checked);
+  const parts = [];
+  if (_activeSearchMode === "visual") {
+    parts.push("Visual");
+    parts.push(_currentSearchModelShort());
+    const minSim = document.getElementById("search-min-sim");
+    if (minSim && minSim.value.trim()) {
+      parts.push("sim " + (isInv ? "< " : "\u2265 ") + minSim.value.trim());
+    }
+  } else {
+    const fields = getSelectedTextFields();
+    if (fields.length === _ALL_TEXT_FIELDS.length) {
+      parts.push("All text");
+    } else {
+      parts.push(fields.map(function (f) { return _TEXT_FIELD_LABELS[f] || f; }).join(", "));
+    }
+    parts.push("regex");
+  }
+  if (isInv) parts.push("inverted");
+  el.textContent = parts.join(" \u00b7 ");
+  el.title = parts.join(" \u00b7 ");
+}
+
+function _positionSearchOverlay() {
+  const overlay = document.getElementById("search-overlay");
+  const anchor = document.getElementById("search-sidebar-input");
+  if (!overlay || !anchor || !overlay.classList.contains("open")) return;
+  const rect = anchor.getBoundingClientRect();
+  const maxW = Math.min(560, window.innerWidth - 24);
+  const left = Math.max(12, Math.min(rect.left, window.innerWidth - maxW - 12));
+  const top = Math.max(56, Math.min(rect.top, window.innerHeight - 120));
+  overlay.style.left = left + "px";
+  overlay.style.top = top + "px";
+  overlay.style.width = maxW + "px";
+}
+
+function _loadSearchBackbonesOnce() {
+  if (_searchBackbonesLoaded) return;
+  _searchBackbonesLoaded = true;
+  const sel = document.getElementById("search-model");
+  const covEl = document.getElementById("search-visual-coverage");
+  if (!sel) return;
+  const urlModel = new URLSearchParams(window.location.search).get("search_model");
+  let saved = null;
+  try { saved = localStorage.getItem("search-model"); } catch (e) { /* ignore */ }
+  const desired = urlModel || saved || "auto";
+  fetch("/api/search/backbones")
+    .then(function (r) { return r.ok ? r.json() : null; })
+    .then(function (data) {
+      if (!data) return;
+      while (sel.options.length > 1) sel.remove(1);
+      let autoLabel = "";
+      data.backbones.forEach(function (b) {
+        _searchModelLabels[b.key] = b.label;
+        const opt = document.createElement("option");
+        opt.value = b.key;
+        opt.textContent = b.label + " (" + Number(b.count).toLocaleString() + " images)";
+        opt.disabled = b.count === 0;
+        sel.appendChild(opt);
+        if (b.key === data.auto) autoLabel = b.label;
+      });
+      sel.options[0].textContent = "Auto (" + (autoLabel || "best available") + ")";
+      const ok = Array.prototype.some.call(sel.options, function (o) {
+        return o.value === desired && !o.disabled;
+      });
+      sel.value = ok ? desired : "auto";
+      _searchBackbonesReady = true;
+      renderSearchSummary();
+      const sig = data.backbones.filter(function (b) { return b.key === "siglip2-so400m-16-256"; })[0];
+      if (sig && covEl) {
+        const missing = Math.max(0, data.total_assets - sig.count);
+        if (!sig.available) {
+          covEl.style.display = "";
+          covEl.textContent = "SigLIP 2 needs open-clip-torch 2.31+.";
+        } else if (missing > 0) {
+          covEl.style.display = "";
+          covEl.innerHTML = Number(sig.count).toLocaleString() + " of " +
+            Number(data.total_assets).toLocaleString() +
+            ' photos have SigLIP 2 embeddings. <a href="/jobs#card-rescan">Run Rescan on Jobs \u2192</a>';
+        } else {
+          covEl.style.display = "none";
+        }
+      }
+    })
+    .catch(function () { /* keep default auto option */ });
+}
+
+function _loadOcrCoverageOnce() {
+  if (_searchOcrLoaded) return;
+  _searchOcrLoaded = true;
+  const el = document.getElementById("search-ocr-coverage");
+  if (!el) return;
+  fetch("/api/ocr/status")
+    .then(function (r) { return r.ok ? r.json() : null; })
+    .then(function (s) {
+      if (!s) return;
+      el.innerHTML = "OCR: " + Number(s.processed || 0).toLocaleString() + " of " +
+        Number(s.total_assets || 0).toLocaleString() + " read (" +
+        Number(s.with_text || 0).toLocaleString() + " with text) \u00b7 " +
+        '<a href="/jobs#card-ocr">Jobs \u2192</a>';
+    })
+    .catch(function () { /* ignore */ });
+}
+
+function _loadCaptionCoverageOnce() {
+  if (_searchCaptionLoaded) return;
+  _searchCaptionLoaded = true;
+  const el = document.getElementById("search-caption-coverage");
+  if (!el) return;
+  fetch("/api/captions/status")
+    .then(function (r) { return r.ok ? r.json() : null; })
+    .then(function (s) {
+      if (!s) return;
+      el.innerHTML = "Captions: " + Number(s.captioned || 0).toLocaleString() + " of " +
+        Number(s.total_assets || 0).toLocaleString() + " captioned \u00b7 " +
+        '<a href="/jobs#card-caption">Jobs \u2192</a>';
+    })
+    .catch(function () { /* ignore */ });
+}
+
+function setSearchMode(mode) {
+  if (mode !== "visual" && mode !== "text") mode = "visual";
+  _activeSearchMode = mode;
+  document.querySelectorAll("#search-overlay .seg-tab[data-search-mode]").forEach(function (btn) {
+    const active = btn.dataset.searchMode === mode;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+  });
+  ["visual", "text"].forEach(function (m) {
+    const box = document.getElementById("search-opts-" + m);
+    if (box) box.style.display = m === mode ? "" : "none";
+  });
+  const meta = _SEARCH_MODE_META[mode];
+  const ovInput = document.getElementById("search-overlay-input");
+  const sbInput = document.getElementById("search-sidebar-input");
+  const hint = document.getElementById("search-overlay-hint");
+  if (ovInput) ovInput.placeholder = meta.placeholder;
+  if (sbInput) sbInput.placeholder = meta.placeholder;
+  if (hint) hint.textContent = meta.hint;
+  if (mode === "visual") _loadSearchBackbonesOnce();
+  if (mode === "text") syncTextFieldPills();
+  renderSearchSummary();
+}
+
+function openSearchOverlay() {
+  const overlay = document.getElementById("search-overlay");
+  const sbInput = document.getElementById("search-sidebar-input");
+  const ovInput = document.getElementById("search-overlay-input");
+  if (!overlay || !sbInput || !ovInput) return;
+  ovInput.value = sbInput.value;
+  overlay.classList.add("open");
+  overlay.setAttribute("aria-hidden", "false");
+  sbInput.setAttribute("aria-expanded", "true");
+  _positionSearchOverlay();
+  setSearchMode(_activeSearchMode);
+  ovInput.focus();
+  ovInput.setSelectionRange(ovInput.value.length, ovInput.value.length);
+}
+
+function closeSearchOverlay() {
+  const overlay = document.getElementById("search-overlay");
+  const sbInput = document.getElementById("search-sidebar-input");
+  const ovInput = document.getElementById("search-overlay-input");
+  if (!overlay || !overlay.classList.contains("open")) return;
+  if (sbInput && ovInput) sbInput.value = ovInput.value;
+  overlay.classList.remove("open");
+  overlay.setAttribute("aria-hidden", "true");
+  if (sbInput) sbInput.setAttribute("aria-expanded", "false");
+  renderSearchSummary();
+}
+
+function showBrowseLoading(title, subtitle) {
+  const container =
+    document.querySelector(".fs-content-pane") || document.querySelector(".browse-main");
+  if (!container) return;
+  const gridEl = document.getElementById("photo-grid");
+  if (gridEl) gridEl.style.display = "none";
+  container.querySelectorAll(".empty-state").forEach(function (el) {
+    el.style.display = "none";
+  });
+  let loader = document.getElementById("browse-loading-state");
+  if (!loader) {
+    loader = document.createElement("div");
+    loader.id = "browse-loading-state";
+    loader.className = "browse-loading";
+    loader.setAttribute("role", "status");
+    loader.innerHTML =
+      '<div class="browse-spinner" aria-hidden="true"></div>' +
+      '<div class="browse-loading-title" id="browse-loading-title"></div>' +
+      '<div class="browse-loading-sub" id="browse-loading-sub"></div>';
+    container.appendChild(loader);
+  }
+  const titleEl = document.getElementById("browse-loading-title");
+  const subEl = document.getElementById("browse-loading-sub");
+  if (titleEl) titleEl.textContent = title || "Loading photos\u2026";
+  if (subEl) {
+    subEl.textContent = subtitle || "";
+    subEl.style.display = subtitle ? "" : "none";
+  }
+  loader.style.display = "";
+}
+
+function navigateBrowse(targetUrl, title, subtitle) {
+  showBrowseLoading(title, subtitle);
+  requestAnimationFrame(function () {
+    window.location.href = targetUrl;
+  });
+}
+
+function submitUnifiedSearch() {
+  const ovInput = document.getElementById("search-overlay-input");
+  const sbInput = document.getElementById("search-sidebar-input");
+  const overlay = document.getElementById("search-overlay");
+  if (overlay && overlay.classList.contains("open") && ovInput && sbInput) {
+    sbInput.value = ovInput.value;
+  }
+  closeSearchOverlay();
+  const sel = document.getElementById("search-model");
+  if (sel && _activeSearchMode === "visual") {
+    try { localStorage.setItem("search-model", sel.value); } catch (e) { /* ignore */ }
+  }
+  const params = new URLSearchParams(window.location.search);
+  params.set("page", "1");
+  // Drop legacy name= parameter once unified search submits.
+  params.delete("name");
+  readFilterInputs(params);
+  // If switching away from ranked visual search, clear explicit sort_by=date.
+  const qVal = (params.get("q") || "").trim();
+  const rankedNow = !!qVal && _activeSearchMode === "visual";
+  if (!rankedNow && params.get("sort_by") === "date") {
+    params.delete("sort_by");
+    params.delete("sort_desc");
+  }
+  const qs = params.toString();
+  const target = qs ? ("/assets?" + qs) : "/assets";
+  if (qVal && _activeSearchMode === "visual") {
+    navigateBrowse(
+      target,
+      "Searching visually for \u201c" + qVal + "\u201d\u2026",
+      "The first visual search after startup may take a moment while loading the embedding model and index."
+    );
+  } else if (qVal) {
+    navigateBrowse(target, "Searching for \u201c" + qVal + "\u201d\u2026", "");
+  } else {
+    navigateBrowse(target, "Loading photos\u2026", "");
+  }
+}
+
+function clearUnifiedSearch() {
+  const sbInput = document.getElementById("search-sidebar-input");
+  const ovInput = document.getElementById("search-overlay-input");
+  if (sbInput) sbInput.value = "";
+  if (ovInput) ovInput.value = "";
+  const minSim = document.getElementById("search-min-sim");
+  if (minSim) minSim.value = "";
+  const inv = document.getElementById("filter-name-not");
+  if (inv) inv.checked = false;
+  closeSearchOverlay();
+  const params = new URLSearchParams(window.location.search);
+  params.set("page", "1");
+  [
+    "q", "name", "name_not", "search_invert", "search_mode",
+    "search_fields", "search_model", "min_sim", "top_k",
+  ].forEach(function (k) {
+    params.delete(k);
+  });
+  if (params.get("sort_by") === "date") {
+    params.delete("sort_by");
+    params.delete("sort_desc");
+  }
+  const qs = params.toString();
+  navigateBrowse(qs ? ("/assets?" + qs) : "/assets", "Loading photos\u2026", "");
+}
+
+(function initUnifiedSearchOverlay() {
+  const sbInput = document.getElementById("search-sidebar-input");
+  const ovInput = document.getElementById("search-overlay-input");
+  const overlay = document.getElementById("search-overlay");
+  if (!sbInput || !ovInput || !overlay) return;
+
+  sbInput.addEventListener("focus", openSearchOverlay);
+  sbInput.addEventListener("click", openSearchOverlay);
+  ovInput.addEventListener("input", function () { sbInput.value = ovInput.value; });
+
+  overlay.querySelectorAll(".seg-tab[data-search-mode]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      setSearchMode(btn.dataset.searchMode);
+      ovInput.focus();
+    });
+  });
+
+  overlay.querySelectorAll(".search-field-cb").forEach(function (cb) {
+    cb.addEventListener("change", function () {
+      // Keep at least one text source enabled.
+      const anyChecked = Array.prototype.some.call(
+        overlay.querySelectorAll(".search-field-cb"),
+        function (el) { return el.checked; }
+      );
+      if (!anyChecked) cb.checked = true;
+      syncTextFieldPills();
+      renderSearchSummary();
+    });
+  });
+
+  const allFieldsBtn = document.getElementById("search-field-all-btn");
+  if (allFieldsBtn) {
+    allFieldsBtn.addEventListener("click", function () {
+      overlay.querySelectorAll(".search-field-cb").forEach(function (cb) {
+        cb.checked = true;
+      });
+      syncTextFieldPills();
+      renderSearchSummary();
+    });
+  }
+
+  const modelSel = document.getElementById("search-model");
+  if (modelSel) {
+    modelSel.addEventListener("change", function () {
+      try { localStorage.setItem("search-model", modelSel.value); } catch (e) { /* ignore */ }
+      renderSearchSummary();
+    });
+  }
+  const minSimEl = document.getElementById("search-min-sim");
+  if (minSimEl) minSimEl.addEventListener("input", renderSearchSummary);
+  const invEl = document.getElementById("filter-name-not");
+  if (invEl) invEl.addEventListener("change", renderSearchSummary);
+
+  document.addEventListener("mousedown", function (e) {
+    if (!overlay.classList.contains("open")) return;
+    if (overlay.contains(e.target) || e.target === sbInput) return;
+    closeSearchOverlay();
+  });
+
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape" && overlay.classList.contains("open")) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      closeSearchOverlay();
+      sbInput.blur();
+    }
+  }, true);
+
+  window.addEventListener("resize", _positionSearchOverlay, { passive: true });
+  window.addEventListener("scroll", _positionSearchOverlay, { passive: true });
+
+  // Render initial short-form summary in the sidebar right away.
+  const meta = _SEARCH_MODE_META[_activeSearchMode] || _SEARCH_MODE_META.visual;
+  sbInput.placeholder = meta.placeholder;
+  ovInput.placeholder = meta.placeholder;
+  const hint = document.getElementById("search-overlay-hint");
+  if (hint) hint.textContent = meta.hint;
+  syncTextFieldPills();
+  renderSearchSummary();
+})();
 
 if (typeof window.saveAssetsBrowseState === "function") {
   window.saveAssetsBrowseState(window.location.search);
@@ -1059,7 +1839,7 @@ function setBrowseView(mode) {
     params.delete("folder");
     params.delete("subfolders");
   }
-  window.location.href = "/assets?" + params.toString();
+  navigateBrowse("/assets?" + params.toString(), "Updating results\u2026", "");
 }
 
 /** Persist Filesystem tree scroll position right before navigating. */
@@ -1083,7 +1863,7 @@ function selectFsFolder(folderPath) {
   const cb = document.getElementById("fs-include-subfolders");
   if (cb && !cb.checked) params.set("subfolders", "0");
   else params.delete("subfolders");
-  window.location.href = "/assets?" + params.toString();
+  navigateBrowse("/assets?" + params.toString(), "Updating results\u2026", "");
 }
 
 /** Toggle recursive vs direct-only listing in Filesystem mode. */
@@ -1096,7 +1876,7 @@ function onFsSubfoldersChange() {
   const cb = document.getElementById("fs-include-subfolders");
   if (cb && !cb.checked) params.set("subfolders", "0");
   else params.delete("subfolders");
-  window.location.href = "/assets?" + params.toString();
+  navigateBrowse("/assets?" + params.toString(), "Updating results\u2026", "");
 }
 
 /** Copy the sidebar filter params from one query to another. */
@@ -1107,37 +1887,77 @@ function copyFilterParams(from, to) {
   });
 }
 
-/** Write the favorites and filename inputs into a query. */
+/** Write the favorites and unified search inputs into a query. */
 function readFilterInputs(params) {
-  const name = document.getElementById("filter-name").value;
   const set = function (k, v) { if (v) params.set(k, v); else params.delete(k); };
-  set("favorited", document.getElementById("filter-favorited").checked ? "1" : "");
-  set("name", name);
-  set("name_not", name && document.getElementById("filter-name-not").checked ? "1" : "");
+  const favCb = document.getElementById("filter-favorited");
+  set("favorited", favCb && favCb.checked ? "1" : "");
+
+  const sbInput = document.getElementById("search-sidebar-input");
+  const qVal = sbInput ? sbInput.value : "";
+  const invCb = document.getElementById("filter-name-not");
+  const isInv = !!(invCb && invCb.checked);
+  params.delete("name");
+  params.delete("name_not");
+
+  if (qVal.trim()) {
+    params.set("q", qVal);
+    params.set("search_mode", _activeSearchMode);
+    set("search_invert", isInv ? "1" : "");
+    if (_activeSearchMode === "visual") {
+      const modelVal = _effectiveSearchModelValue();
+      set("search_model", modelVal && modelVal !== "auto" ? modelVal : "");
+      const minSim = document.getElementById("search-min-sim");
+      set("min_sim", minSim ? minSim.value.trim() : "");
+      const topK = document.getElementById("search-top-k");
+      const topKVal = topK ? topK.value.trim() : "";
+      set("top_k", topKVal && topKVal !== "200" ? topKVal : "");
+      params.delete("search_fields");
+    } else {
+      const fields = getSelectedTextFields();
+      set("search_fields", fields.length < _ALL_TEXT_FIELDS.length ? fields.join(",") : "");
+      params.delete("search_model");
+      params.delete("min_sim");
+      params.delete("top_k");
+    }
+  } else {
+    params.delete("q");
+    params.delete("search_invert");
+    params.delete("search_model");
+    params.delete("min_sim");
+    params.delete("top_k");
+    if (_activeSearchMode === "text") {
+      params.set("search_mode", "text");
+      const fields = getSelectedTextFields();
+      set("search_fields", fields.length < _ALL_TEXT_FIELDS.length ? fields.join(",") : "");
+    } else {
+      params.delete("search_mode");
+      params.delete("search_fields");
+    }
+  }
 }
 
-/** Navigate to the current view with the favorites and filename inputs applied. */
+/** Navigate to the current view with the favorites and search inputs applied. */
 function applyFilters() {
   const params = new URLSearchParams(window.location.search);
   params.set("page", "1");
   readFilterInputs(params);
-  window.location.href = "/assets?" + params.toString();
-}
-
-/** Inverting means nothing without an expression, so wait for one. */
-function nameNotChanged() {
-  if (document.getElementById("filter-name").value) applyFilters();
-}
-
-function clearNameFilter() {
-  document.getElementById("filter-name").value = "";
-  applyFilters();
+  navigateBrowse("/assets?" + params.toString(), "Updating results\u2026", "");
 }
 
 // Back/forward may restore this page as it was left, with the inputs already
-// changed; put them back to what the shown list is filtered by.
+// changed or a loading spinner shown; restore them to the loaded page state.
 window.addEventListener("pageshow", function (e) {
-  if (e.persisted) document.getElementById("filter-form").reset();
+  if (e.persisted) {
+    document.getElementById("filter-form").reset();
+    const loader = document.getElementById("browse-loading-state");
+    if (loader) loader.style.display = "none";
+    const gridEl = document.getElementById("photo-grid");
+    if (gridEl) gridEl.style.display = "";
+    document.querySelectorAll(".empty-state").forEach(function (el) {
+      el.style.display = "";
+    });
+  }
 });
 
 /**
@@ -1148,7 +1968,10 @@ window.addEventListener("pageshow", function (e) {
 function reloadBrowse() {
   const top = window._vs && window._vs.topCard();
   const params = new URLSearchParams(window.location.search);
-  if (!top || !top.ts || params.get("sort_by")) { window.location.reload(); return; }
+  if (!top || !top.ts || params.get("sort_by") || params.get("q") || params.get("name")) {
+    window.location.reload();
+    return;
+  }
   const query = new URLSearchParams({ timestamp: top.ts });
   copyFilterParams(params, query);
   if (params.get("dedupe")) query.set("dedupe", params.get("dedupe"));
@@ -1177,7 +2000,7 @@ function placeFilterChanged(level) {
     const el = document.getElementById("place-" + level);
     if (el && el.value) params.set(level, el.value); else params.delete(level);
   }
-  window.location.href = "/assets?" + params.toString();
+  navigateBrowse("/assets?" + params.toString(), "Updating results\u2026", "");
 }
 
 function loadPreset(sel) {
@@ -1193,7 +2016,7 @@ function loadPreset(sel) {
   if (minS !== "") params.set("min_score", minS);
   const maxS = opt.dataset.maxScore;
   if (maxS !== "") params.set("max_score", maxS);
-  window.location.href = "/assets?" + params.toString();
+  navigateBrowse("/assets?" + params.toString(), "Updating results\u2026", "");
 }
 
 function savePreset() {
@@ -1240,11 +2063,13 @@ function savePreset() {
   const START_PAGE   = {{ page }};
   const TOTAL        = {{ total or 0 }};
   const sortByParam  = {{ (sort_by | tojson) if sort_by else "null" }};
-  const SHOW_DAY_HDR = !sortByParam;  // day headers only for date-ordered views
+  const SEARCH_ACTIVE = {{ 'true' if search_active else 'false' }};
+  const RANKED_SEARCH = {{ 'true' if ranked_search_active else 'false' }};
+  const SHOW_DAY_HDR = (!sortByParam && !RANKED_SEARCH) || sortByParam === 'date';  // day headers only for date-ordered views
   // Keyset paging: a page next to an already loaded one is fetched by the
   // neighbouring card's sort key + id instead of by OFFSET.  Not available
-  // for multi-level sorts.
-  const USE_CURSOR   = {{ 'false' if extra_sort_criteria else 'true' }};
+  // for multi-level sorts or search views.
+  const USE_CURSOR   = {{ 'false' if (extra_sort_criteria or search_active or sort_by == 'date') else 'true' }};
 
   // The browser's own scroll anchoring would fight the manual compensation
   // in keepScroll(), so it is switched off for this page.
@@ -1252,7 +2077,7 @@ function savePreset() {
   // Reserve the timeline's gutter up front in date views: adding it after the
   // /api/timeline round trip would reflow the grid to fewer columns and move
   // everything on screen.  The timeline code removes it again if unused.
-  if (SHOW_DAY_HDR) document.body.classList.add('has-timeline');
+  if (SHOW_DAY_HDR && !SEARCH_ACTIVE) document.body.classList.add('has-timeline');
   if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
 
   // ── State ──────────────────────────────────────────────────────────────
@@ -2428,9 +3253,10 @@ function savePreset() {
   if (favParam)               apiParams.set('favorited', favParam);
   if (dedupeParam !== '1')    apiParams.set('dedupe', dedupeParam);
 
-  // The timeline is only meaningful when browsing by date (no score sort).
-  // Skip it for score-sorted views so the page numbers remain accurate.
-  if (sortByParam) return;
+  // The timeline is only meaningful when browsing by date without an active search
+  // or score sort; /api/timeline/seek does not apply unified search filters.
+  const searchActive = {{ 'true' if search_active else 'false' }};
+  if (sortByParam || searchActive) return;
 
   fetch('/api/timeline?' + apiParams.toString())
     .then(function (r) { return r.json(); })

@@ -354,7 +354,7 @@ class TestSearchBackends:
         assert by_key[SIGLIP2_MODEL_KEY]["dim"] == _SIGLIP_DIM
 
     def test_search_page_has_model_selector(self, client) -> None:
-        resp = client.get("/search")
+        resp = client.get("/search", follow_redirects=True)
         assert resp.status_code == 200
         assert b'id="search-model"' in resp.content
         assert b"btn-siglip-compute" not in resp.content

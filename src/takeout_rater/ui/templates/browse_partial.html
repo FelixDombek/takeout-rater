@@ -17,11 +17,17 @@
     <div class="card-thumb-placeholder" style="display:none">🖼</div>
     <div class="card-body">
       {% if asset.favorited %}<span class="fav-badge">⭐</span>{% endif %}
+      {% if sim_map and asset.id in sim_map %}
+      <span class="sim-badge" title="Visual similarity">{{ "%.2f"|format(sim_map[asset.id]) }}</span>
+      {% endif %}
       {% if score_map and asset.id in score_map %}
       <span class="score-badge">{{ "%.1f"|format(score_map[asset.id]) }}</span>
       {% endif %}
       {{ asset.filename }}
     </div>
+    {% if snippet_map and asset.id in snippet_map %}
+    <div class="ocr-snippet">{{ snippet_map[asset.id] }}</div>
+    {% endif %}
   </a>
 </div>
 {% endfor %}

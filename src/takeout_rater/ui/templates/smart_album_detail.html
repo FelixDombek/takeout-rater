@@ -67,7 +67,7 @@
     {% if album.terms %}
     <div class="sa-meta">
       <span class="terms-label">Matched words:</span>
-      {% for t in album.terms %}<a class="chip term" href="/search?q={{ t.term | urlencode }}" title="Search for “{{ t.term }}”">{{ t.term }}</a>{% endfor %}
+      {% for t in album.terms %}<a class="chip term" href="/assets?q={{ t.term | urlencode }}&search_mode=visual" title="Search for “{{ t.term }}”">{{ t.term }}</a>{% endfor %}
     </div>
     {% endif %}
     <div class="actions">
