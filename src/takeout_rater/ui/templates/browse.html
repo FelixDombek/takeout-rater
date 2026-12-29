@@ -837,7 +837,7 @@
         <span class="fs-crumb-current">{{ part }}</span>
         {% else %}
         {% set prefix = parts[:loop.index] | join('/') %}
-        <button type="button" class="fs-crumb-btn" onclick="selectFsFolder({{ prefix | tojson }})">{{ part }}</button>
+        <button type="button" class="fs-crumb-btn" data-folder="{{ prefix }}" onclick="selectFsFolder(this.dataset.folder)">{{ part }}</button>
         {% endif %}
       {% endfor %}
       {% else %}

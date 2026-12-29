@@ -1567,6 +1567,7 @@ def timeline_seek(
     city: str | None = None,
     name: str | None = None,
     name_not: str | None = None,
+    view: str = "grid",
     folder: str | None = None,
     subfolders: str = "1",
     conn: sqlite3.Connection = Depends(_get_conn),  # noqa: B008
@@ -1582,12 +1583,14 @@ def timeline_seek(
     - ``dedupe``: ``"0"`` to include duplicate files; defaults to ``"1"``.
     - ``country`` / ``region`` / ``city``: place filters, as on ``/assets``.
     - ``name`` / ``name_not``: filename filter, as on ``/assets``.
+    - ``view`` / ``folder`` / ``subfolders``: filesystem folder filter, as on ``/assets``.
 
     Returns ``{"page": N}`` where *N* is the 1-based page that contains photos
     taken around the requested time.
     """
     fav_filter: bool | None = True if favorited == "1" else None
     dedup_enabled = dedupe != "0"
+    effective_folder = (folder if folder is not None else "") if view == "fs" else folder
 
     count = count_assets_newer_than(
         conn,
@@ -1598,7 +1601,7 @@ def timeline_seek(
             _clean_name_regex(name)[0],
             name_not,
             list_excluded_folders(conn),
-            folder=folder,
+            folder=effective_folder,
             folder_recursive=(subfolders != "0"),
         ),
         deduped=dedup_enabled,

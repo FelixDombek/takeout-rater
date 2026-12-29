@@ -130,10 +130,33 @@ def test_assets_folders_api_and_browse_folder_filtering(tmp_path: Path) -> None:
     r_fav = client.get("/assets?view=fs&folder=Trips&favorited=1&range_start=0&range_end=100")
     assert r_fav.json()["asset_ids"] == [ids["kyoto"]]
 
-    # 7) Timeline seek respects folder filter
+    # 7) Timeline seek respects folder filter, including root direct-only (view=fs&subfolders=0)
     r_seek = client.get("/api/timeline/seek?timestamp=1700000025&folder=Trips/Japan")
     assert r_seek.status_code == 200
     assert r_seek.json()["page"] == 1
+
+    # Add 55 newer photos inside a subfolder so root-only seek vs all-photos seek return different pages.
+    now = int(time.time())
+    for i in range(55):
+        upsert_asset(
+            conn,
+            {
+                "relpath": f"Subfolder/newer_{i:03d}.jpg",
+                "filename": f"newer_{i:03d}.jpg",
+                "ext": ".jpg",
+                "size_bytes": 100,
+                "sha256": f"sha_newer_{i:03d}",
+                "taken_at": 1_800_000_000 + i,
+                "indexed_at": now,
+            },
+        )
+    # Without subfolders=0, 55+ newer photos push root_photo (ts=1700000010) to page 2.
+    assert client.get("/api/timeline/seek?timestamp=1700000010&view=fs").json()["page"] == 2
+    # With view=fs&subfolders=0 (root direct-only, no folder param), 0 newer root photos -> page 1!
+    assert (
+        client.get("/api/timeline/seek?timestamp=1700000010&view=fs&subfolders=0").json()["page"]
+        == 1
+    )
     conn.close()
 
 
@@ -158,6 +181,7 @@ def test_browse_ui_toggles_between_grid_and_filesystem_mode(tmp_path: Path) -> N
     assert 'id="fs-tree-sidebar"' in r_fs.text
     assert 'id="fs-include-subfolders"' in r_fs.text
     assert 'id="fs-tree-filter"' in r_fs.text
+    assert 'data-folder="Trips" onclick="selectFsFolder(this.dataset.folder)"' in r_fs.text
     assert "Trips" in r_fs.text and "Japan" in r_fs.text
     assert "shrine.jpg" in r_fs.text
     assert "tower.jpg" in r_fs.text
