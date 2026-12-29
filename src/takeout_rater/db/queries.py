@@ -4910,6 +4910,7 @@ def search_text_composed(
     all_params = [*score_join_params, *where_params]
 
     apply_dedupe = bool(dedupe and not score_order)
+    dedupe_cte = ""
     if apply_dedupe:
         # Apply active filters BEFORE picking one representative per sha256 so a
         # non-matching earlier copy never hides a matching later copy.
