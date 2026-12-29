@@ -4,6 +4,7 @@
 
 {% block head %}
 <link rel="stylesheet" href="{{ static_url('clustering-shared.css') }}">
+<link rel="stylesheet" href="{{ static_url('lightbox.css') }}">
 <style>
   .rename-form {
     display: flex;
@@ -35,9 +36,12 @@
   </form>
 </div>
 
-<div class="member-grid">
+<div class="member-grid" id="face-member-grid">
   {% for asset in assets %}
-  <div class="member-card{% if asset.is_representative %} is-rep{% endif %}" data-lb-id="{{ asset.asset_id }}">
+  <div class="member-card{% if asset.is_representative %} is-rep{% endif %}"
+       data-lb-id="{{ asset.asset_id }}"
+       data-lb-src="/image/{{ asset.asset_id }}"
+       data-lb-title="{{ asset.filename }}">
     <a href="/assets/{{ asset.asset_id }}">
       <img
         class="member-thumb"
@@ -60,7 +64,15 @@
   {% endfor %}
 </div>
 
+{% include "_lightbox.html" %}
+
+<script src="{{ static_url('lightbox.js') }}"></script>
 <script>
+SharedLightbox.init({
+  gridEl: document.getElementById('face-member-grid'),
+  cardSelector: '.member-card[data-lb-id]',
+});
+
 function renameFaceCluster(event) {
   event.preventDefault();
   var input = document.getElementById('rename-input');

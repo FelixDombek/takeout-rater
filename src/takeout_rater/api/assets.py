@@ -483,6 +483,9 @@ def browse_assets(
     view: str = "grid",
     folder: str | None = None,
     subfolders: str = "1",
+    similar_to: int | None = None,
+    similar_method: str = "clip",
+    similar_threshold: str | None = None,
     partial: str = "0",
     cursor_dir: str | None = None,
     cursor_key: str | None = None,
@@ -527,7 +530,17 @@ def browse_assets(
 
     search_query = effective_q.strip()
     search_active = bool(search_query)
-    ranked_search_active = search_active and effective_mode == "visual"
+    similar_ref_asset: AssetRow | None = (
+        get_asset_by_id(conn, similar_to)
+        if (similar_to is not None and not search_active)
+        else None
+    )
+    similar_active = similar_ref_asset is not None
+    eff_similar_method = (
+        similar_method if similar_method in ("clip", "siglip2", "phash") else "clip"
+    )
+    eff_similar_threshold = _parse_score(similar_threshold) if similar_active else None
+    ranked_search_active = (search_active and effective_mode == "visual") or similar_active
 
     eff_min_sim = _parse_score(min_sim) if effective_mode == "visual" else None
     eff_top_k = 200
@@ -594,6 +607,7 @@ def browse_assets(
     # snippet_map: FTS5 match snippet HTML.
     score_map: dict[int, float] = {}
     sim_map: dict[int, float] = {}
+    sim_bits_map: dict[int, int] = {}
     snippet_map: dict[int, object] = {}
     search_error: str | None = None
     search_notice: dict[str, str] | None = None
@@ -641,7 +655,72 @@ def browse_assets(
     # Determine whether we are in multi-sort mode.
     use_multi_sort = sort_parsed is not None and len(extra_criteria) > 0
 
-    if ranked_search_active and effective_mode == "visual":
+    if similar_active:
+        assert similar_ref_asset is not None
+        from takeout_rater.clustering.similarity import find_similar_by_asset
+
+        sim_rows = find_similar_by_asset(
+            conn,
+            similar_ref_asset.id,
+            method=eff_similar_method,
+            metric="cosine",
+            threshold=eff_similar_threshold,
+        )
+        has_sql_filter = bool(
+            fav_filter is not None or place is not None or files is not None or all_score_criteria
+        )
+        if has_sql_filter and sim_rows:
+            allowed = list_matching_asset_ids(
+                conn,
+                favorited=fav_filter,
+                place=place,
+                files=files,
+                score_criteria=all_score_criteria or None,
+            )
+            sim_rows = [r for r in sim_rows if int(r["asset_id"]) in allowed]
+
+        if not sim_rows:
+            assets = []
+            count_total = lambda: 0  # noqa: E731
+        elif sort_by_date or all_score_criteria:
+            cand_id_list = [int(r["asset_id"]) for r in sim_rows]
+            assets, sim_total, score_map = list_assets_from_ids(
+                conn,
+                cand_id_list,
+                sort_by_date=sort_by_date,
+                sort_desc=eff_desc,
+                score_criteria=all_score_criteria or None,
+                limit=fetch_limit,
+                offset=offset,
+            )
+            score_by_id = {int(r["asset_id"]): r["score"] for r in sim_rows}
+            if eff_similar_method == "phash":
+                sim_bits_map = {a.id: int(score_by_id[a.id]) for a in assets if a.id in score_by_id}
+            else:
+                sim_map = {
+                    a.id: round(float(score_by_id[a.id]), 3) for a in assets if a.id in score_by_id
+                }
+            count_total = lambda _t=sim_total: _t  # noqa: E731
+        else:
+            page_rows = sim_rows[offset : offset + fetch_limit]
+            ordered_ids = [int(r["asset_id"]) for r in page_rows]
+            by_id = get_assets_by_ids(conn, ordered_ids)
+            assets = [by_id[aid] for aid in ordered_ids if aid in by_id]
+            if eff_similar_method == "phash":
+                sim_bits_map = {
+                    int(r["asset_id"]): int(r["score"])
+                    for r in page_rows
+                    if int(r["asset_id"]) in by_id
+                }
+            else:
+                sim_map = {
+                    int(r["asset_id"]): round(float(r["score"]), 3)
+                    for r in page_rows
+                    if int(r["asset_id"]) in by_id
+                }
+            n_sim = len(sim_rows)
+            count_total = lambda _t=n_sim: _t  # noqa: E731
+    elif ranked_search_active and effective_mode == "visual":
         import numpy as np
 
         from takeout_rater.api.search import _get_search_index, _resolve_model
@@ -943,6 +1022,7 @@ def browse_assets(
                 "has_more": has_more,
                 "score_map": score_map,
                 "sim_map": sim_map,
+                "sim_bits_map": sim_bits_map,
                 "snippet_map": snippet_map,
                 "thumb_v": thumb_v,
             },
@@ -1021,6 +1101,7 @@ def browse_assets(
             "sort_options": sort_options,
             "score_map": score_map,
             "sim_map": sim_map,
+            "sim_bits_map": sim_bits_map,
             "snippet_map": snippet_map,
             "thumb_v": thumb_v,
             "min_score": eff_min,
@@ -1053,7 +1134,11 @@ def browse_assets(
             "name_not": invert_active,
             "name_error": name_error,
             "excluded_folders": excluded_folders,
-            "filters_active": bool(files or place or fav_filter or search_active),
+            "filters_active": bool(files or place or fav_filter or search_active or similar_active),
+            "similar_active": similar_active,
+            "similar_ref_asset": similar_ref_asset,
+            "similar_method": eff_similar_method,
+            "similar_threshold": eff_similar_threshold,
             "place": place,
             "place_facets": place_facets,
             "places_total": places_total,
@@ -1208,28 +1293,90 @@ def _encode_terms_for_model(
 def _get_vocab_matrix(
     request: Request,
     model_key: str,
+    *,
+    vocab: str = "small",
 ) -> tuple[__import__("numpy").ndarray, list[str]] | None:  # type: ignore[name-defined]
-    """Return the cached ``(vocab_matrix, vocab_terms)`` pair for *model_key*."""
+    """Return the cached ``(vocab_matrix, vocab_terms)`` pair for *vocab* and *model_key*."""
     from takeout_rater.embeddings.search_backbones import SIGLIP2_MODEL_KEY
+    from takeout_rater.tagging.vocabularies import get_vocab_matrix as _load_disk_vocab_matrix
 
-    attr = "siglip2_vocab_matrix" if model_key == SIGLIP2_MODEL_KEY else "clip_vocab_matrix"
-    cached = getattr(request.app.state, attr, None)
-    if cached is not None:
-        return cached
-
-    with _VOCAB_MATRIX_LOCK:
+    # Preserve legacy app.state attributes for the default "small" vocabulary so
+    # existing callers and tests injecting mock matrices keep working.
+    if vocab == "small":
+        attr = "siglip2_vocab_matrix" if model_key == SIGLIP2_MODEL_KEY else "clip_vocab_matrix"
         cached = getattr(request.app.state, attr, None)
         if cached is not None:
             return cached
 
-        from takeout_rater.scoring.scorers.clip_vocab import CLIP_VOCAB_TERMS
+    raw_cache = getattr(request.app.state, "vocab_matrices", None)
+    cache_map: dict[tuple[str, str], tuple[object, list[str]]] = (
+        raw_cache if isinstance(raw_cache, dict) else {}
+    )
+    cache_key = (vocab, model_key)
+    if cache_key in cache_map:
+        return cache_map[cache_key]  # type: ignore[return-value]
 
-        terms = list(CLIP_VOCAB_TERMS)
+    with _VOCAB_MATRIX_LOCK:
+        if vocab == "small":
+            attr = "siglip2_vocab_matrix" if model_key == SIGLIP2_MODEL_KEY else "clip_vocab_matrix"
+            cached = getattr(request.app.state, attr, None)
+            if cached is not None:
+                return cached
+        raw_cache = getattr(request.app.state, "vocab_matrices", None)
+        if not isinstance(raw_cache, dict):
+            raw_cache = {}
+            request.app.state.vocab_matrices = raw_cache
+        cache_map = raw_cache
+        if cache_key in cache_map:
+            return cache_map[cache_key]  # type: ignore[return-value]
+
+        result = _load_disk_vocab_matrix(
+            vocab,
+            model_key,
+            _encode_terms_for_model,
+            use_disk_cache=(vocab != "small"),
+        )
+        if result is None:
+            return None
+        cache_map[cache_key] = result
+        if vocab == "small":
+            attr = "siglip2_vocab_matrix" if model_key == SIGLIP2_MODEL_KEY else "clip_vocab_matrix"
+            setattr(request.app.state, attr, result)
+        return result
+
+
+def _get_harvested_vocab_matrix(
+    request: Request,
+    conn: sqlite3.Connection,
+    model_key: str,
+) -> tuple[__import__("numpy").ndarray, list[str], int] | None:  # type: ignore[name-defined]
+    """Return cached ``(matrix, terms, harvested_count)`` scoped to the active library & backbone."""
+    from takeout_rater.tagging.harvest import harvest_library_terms
+
+    lib_key = str(getattr(request.app.state, "db_path", "") or "")
+    cache_key = (lib_key, model_key)
+    raw_cache = getattr(request.app.state, "harvested_vocab_matrices", None)
+    cache_map: dict[tuple[str, str], tuple[object, list[str], int]] = (
+        raw_cache if isinstance(raw_cache, dict) else {}
+    )
+    if cache_key in cache_map:
+        return cache_map[cache_key]  # type: ignore[return-value]
+
+    with _VOCAB_MATRIX_LOCK:
+        raw_cache = getattr(request.app.state, "harvested_vocab_matrices", None)
+        if not isinstance(raw_cache, dict):
+            raw_cache = {}
+            request.app.state.harvested_vocab_matrices = raw_cache
+        cache_map = raw_cache
+        if cache_key in cache_map:
+            return cache_map[cache_key]  # type: ignore[return-value]
+
+        terms, harvested_count = harvest_library_terms(conn)
         matrix = _encode_terms_for_model(terms, model_key)
         if matrix is None:
             return None
-        result = (matrix, terms)
-        setattr(request.app.state, attr, result)
+        result = (matrix, terms, harvested_count)
+        cache_map[cache_key] = result
         return result
 
 
@@ -1333,45 +1480,179 @@ def get_clip_words(
     request: Request,
     top_k: int = 20,
     model: str = "auto",
+    mode: str | None = None,
+    vocab: str | None = None,
     conn: sqlite3.Connection = Depends(_get_conn),  # noqa: B008
+    photos_root: Path | None = Depends(_get_photos_root),  # noqa: B008
 ) -> JSONResponse:
-    """Return the top-K visual concepts matching this asset's embedding.
+    """Return the top-K tag-cloud words for *asset_id* using the configured tag source.
 
-    Compares the stored image embedding (SigLIP 2 or CLIP) against a curated
-    vocabulary of visual concept phrases (predefined terms plus any user-defined
-    tags) using cosine similarity and returns the best matches.
+    The active source is controlled from the Semantics page (``config.json``)
+    and can optionally be overridden per request via ``mode`` / ``vocab``:
 
-    Query parameters:
-    - ``top_k``: Number of top matches to return (default 20, max 100).
-    - ``model``: ``"auto"`` (default — prefers SigLIP 2 when stored and available,
-      else CLIP), ``"siglip2"``, or ``"clip"``.
-
-    Returns JSON ``{"words": [{"word": str, "score": float, "user_tag": bool}, ...],
-    "model": "siglip2"|"clip", "available_models": [...]}`` or
-    ``{"words": [], "error": "no_embedding", ...}`` when no embedding is stored.
+    - ``mode="vocab"`` (default): compares stored CLIP/SigLIP 2 embedding
+      against ``vocab`` (``"small"`` | ``"ram"`` | ``"openimages"``) + user tags.
+    - ``mode="harvested"``: compares stored CLIP/SigLIP 2 embedding against
+      terms harvested from this library's captions & AI prompts + base/user tags.
+    - ``mode="tagger"``: returns calibrated tags from WD-EVA02-Large-Tagger-v3
+      (stored in ``asset_tags`` or computed on demand for this photo).
+    - ``mode="caption"``: extracts open-vocabulary keywords directly from this
+      photo's stored Florence-2 caption and/or PNGInfo/EXIF prompt.
     """
     import numpy as np
 
-    top_k = max(1, min(top_k, 100))
+    from takeout_rater.config import TAG_CLOUD_MODES, TAG_CLOUD_VOCABS, get_tag_cloud_settings
+    from takeout_rater.db.queries import get_asset_tags
+    from takeout_rater.tagging.harvest import extract_photo_keywords
+    from takeout_rater.tagging.vocabularies import VOCAB_LABELS
+    from takeout_rater.tagging.wd_tagger import (
+        WD_TAGGER_MODEL_ID,
+        tag_single_asset,
+    )
+    from takeout_rater.tagging.wd_tagger import (
+        is_available as _wd_available,
+    )
 
+    top_k = max(1, min(top_k, 100))
+    cfg = get_tag_cloud_settings()
+    eff_mode = mode if (mode in TAG_CLOUD_MODES) else str(cfg["mode"])
+    eff_vocab = vocab if (vocab in TAG_CLOUD_VOCABS) else str(cfg["vocab"])
+    raw_thr = cfg.get("tagger_threshold", 0.35)
+    tagger_thr = float(raw_thr) if isinstance(raw_thr, (int, float)) else 0.35
+
+    # ── Mode 4: Open-vocabulary keywords from caption & AI prompt ──────────
+    if eff_mode == "caption":
+        asset = get_asset_by_id(conn, asset_id)
+        if asset is None:
+            raise HTTPException(status_code=404, detail=f"Asset {asset_id} not found")
+        cap_row = get_asset_caption(conn, asset_id)
+        cap_text = cap_row["caption"] if cap_row else None
+        stored_meta = get_asset_metadata(conn, asset_id)
+        if stored_meta is not None:
+            exif_data = stored_meta["exif_json"]
+            pnginfo_entries = deserialize_pnginfo(stored_meta["pnginfo_json"])
+        else:
+            exif_data, pnginfo_entries = _read_image_metadata(photos_root, asset)
+        pnginfo_entries = enrich_pnginfo_entries(pnginfo_entries)
+        exif_parsed_params = extract_sd_params_from_exif(exif_data)
+        words = extract_photo_keywords(cap_text, pnginfo_entries, exif_parsed_params, top_k=top_k)
+        return JSONResponse(
+            {
+                "words": words,
+                "mode": "caption",
+                "mode_label": "Caption & Prompt Keywords",
+                "model": "caption",
+                "available_models": [],
+                "empty_hint": (
+                    "No caption or AI prompt stored for this photo yet. "
+                    "Run Auto-Captioning on the Jobs page."
+                ),
+            }
+        )
+
+    # ── Mode 3: Dedicated multi-label tagger (WD-EVA02-Large-Tagger-v3) ────
+    if eff_mode == "tagger":
+        asset = get_asset_by_id(conn, asset_id)
+        if asset is None:
+            raise HTTPException(status_code=404, detail=f"Asset {asset_id} not found")
+        stored_tags = get_asset_tags(conn, asset_id, WD_TAGGER_MODEL_ID)
+        if stored_tags is None:
+            if not _wd_available():
+                return JSONResponse(
+                    {
+                        "words": [],
+                        "mode": "tagger",
+                        "mode_label": "WD-EVA02 Tagger",
+                        "model": "wd-eva02",
+                        "available_models": [],
+                        "error": "tagger_unavailable",
+                        "empty_hint": "WD-EVA02 tagger requires torch, timm, and huggingface_hub.",
+                    }
+                )
+            try:
+                thumbs_dir = getattr(request.app.state, "thumbs_dir", None)
+                stored_tags = tag_single_asset(
+                    conn, asset_id, asset.relpath, photos_root, thumbs_dir
+                )
+            except Exception as exc:  # noqa: BLE001
+                return JSONResponse(
+                    {
+                        "words": [],
+                        "mode": "tagger",
+                        "mode_label": "WD-EVA02 Tagger",
+                        "model": "wd-eva02",
+                        "available_models": [],
+                        "error": f"tagger_failed: {exc}",
+                        "empty_hint": f"Tagger failed: {exc}",
+                    }
+                )
+        filtered = [
+            {
+                "word": t["word"],
+                "score": round(float(t["score"]), 4),
+                "category": t.get("category", "general"),
+                "user_tag": False,
+            }
+            for t in (stored_tags or [])
+            if float(t["score"]) >= tagger_thr
+        ][:top_k]
+        return JSONResponse(
+            {
+                "words": filtered,
+                "mode": "tagger",
+                "mode_label": f"WD-EVA02 Tagger (≥ {int(round(tagger_thr * 100))}%)",
+                "model": "wd-eva02",
+                "threshold": tagger_thr,
+                "available_models": [],
+                "empty_hint": (
+                    f"No tags reached ≥ {int(round(tagger_thr * 100))}% confidence. "
+                    "Lower the threshold on the Semantics page."
+                ),
+            }
+        )
+
+    # ── Modes 1 & 2: Embedding-based (CLIP / SigLIP 2) ─────────────────────
     short_name, model_key, blob, available = _resolve_asset_embedding_backbone(
         conn, request, asset_id, model, require_text_model=True
     )
-    meta = {"model": short_name, "available_models": available}
+    meta: dict[str, object] = {
+        "model": short_name,
+        "available_models": available,
+        "mode": eff_mode,
+        "vocab": eff_vocab if eff_mode == "vocab" else "harvested",
+        "mode_label": (
+            VOCAB_LABELS.get(eff_vocab, eff_vocab)
+            if eff_mode == "vocab"
+            else "Library-harvested vocabulary"
+        ),
+    }
     if blob is None:
         return JSONResponse({"words": [], "error": "no_embedding", **meta})
 
     from takeout_rater.embeddings.search_backbones import SIGLIP2_MODEL_KEY
 
-    vocab = (
-        _get_vocab_matrix(request, SIGLIP2_MODEL_KEY)
-        if model_key == SIGLIP2_MODEL_KEY
-        else _get_clip_vocab_matrix(request)
-    )
-    if vocab is None:
-        return JSONResponse({"words": [], "error": "clip_unavailable", **meta})
-
-    vocab_matrix, vocab_terms = vocab
+    if eff_mode == "harvested":
+        try:
+            harv = _get_harvested_vocab_matrix(request, conn, model_key)
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse({"words": [], "error": f"vocab_error: {exc}", **meta})
+        if harv is None:
+            return JSONResponse({"words": [], "error": "clip_unavailable", **meta})
+        vocab_matrix, vocab_terms, harvested_count = harv
+        meta["harvested_count"] = harvested_count
+        meta["mode_label"] = f"Library-harvested (+{harvested_count:,} terms)"
+    else:
+        try:
+            if eff_vocab == "small" and model_key != SIGLIP2_MODEL_KEY:
+                vocab_res = _get_clip_vocab_matrix(request)
+            else:
+                vocab_res = _get_vocab_matrix(request, model_key, vocab=eff_vocab)
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse({"words": [], "error": f"vocab_error: {exc}", **meta})
+        if vocab_res is None:
+            return JSONResponse({"words": [], "error": "clip_unavailable", **meta})
+        vocab_matrix, vocab_terms = vocab_res
+        meta["vocab_size"] = len(vocab_terms)
 
     dim = int(vocab_matrix.shape[1])
     expected_bytes = dim * 4  # float32 = 4 bytes each
@@ -1383,10 +1664,9 @@ def get_clip_words(
     if norm > 0:
         image_vec /= norm
 
-    # Build combined matrix: predefined vocab + user-defined tags
+    # Build combined matrix: active vocabulary + user-defined custom tags
     user_tags = list_clip_user_tags(conn)
     user_tag_set = set(user_tags)
-    # Filter out user tags that duplicate predefined terms to avoid overlap
     vocab_terms_set = set(vocab_terms)
     novel_user_tags = [t for t in user_tags if t not in vocab_terms_set]
 

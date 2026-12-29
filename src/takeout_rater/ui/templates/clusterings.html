@@ -439,7 +439,7 @@
   }
 
   function applyEmbeddingDefaults(method) {
-    var cosDefault = method === 'siglip2' ? 0.85 : 0.90;
+    var cosDefault = method === 'siglip2' ? 0.94 : 0.90;
     var cosInp = document.getElementById('clip-threshold');
     if (cosInp) cosInp.value = cosDefault.toFixed(2);
     syncAngleFromCosine(cosDefault);
@@ -465,7 +465,7 @@
       var method = activeMethodBtn ? activeMethodBtn.dataset.method : 'phash';
       body.method = method;
       if (method === 'clip' || method === 'siglip2') {
-        var defaultThr = method === 'siglip2' ? 0.85 : 0.90;
+        var defaultThr = method === 'siglip2' ? 0.94 : 0.90;
         var parsedThr = parseFloat(document.getElementById('clip-threshold').value);
         body.clip_metric    = 'cosine';
         body.clip_threshold = Number.isFinite(parsedThr) ? parsedThr : defaultThr;

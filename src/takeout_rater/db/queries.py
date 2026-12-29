@@ -5257,3 +5257,164 @@ def list_folder_tree(
         "root_total_count": root_node["total_count"],
         "folders": root_node["children"],
     }
+
+
+# ---------------------------------------------------------------------------
+# Multi-label tagger storage (asset_tags, schema v30)
+# ---------------------------------------------------------------------------
+
+
+def upsert_asset_tags(
+    conn: sqlite3.Connection,
+    asset_id: int,
+    model_id: str,
+    tags: list[dict[str, Any]],
+    *,
+    commit: bool = True,
+) -> None:
+    """Insert or replace predicted multi-label tags for *asset_id*."""
+    import json
+
+    compact = [
+        [str(t["word"]), round(float(t["score"]), 4), str(t.get("category", "general"))]
+        for t in tags
+    ]
+    conn.execute(
+        "INSERT INTO asset_tags (asset_id, model_id, tags_json, tagged_at)"
+        " VALUES (?, ?, ?, ?)"
+        " ON CONFLICT(asset_id, model_id) DO UPDATE SET"
+        "   tags_json = excluded.tags_json,"
+        "   tagged_at = excluded.tagged_at",
+        (asset_id, model_id, json.dumps(compact, ensure_ascii=False), int(time.time())),
+    )
+    if commit:
+        conn.commit()
+
+
+def bulk_upsert_asset_tags(
+    conn: sqlite3.Connection,
+    model_id: str,
+    rows: list[tuple[int, list[dict[str, Any]]]],
+) -> None:
+    """Bulk-upsert multi-label tags for multiple assets in one transaction."""
+    if not rows:
+        return
+    import json
+
+    now = int(time.time())
+    payload = [
+        (
+            aid,
+            model_id,
+            json.dumps(
+                [
+                    [str(t["word"]), round(float(t["score"]), 4), str(t.get("category", "general"))]
+                    for t in tags
+                ],
+                ensure_ascii=False,
+            ),
+            now,
+        )
+        for aid, tags in rows
+    ]
+    conn.executemany(
+        "INSERT INTO asset_tags (asset_id, model_id, tags_json, tagged_at)"
+        " VALUES (?, ?, ?, ?)"
+        " ON CONFLICT(asset_id, model_id) DO UPDATE SET"
+        "   tags_json = excluded.tags_json,"
+        "   tagged_at = excluded.tagged_at",
+        payload,
+    )
+    conn.commit()
+
+
+def get_asset_tags(
+    conn: sqlite3.Connection,
+    asset_id: int,
+    model_id: str,
+) -> list[dict[str, Any]] | None:
+    """Return stored multi-label tags for *asset_id*, or ``None`` if not tagged yet."""
+    import json
+
+    try:
+        row = conn.execute(
+            "SELECT tags_json FROM asset_tags WHERE asset_id = ? AND model_id = ?",
+            (asset_id, model_id),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    if row is None:
+        return None
+    try:
+        raw = json.loads(row[0])
+    except (TypeError, ValueError):
+        return []
+    out: list[dict[str, Any]] = []
+    for entry in raw:
+        if isinstance(entry, list) and len(entry) >= 2:
+            out.append(
+                {
+                    "word": str(entry[0]),
+                    "score": float(entry[1]),
+                    "category": str(entry[2]) if len(entry) >= 3 else "general",
+                }
+            )
+    return out
+
+
+def get_asset_tagger_stats(conn: sqlite3.Connection, model_id: str) -> dict[str, int]:
+    """Return ``{"total_assets": int, "tagged": int}`` for *model_id*."""
+    total = int(conn.execute("SELECT COUNT(*) FROM assets").fetchone()[0])
+    try:
+        tagged = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM asset_tags WHERE model_id = ?",
+                (model_id,),
+            ).fetchone()[0]
+        )
+    except sqlite3.OperationalError:
+        tagged = 0
+    return {"total_assets": total, "tagged": tagged}
+
+
+def list_assets_for_tagging(
+    conn: sqlite3.Connection,
+    model_id: str,
+    *,
+    rescore: bool = False,
+) -> list[tuple[int, str]]:
+    """Return ``(asset_id, relpath)`` pairs to process with the multi-label tagger."""
+    if rescore:
+        rows = conn.execute("SELECT id, relpath FROM assets ORDER BY id").fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT a.id, a.relpath FROM assets a"
+            " LEFT JOIN asset_tags t ON t.asset_id = a.id AND t.model_id = ?"
+            " WHERE t.asset_id IS NULL"
+            " ORDER BY a.id",
+            (model_id,),
+        ).fetchall()
+    return [(int(r[0]), str(r[1])) for r in rows]
+
+
+def list_harvestable_corpus_rows(
+    conn: sqlite3.Connection,
+) -> list[tuple[str | None, str | None, str | None]]:
+    """Return ``(caption, pnginfo_json, exif_json)`` rows for library vocabulary harvesting."""
+    rows: list[tuple[str | None, str | None, str | None]] = []
+    try:
+        cap_rows = conn.execute("SELECT caption FROM asset_captions WHERE caption != ''").fetchall()
+        for r in cap_rows:
+            rows.append((str(r[0]), None, None))
+    except sqlite3.OperationalError:
+        pass
+    try:
+        meta_rows = conn.execute(
+            "SELECT pnginfo_json, exif_json FROM asset_metadata"
+            " WHERE pnginfo_json IS NOT NULL OR exif_json IS NOT NULL"
+        ).fetchall()
+        for r in meta_rows:
+            rows.append((None, r[0], r[1]))
+    except sqlite3.OperationalError:
+        pass
+    return rows

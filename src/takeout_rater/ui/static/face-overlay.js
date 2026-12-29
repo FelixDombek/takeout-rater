@@ -401,6 +401,33 @@ window.FaceOverlay = (function () {
     };
   }
 
+  function renderTagCloudInto(section, words, mode, minOpacity, opacitySpan, minFontRem, fontSpanRem) {
+    var maxScore = words[0].score || 1;
+    var cloud = document.createElement('div');
+    cloud.className = 'lb-clip-cloud';
+    words.forEach(function (w) {
+      var tag = document.createElement('span');
+      var cls = 'lb-clip-tag';
+      if (w.user_tag) cls += ' lb-clip-tag--user';
+      if (w.category === 'character') cls += ' lb-clip-tag--char';
+      tag.className = cls;
+      var rel = maxScore > 0 ? Math.max(0, Math.min(1, w.score / maxScore)) : 0.5;
+      tag.style.opacity = (minOpacity + opacitySpan * rel).toFixed(2);
+      tag.style.fontSize = (minFontRem + fontSpanRem * rel).toFixed(2) + 'rem';
+      if (mode === 'tagger') {
+        var pct = (w.score * 100).toFixed(1) + '%';
+        tag.title = (w.category === 'character' ? 'character \u2014 ' : '') + 'confidence: ' + pct;
+      } else if (mode === 'caption') {
+        tag.title = 'from ' + (w.source || 'caption');
+      } else {
+        tag.title = (w.user_tag ? 'custom tag \u2014 ' : '') + 'score: ' + w.score.toFixed(4);
+      }
+      tag.textContent = w.word;
+      cloud.appendChild(tag);
+    });
+    section.appendChild(cloud);
+  }
+
   function loadTagClouds(panel, signal, opts) {
     if (!panel || panel.dataset.loaded === '1' || panel.dataset.loading === '1') return;
     panel.dataset.loading = '1';
@@ -417,53 +444,85 @@ window.FaceOverlay = (function () {
       return;
     }
 
-    var promises = sections.map(function (section) {
-      var model = section.dataset.model || 'clip';
-      var loadingEl = section.querySelector('.lb-clip-loading');
-      var emptyEl = section.querySelector('.lb-clip-empty');
+    sections.forEach(function (sec) {
+      sec.style.display = '';
+      var loadingEl = sec.querySelector('.lb-clip-loading');
+      var emptyEl = sec.querySelector('.lb-clip-empty');
       if (loadingEl) loadingEl.style.display = '';
       if (emptyEl) emptyEl.style.display = 'none';
-      section.querySelectorAll('.lb-clip-cloud').forEach(function (el) { el.remove(); });
-
-      return fetch(
-        '/api/assets/' + assetId + '/clip-words?top_k=30&model=' + encodeURIComponent(model),
-        fetchOpts
-      )
-        .then(function (r) { return r.json(); })
-        .then(function (data) {
-          if (!section.isConnected) return;
-          if (loadingEl) loadingEl.style.display = 'none';
-          if (!data.words || data.words.length === 0) {
-            if (emptyEl) emptyEl.style.display = '';
-            return;
-          }
-          var maxScore = data.words[0].score || 1;
-          var cloud = document.createElement('div');
-          cloud.className = 'lb-clip-cloud';
-          data.words.forEach(function (w) {
-            var tag = document.createElement('span');
-            tag.className = 'lb-clip-tag' + (w.user_tag ? ' lb-clip-tag--user' : '');
-            var rel = w.score / maxScore;
-            tag.style.opacity = (minOpacity + opacitySpan * rel).toFixed(2);
-            tag.style.fontSize = (minFontRem + fontSpanRem * rel).toFixed(2) + 'rem';
-            tag.title = (w.user_tag ? 'custom tag \u2014 ' : '') + 'score: ' + w.score.toFixed(4);
-            tag.textContent = w.word;
-            cloud.appendChild(tag);
-          });
-          section.appendChild(cloud);
-        })
-        .catch(function (err) {
-          if (err && err.name === 'AbortError') return;
-          if (!section.isConnected) return;
-          if (loadingEl) loadingEl.style.display = 'none';
-          if (emptyEl) emptyEl.style.display = '';
-        });
+      sec.querySelectorAll('.lb-clip-cloud').forEach(function (el) { el.remove(); });
     });
 
-    Promise.all(promises).then(function () {
-      delete panel.dataset.loading;
-      if (panel.isConnected) panel.dataset.loaded = '1';
-    });
+    function fillSection(section, data, fallbackLabel) {
+      if (!section.isConnected) return;
+      var loadingEl = section.querySelector('.lb-clip-loading');
+      var emptyEl = section.querySelector('.lb-clip-empty');
+      var headingEl = section.querySelector('.lb-tags-heading');
+      if (loadingEl) loadingEl.style.display = 'none';
+      if (headingEl && data && data.mode_label) {
+        if (data.mode === 'tagger' || data.mode === 'caption') {
+          var icon = data.mode === 'tagger' ? '\ud83c\udff7 ' : '\ud83d\udcac ';
+          headingEl.textContent = icon + data.mode_label;
+        } else if (fallbackLabel) {
+          headingEl.textContent = fallbackLabel + ' \u00b7 ' + data.mode_label;
+        }
+      }
+      if (!data || !data.words || data.words.length === 0) {
+        if (emptyEl) {
+          if (data && data.empty_hint) emptyEl.textContent = data.empty_hint;
+          emptyEl.style.display = '';
+        }
+        return;
+      }
+      renderTagCloudInto(section, data.words, data.mode, minOpacity, opacitySpan, minFontRem, fontSpanRem);
+    }
+
+    var firstSec = sections[0];
+    var firstModel = firstSec.dataset.model || 'clip';
+    var firstLabel = firstModel === 'siglip2' ? '\u2728 SigLIP 2' : '\ud83e\ude9f CLIP';
+
+    fetch('/api/assets/' + assetId + '/clip-words?top_k=30&model=' + encodeURIComponent(firstModel), fetchOpts)
+      .then(function (r) { return r.json(); })
+      .then(function (data) {
+        if (!panel.isConnected) return;
+        var singleSource = data && (data.mode === 'tagger' || data.mode === 'caption');
+        if (singleSource) {
+          // Single non-embedding tag source: show one clean section, hide duplicate backbone & embed canvas.
+          var embedWrap = firstSec.querySelector('.lb-embed-wrap');
+          if (embedWrap) embedWrap.style.display = 'none';
+          sections.slice(1).forEach(function (sec) { sec.style.display = 'none'; });
+          fillSection(firstSec, data, firstLabel);
+          return;
+        }
+
+        fillSection(firstSec, data, firstLabel);
+
+        // Dual-backbone embedding mode: also fetch remaining sections (e.g. SigLIP 2).
+        return Promise.all(
+          sections.slice(1).map(function (section) {
+            var model = section.dataset.model || 'siglip2';
+            var label = model === 'siglip2' ? '\u2728 SigLIP 2' : '\ud83e\ude9f CLIP';
+            return fetch(
+              '/api/assets/' + assetId + '/clip-words?top_k=30&model=' + encodeURIComponent(model),
+              fetchOpts
+            )
+              .then(function (r) { return r.json(); })
+              .then(function (d2) { fillSection(section, d2, label); })
+              .catch(function (err) {
+                if (err && err.name === 'AbortError') return;
+                fillSection(section, null, label);
+              });
+          })
+        );
+      })
+      .catch(function (err) {
+        if (err && err.name === 'AbortError') return;
+        sections.forEach(function (sec) { fillSection(sec, null, null); });
+      })
+      .finally(function () {
+        delete panel.dataset.loading;
+        if (panel.isConnected) panel.dataset.loaded = '1';
+      });
   }
 
   // Delegated toggle for parsed PNGInfo table <-> raw text (works in both

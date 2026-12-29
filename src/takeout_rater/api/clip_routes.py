@@ -47,9 +47,12 @@ from takeout_rater.clustering.embedding_map_progress import (
     load_timings,
     save_timings,
 )
+from takeout_rater.config import get_tag_cloud_settings, set_tag_cloud_settings
 from takeout_rater.db.queries import (
     CLIP_L14_MODEL_KEY,
     delete_clip_user_tag,
+    get_asset_tagger_stats,
+    get_caption_stats,
     insert_clip_user_tag,
     list_clip_user_tags,
     list_image_embedding_asset_ids,
@@ -61,8 +64,10 @@ router = APIRouter()
 _log = logging.getLogger(__name__)
 
 _JOB_TYPE = "embedding_map"
+_TAGGER_JOB_TYPE = "wd_tagger"
 _TIMINGS_FILENAME = "embedding-map-timings.json"
 _build_lock = threading.Lock()
+_tagger_lock = threading.Lock()
 
 
 def _get_conn(request: Request) -> Generator[sqlite3.Connection, None, None]:
@@ -337,3 +342,224 @@ def get_embedding_map(request: Request) -> JSONResponse:
     if result is None:
         raise HTTPException(status_code=404, detail="The map has not been built yet.")
     return JSONResponse(result)
+
+
+# ---------------------------------------------------------------------------
+# Tag Cloud Settings & Multi-Label Tagger Job
+# ---------------------------------------------------------------------------
+
+
+class _TagCloudSettingsRequest(BaseModel):
+    mode: Literal["vocab", "harvested", "tagger", "caption"] | None = None
+    vocab: Literal["small", "ram", "openimages"] | None = None
+    tagger_threshold: float | None = Field(default=None, ge=0.05, le=0.95)
+
+
+class _StartTaggerRequest(BaseModel):
+    rescore: bool = False
+
+
+def _tagger_job_snapshot(request: Request) -> dict[str, object]:
+    jobs = _get_jobs(request)
+    job = jobs.get(_TAGGER_JOB_TYPE)
+    if job is None:
+        return {
+            "running": False,
+            "done": False,
+            "cancelled": False,
+            "processed": 0,
+            "total": 0,
+            "message": "",
+            "error": None,
+        }
+    return {
+        "running": job.running,
+        "done": job.done,
+        "cancelled": job.cancel_event.is_set(),
+        "processed": job.processed,
+        "total": job.total,
+        "message": job.message,
+        "error": job.error,
+    }
+
+
+def _tag_settings_payload(request: Request, conn: sqlite3.Connection) -> dict[str, object]:
+    from takeout_rater.tagging.harvest import harvest_library_terms
+    from takeout_rater.tagging.vocabularies import get_vocab_status
+    from takeout_rater.tagging.wd_tagger import WD_TAGGER_MODEL_ID
+    from takeout_rater.tagging.wd_tagger import is_available as wd_available
+
+    settings = get_tag_cloud_settings()
+    vocabs = get_vocab_status()
+    cap_stats = get_caption_stats(conn)
+    tagger_stats = get_asset_tagger_stats(conn, WD_TAGGER_MODEL_ID)
+
+    # Lightweight cached count of harvested terms scoped per active library
+    lib_key = str(getattr(request.app.state, "db_path", "") or "")
+    counts_map = getattr(request.app.state, "harvested_term_counts", None)
+    if not isinstance(counts_map, dict):
+        counts_map = {}
+        request.app.state.harvested_term_counts = counts_map
+    cached_harv_count = counts_map.get(lib_key)
+    if cached_harv_count is None:
+        _, cached_harv_count = harvest_library_terms(conn)
+        counts_map[lib_key] = cached_harv_count
+
+    return {
+        "settings": settings,
+        "vocabs": vocabs,
+        "harvest": {
+            "harvested_count": cached_harv_count,
+        },
+        "tagger": {
+            "available": wd_available(),
+            "model_id": WD_TAGGER_MODEL_ID,
+            **tagger_stats,
+            "job": _tagger_job_snapshot(request),
+        },
+        "captions": cap_stats,
+    }
+
+
+@router.get("/api/clip/tag-settings")
+def get_tag_settings(
+    request: Request,
+    conn: sqlite3.Connection = Depends(_get_conn),  # noqa: B008
+) -> JSONResponse:
+    """Return active tag-cloud settings and status for all 4 tag-cloud modes."""
+    return JSONResponse(_tag_settings_payload(request, conn))
+
+
+@router.post("/api/clip/tag-settings")
+def update_tag_settings(
+    body: _TagCloudSettingsRequest,
+    request: Request,
+    conn: sqlite3.Connection = Depends(_get_conn),  # noqa: B008
+) -> JSONResponse:
+    """Persist tag-cloud mode, vocabulary tier, and/or tagger threshold."""
+    try:
+        set_tag_cloud_settings(
+            mode=body.mode,
+            vocab=body.vocab,
+            tagger_threshold=body.tagger_threshold,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return JSONResponse(_tag_settings_payload(request, conn))
+
+
+@router.post("/api/clip/tag-settings/refresh-harvest")
+def refresh_harvested_vocab(
+    request: Request,
+    conn: sqlite3.Connection = Depends(_get_conn),  # noqa: B008
+) -> JSONResponse:
+    """Re-harvest terms from library captions & prompts and invalidate cached embeddings."""
+    from takeout_rater.tagging.harvest import harvest_library_terms
+
+    lib_key = str(getattr(request.app.state, "db_path", "") or "")
+    request.app.state.harvested_vocab_matrices = {}
+    _, count = harvest_library_terms(conn)
+    request.app.state.harvested_term_counts = {lib_key: count}
+    return JSONResponse(_tag_settings_payload(request, conn))
+
+
+@router.post("/api/tags/start", status_code=202)
+def start_wd_tagger(
+    request: Request,
+    body: _StartTaggerRequest | None = None,
+) -> JSONResponse:
+    """Start batch WD-EVA02-Large-Tagger-v3 inference in the background."""
+    from takeout_rater.tagging.wd_tagger import is_available as wd_available
+    from takeout_rater.tagging.wd_tagger import run_wd_tagger_job
+
+    db_path = _require_db(request)
+    if not wd_available():
+        raise HTTPException(
+            status_code=503,
+            detail="WD-EVA02 tagger requires torch, timm, and huggingface_hub.",
+        )
+
+    rescore = bool(body.rescore) if body is not None else False
+    jobs = _get_jobs(request)
+    with _tagger_lock:
+        existing = jobs.get(_TAGGER_JOB_TYPE)
+        if existing is not None and existing.running:
+            raise HTTPException(status_code=409, detail="Tagger job is already running.")
+
+        job = JobProgress(_TAGGER_JOB_TYPE)
+        job.running = True
+        job.message = "Starting WD-EVA02 tagger…"
+        jobs[_TAGGER_JOB_TYPE] = job
+
+    photos_root = getattr(request.app.state, "photos_root", None)
+    thumbs_dir = _configured_thumbs_dir(request)
+
+    def _worker() -> None:
+        conn = _open_worker_conn(db_path)
+        try:
+
+            def _on_progress(processed: int, total: int, msg: str) -> None:
+                job.processed = processed
+                job.total = total
+                job.message = msg
+
+            summary = run_wd_tagger_job(
+                conn,
+                photos_root,
+                thumbs_dir,
+                rescore=rescore,
+                on_progress=_on_progress,
+                is_cancelled=job.cancel_event.is_set,
+            )
+            if job.cancel_event.is_set():
+                job.message = f"Cancelled after tagging {summary['processed']:,} photo(s)."
+            else:
+                job.message = (
+                    f"Tagged {summary['processed']:,} photo(s)"
+                    + (f" ({summary['errors']} skipped)" if summary["errors"] else "")
+                    + "."
+                )
+            job.done = True
+        except Exception as exc:  # noqa: BLE001
+            _log.exception("WD tagger job failed")
+            job.error = str(exc)
+            job.message = f"Failed: {exc}"
+        finally:
+            job.running = False
+            conn.close()
+
+    threading.Thread(target=_worker, daemon=True, name="wd-tagger").start()
+    return JSONResponse(
+        {"status": "started", "job": _tagger_job_snapshot(request)}, status_code=202
+    )
+
+
+@router.get("/api/tags/status")
+def wd_tagger_status(
+    request: Request,
+    conn: sqlite3.Connection = Depends(_get_conn),  # noqa: B008
+) -> JSONResponse:
+    """Return WD-EVA02 tagger coverage and background job progress."""
+    from takeout_rater.tagging.wd_tagger import WD_TAGGER_MODEL_ID
+    from takeout_rater.tagging.wd_tagger import is_available as wd_available
+
+    stats = get_asset_tagger_stats(conn, WD_TAGGER_MODEL_ID)
+    return JSONResponse(
+        {
+            "available": wd_available(),
+            "model_id": WD_TAGGER_MODEL_ID,
+            **stats,
+            "job": _tagger_job_snapshot(request),
+        }
+    )
+
+
+@router.post("/api/tags/cancel")
+def cancel_wd_tagger(request: Request) -> JSONResponse:
+    """Request cancellation of a running WD-EVA02 tagging job."""
+    jobs = _get_jobs(request)
+    job = jobs.get(_TAGGER_JOB_TYPE)
+    if job is not None and job.running:
+        job.cancel_event.set()
+        job.message = "Cancelling…"
+    return JSONResponse({"job": _tagger_job_snapshot(request)})

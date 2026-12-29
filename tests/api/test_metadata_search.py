@@ -392,8 +392,8 @@ def test_detail_view_parsed_pnginfo_table_and_favorite_toggle(tmp_path: Path) ->
             assert f'data-favorite-asset-id="{aid}"' in r.text
             assert f'data-delete-asset-id="{aid}"' in r.text
             assert 'aria-pressed="false"' in r.text
-            assert 'id="img-overlay-fav"' in r.text
-            assert 'id="img-overlay-del"' in r.text
+            assert 'id="lb-fav"' in r.text
+            assert 'id="lb-del"' in r.text
         # Filename row is hidden when no distinct title is set.
         assert "<tr><td>Filename</td><td>sdnext.png</td></tr>" not in r.text
 

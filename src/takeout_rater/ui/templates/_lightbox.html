@@ -1,0 +1,130 @@
+{# ── Unified Lightbox & Detail Viewer ────────────────────────────────────
+   Included by browse.html, detail.html (standalone=true), album_detail.html,
+   cluster_detail.html, face_cluster_detail.html, smart_album_detail.html,
+   trip_detail.html, and map.html.
+   ────────────────────────────────────────────────────────────────────────── #}
+{% set _sa = lb_standalone | default(false) %}
+<div id="lightbox"
+     role="dialog"
+     aria-modal="true"
+     aria-label="Image viewer"
+     aria-hidden="{{ 'false' if _sa else 'true' }}"
+     class="{{ 'lb-standalone open' if _sa else '' }}"
+     {% if _sa %}data-standalone-asset-id="{{ asset.id }}"{% endif %}>
+  <div class="lb-container">
+    {# ── Left column: top bar + fixed-spacer scroll stage + floating hero ── #}
+    <div class="lb-left-col">
+      <div class="lb-topbar">
+        <div class="lb-stack-bar" id="lb-stack-bar"></div>
+        <div class="lb-topbar-actions" id="lb-topbar-actions">
+          <span id="lb-counter" class="lb-counter"></span>
+          {% if _sa %}
+          <button type="button"
+                  id="lb-del"
+                  class="lb-del{% if is_inflight_delete %} is-inflight-delete{% elif is_queued_delete %} is-queued-delete{% endif %}"
+                  data-delete-asset-id="{{ asset.id }}"
+                  aria-pressed="{{ 'true' if is_queued_delete else 'false' }}"
+                  aria-label="{{ 'Queued in active deletion batch' if is_inflight_delete else ('Remove from deletion queue' if is_queued_delete else 'Add to deletion queue') }}"
+                  title="{{ 'Queued in active deletion batch' if is_inflight_delete else ('In deletion queue — click to remove' if is_queued_delete else 'Add to deletion queue') }}"{% if is_inflight_delete %} disabled{% endif %}>🗑</button>
+          <button type="button"
+                  id="lb-fav"
+                  class="lb-fav{% if asset.favorited %} is-favorited{% endif %}"
+                  data-favorite-asset-id="{{ asset.id }}"
+                  aria-pressed="{{ 'true' if asset.favorited else 'false' }}"
+                  aria-label="{{ 'Remove from favorites' if asset.favorited else 'Add to favorites' }}"
+                  title="{{ 'Remove from favorites' if asset.favorited else 'Add to favorites' }}">{{ '★' if asset.favorited else '☆' }}</button>
+          {% else %}
+          <button type="button" id="lb-del" class="lb-del" style="display:none" aria-pressed="false" aria-label="Add to deletion queue" title="Add to deletion queue">🗑</button>
+          <button type="button" id="lb-fav" class="lb-fav" style="display:none" aria-pressed="false" aria-label="Add to favorites" title="Add to favorites">☆</button>
+          {% endif %}
+          <button type="button" id="lb-close" class="lb-close" aria-label="Close viewer" title="Close (Esc)">✕</button>
+        </div>
+      </div>
+
+      <div class="lb-stage-wrap" id="lb-stage-wrap">
+        {# Single native scroll container: scrollHeight never mutates during scroll #}
+        <div class="lb-scroll" id="lb-scroll">
+          <div class="lb-hero-spacer" id="lb-hero-spacer"></div>
+
+          {# ── More like this (Similar) section ─────────────────────────── #}
+          <div class="lb-similar-section more-like-this" id="mlt-panel" data-asset-id="{{ asset.id if _sa else '' }}">
+            <div class="lb-similar-controls mlt-controls" id="lb-similar-controls">
+              <div class="mlt-method-group">
+                <span class="lb-sim-label">More like this:</span>
+                <button type="button" class="mlt-tab-btn active" data-role="method" data-value="clip">🫟 CLIP</button>
+                <button type="button" class="mlt-tab-btn" data-role="method" data-value="siglip2">✨ SigLIP 2</button>
+                <button type="button" class="mlt-tab-btn" data-role="method" data-value="phash">🔑 pHash</button>
+              </div>
+
+              <div class="lb-sim-thresh" id="mlt-clip-opts">
+                <label title="Minimum cosine similarity (0–1, higher = stricter)">
+                  Min sim
+                  <input type="number" id="mlt-clip-threshold" value="0.85" min="0" max="1" step="0.01">
+                </label>
+                <span class="lb-sim-arrow">↔</span>
+                <label title="Equivalent maximum angular distance in radians (0–π, lower = stricter)">
+                  Angle
+                  <input type="number" id="mlt-clip-angle" value="0.555" min="0" max="3.142" step="0.01">
+                </label>
+              </div>
+
+              <div class="lb-sim-thresh" id="mlt-phash-opts" style="display:none;">
+                <label title="Maximum Hamming distance (differing bits out of 256)">
+                  Max bits
+                  <input type="number" id="mlt-phash-threshold" value="20" min="1" max="128">
+                </label>
+              </div>
+
+              <div class="lb-sim-right">
+                <div class="mlt-sort-group">
+                  <span class="lb-sim-label">Sort:</span>
+                  <button type="button" class="mlt-tab-btn active" data-role="sort" data-value="score">Score</button>
+                  <button type="button" class="mlt-tab-btn" data-role="sort" data-value="time">Time</button>
+                </div>
+                <a id="lb-similar-in-grid" class="lb-sim-grid-link" href="#" style="display:none" title="Open these similar photos in the Browse grid">Open in grid ↗</a>
+              </div>
+            </div>
+
+            <div class="lb-similar-body">
+              <p class="mlt-status" id="mlt-status">Scroll down to find similar photos…</p>
+              <div class="mlt-grid" id="mlt-grid"></div>
+            </div>
+          </div>
+        </div>
+
+        {# Floating hero overlay outside scroll flow (zero scrollHeight feedback loop) #}
+        <div class="lb-hero-overlay" id="lb-hero-overlay">
+          <button type="button" id="lb-prev" class="lb-prev" aria-label="Previous image"{% if _sa %} style="display:none"{% endif %}>‹</button>
+          <button type="button" id="lb-next" class="lb-next" aria-label="Next image"{% if _sa %} style="display:none"{% endif %}>›</button>
+
+          <div class="lb-hero-art" id="lb-hero-art">
+            <img id="lb-img"
+                 src="{{ '/image/' ~ asset.id if _sa else '' }}"
+                 alt="{{ (asset.title or asset.filename) if _sa else '' }}"
+                 tabindex="0">
+            <div class="lb-zoom-pill" id="lb-zoom-pill" hidden>Zoom 2.0× · Scroll to zoom · Drag to pan · Esc to reset</div>
+          </div>
+
+          <div class="lb-hero-compact" id="lb-hero-compact">
+            <button type="button" id="lb-expand-hero" class="lb-pill-btn">↑ Full photo</button>
+          </div>
+
+          <div class="lb-footer" id="lb-footer">
+            <button type="button" id="lb-open-similar" class="lb-pill-btn lb-more-like-this-btn">
+              <span>↓</span><span>More like this</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    {# ── Right column: unified metadata & info tabs sidebar ──────────────── #}
+    <div class="lb-details-col" id="lb-details">
+      {% if _sa %}
+        {% include "detail_partial.html" %}
+      {% else %}
+        <div class="lb-details-loading">Loading…</div>
+      {% endif %}
+    </div>
+  </div>
+</div>
