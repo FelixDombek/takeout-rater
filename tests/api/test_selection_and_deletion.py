@@ -361,6 +361,51 @@ def test_delete_assets_physical_refuses_path_outside_root(tmp_path: Path) -> Non
     conn.close()
 
 
+def test_delete_assets_physical_preserves_sidecar_shared_with_unselected_asset(
+    tmp_path: Path,
+) -> None:
+    photos, db_root, conn = _indexed_library(tmp_path, count=2)
+    ids = _ids_by_name(conn)
+    thumbs_dir = db_root / "takeout-rater" / "thumbs"
+    orig_id = ids["img0.jpg"]
+    edited_id = ids["img1.jpg"]
+
+    # Both original and edited asset share the same sidecar JSON (as find_sidecar produces).
+    shared_sidecar = "AlbumA/img0.jpg.supplemental-metadata.json"
+    (photos / shared_sidecar).write_text('{"title": "img0.jpg"}', encoding="utf-8")
+    conn.execute(
+        "UPDATE assets SET sidecar_relpath = ? WHERE id IN (?, ?)",
+        (shared_sidecar, orig_id, edited_id),
+    )
+    conn.commit()
+
+    trashed: list[Path] = []
+
+    def fake_trash(path_str: str) -> None:
+        p = Path(path_str)
+        trashed.append(p.resolve())
+        p.unlink()
+
+    # Delete ONLY the edited copy — shared sidecar must be preserved for the unselected original!
+    res1 = delete_assets(
+        conn, [edited_id], thumbs_dir, photos_root=photos, physical=True, trash_fn=fake_trash
+    )
+    assert res1.assets_deleted == 1
+    assert res1.files_trashed == 1
+    assert (photos / shared_sidecar).exists()
+    assert trashed == [(photos / "AlbumA" / "img1.jpg").resolve()]
+
+    # Now delete the original too — with no surviving reference, the sidecar IS trashed.
+    res2 = delete_assets(
+        conn, [orig_id], thumbs_dir, photos_root=photos, physical=True, trash_fn=fake_trash
+    )
+    assert res2.assets_deleted == 1
+    assert res2.files_trashed == 2
+    assert not (photos / shared_sidecar).exists()
+    assert (photos / shared_sidecar).resolve() in trashed
+    conn.close()
+
+
 # ---------------------------------------------------------------------------
 # Background delete job API + UI smoke checks
 # ---------------------------------------------------------------------------

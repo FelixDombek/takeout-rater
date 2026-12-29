@@ -305,20 +305,34 @@ def delete_assets(
     if total == 0:
         return result
 
+    # Track every asset referencing each candidate sidecar so a shared sidecar
+    # (e.g. original + "-edited" copy) is only trashed when NO surviving asset
+    # still references it.
+    sidecar_refs: dict[str, set[int]] = {}
+    if physical:
+        candidate_sidecars = list(
+            dict.fromkeys(sc for _, sc in asset_info.values() if sc is not None)
+        )
+        for chunk in _chunks(candidate_sidecars):
+            marks = ",".join("?" * len(chunk))
+            for ref_id, sc in conn.execute(
+                f"SELECT id, sidecar_relpath FROM assets WHERE sidecar_relpath IN ({marks})",  # noqa: S608
+                chunk,
+            ).fetchall():
+                sidecar_refs.setdefault(str(sc), set()).add(int(ref_id))
+
     db_delete_ids: list[int] = []
     for idx, aid in enumerate(existing_ids, start=1):
         if cancel_check is not None and cancel_check():
             result.cancelled = True
             break
-        relpath, sidecar_relpath = asset_info[aid]
+        relpath, _sidecar_relpath = asset_info[aid]
         if on_progress is not None:
             on_progress(idx - 1, total, relpath)
 
         if physical and photos_root is not None and root_resolved is not None:
             assert trash_fn is not None
             relpaths_to_trash: list[str] = [relpath, *alias_map.get(aid, [])]
-            if sidecar_relpath:
-                relpaths_to_trash.append(sidecar_relpath)
             seen_rel: set[str] = set()
             asset_failed = False
             for rp in relpaths_to_trash:
@@ -347,6 +361,30 @@ def delete_assets(
         db_delete_ids.append(aid)
         if on_progress is not None:
             on_progress(idx, total, relpath)
+
+    # Trash sidecar files only when every asset referencing them is being deleted.
+    if physical and db_delete_ids and photos_root is not None and root_resolved is not None:
+        assert trash_fn is not None
+        deleted_set = set(db_delete_ids)
+        trashed_sidecars: set[str] = set()
+        for aid in db_delete_ids:
+            _, sidecar_relpath = asset_info[aid]
+            if not sidecar_relpath or sidecar_relpath in trashed_sidecars:
+                continue
+            surviving = sidecar_refs.get(sidecar_relpath, set()) - deleted_set
+            if surviving:
+                continue
+            trashed_sidecars.add(sidecar_relpath)
+            target = photos_root / sidecar_relpath
+            if not _is_within_root(target, root_resolved):
+                result.errors.append(f"Refused to delete path outside library: {sidecar_relpath}")
+                continue
+            if target.exists():
+                try:
+                    trash_fn(str(target))
+                    result.files_trashed += 1
+                except Exception as exc:  # noqa: BLE001
+                    result.errors.append(f"{sidecar_relpath}: {exc}")
 
     if db_delete_ids:
         refs = _non_cascading_asset_refs(conn)

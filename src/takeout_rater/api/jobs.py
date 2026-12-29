@@ -3418,25 +3418,61 @@ def start_delete_job(
         any_physical = False
         all_errors: list[str] = []
         active_batch_ids: list[int] = []
+
+        def _finalize_unlocked() -> None:
+            """Finalize progress while holding *lock* so no new batch can strand."""
+            parts = [f"Deleted {total_deleted} photo(s) from database"]
+            if any_physical:
+                parts.append(f"moved {total_trashed} file(s) to Recycle Bin / Trash")
+            if batches_run > 1:
+                parts.append(f"across {batches_run} batches")
+            if total_failed:
+                parts.append(f"{total_failed} failed (returned to queue)")
+            if progress.cancel_event.is_set():
+                progress.message = f"Deletion cancelled — {'; '.join(parts)}."
+            else:
+                progress.message = f"Deletion complete — {'; '.join(parts)}."
+            progress.diagnostics = {
+                "assets_deleted": total_deleted,
+                "files_trashed": total_trashed,
+                "failed_assets": total_failed,
+                "batches_run": batches_run,
+                "waiting_batches": 0,
+                "waiting_assets": 0,
+                **({"errors": all_errors[:20]} if all_errors else {}),
+            }
+            progress.current_item = ""
+            progress.running = False
+            progress.done = True
+
         try:
             photos_root = _configured_photos_root(request.app)
             thumbs_dir = _configured_thumbs_dir(request.app)
 
             while True:
+                requeue_on_cancel: list[int] = []
                 with lock:
                     if progress.cancel_event.is_set():
-                        # Return any waiting batches back to the staging queue.
                         while pending:
                             rem_ids, _ = pending.popleft()
-                            _requeue_surviving_assets(worker_conn, rem_ids)
+                            requeue_on_cancel.extend(rem_ids)
                             inflight.difference_update(rem_ids)
-                        break
-                    if not pending:
-                        break
-                    batch_ids, batch_physical = pending.popleft()
-                    active_batch_ids = list(batch_ids)
-                    waiting_batches = len(pending)
-                    waiting_assets = sum(len(b[0]) for b in pending)
+                        _finalize_unlocked()
+                        done_now = True
+                    elif not pending:
+                        # Atomic check-and-idle under the same lock as start_delete_job.
+                        _finalize_unlocked()
+                        done_now = True
+                    else:
+                        done_now = False
+                        batch_ids, batch_physical = pending.popleft()
+                        active_batch_ids = list(batch_ids)
+                        waiting_batches = len(pending)
+                        waiting_assets = sum(len(b[0]) for b in pending)
+                if requeue_on_cancel:
+                    _requeue_surviving_assets(worker_conn, requeue_on_cancel)
+                if done_now:
+                    break
 
                 batches_run += 1
                 any_physical = any_physical or batch_physical
@@ -3483,47 +3519,28 @@ def start_delete_job(
                 if res.failed_assets or res.cancelled:
                     _requeue_surviving_assets(worker_conn, batch_ids)
 
+                requeue_after_cancel: list[int] = []
                 with lock:
                     inflight.difference_update(batch_ids)
                     active_batch_ids = []
-                    progress.diagnostics = {
-                        **progress.diagnostics,
-                        "waiting_batches": len(pending),
-                        "waiting_assets": sum(len(b[0]) for b in pending),
-                    }
-
-                if res.cancelled:
-                    with lock:
+                    if res.cancelled:
                         while pending:
                             rem_ids, _ = pending.popleft()
-                            _requeue_surviving_assets(worker_conn, rem_ids)
+                            requeue_after_cancel.extend(rem_ids)
                             inflight.difference_update(rem_ids)
+                        _finalize_unlocked()
+                        cancelled_now = True
+                    else:
+                        cancelled_now = False
+                        progress.diagnostics = {
+                            **progress.diagnostics,
+                            "waiting_batches": len(pending),
+                            "waiting_assets": sum(len(b[0]) for b in pending),
+                        }
+                if requeue_after_cancel:
+                    _requeue_surviving_assets(worker_conn, requeue_after_cancel)
+                if cancelled_now:
                     break
-
-            parts = [f"Deleted {total_deleted} photo(s) from database"]
-            if any_physical:
-                parts.append(f"moved {total_trashed} file(s) to Recycle Bin / Trash")
-            if batches_run > 1:
-                parts.append(f"across {batches_run} batches")
-            if total_failed:
-                parts.append(f"{total_failed} failed (returned to queue)")
-            if progress.cancel_event.is_set():
-                progress.message = f"Deletion cancelled — {'; '.join(parts)}."
-            else:
-                progress.message = f"Deletion complete — {'; '.join(parts)}."
-            progress.diagnostics = {
-                "assets_deleted": total_deleted,
-                "files_trashed": total_trashed,
-                "failed_assets": total_failed,
-                "batches_run": batches_run,
-                "waiting_batches": 0,
-                "waiting_assets": 0,
-                **({"errors": all_errors[:20]} if all_errors else {}),
-            }
-            progress.current_item = ""
-            with lock:
-                progress.running = False
-                progress.done = True
         except Exception as exc:  # noqa: BLE001
             _log.exception("Deletion job failed")
             if active_batch_ids:

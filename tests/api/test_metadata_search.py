@@ -243,3 +243,46 @@ def test_rescan_backfills_asset_metadata_for_older_assets(tmp_path: Path) -> Non
     hits, total = search_metadata_text(conn, "ILCE-7M4")
     assert total == 1 and len(hits) == 1
     conn.close()
+
+
+def test_reindex_refreshes_stored_metadata_when_sidecar_added_or_image_changed(
+    tmp_path: Path,
+) -> None:
+    photos = tmp_path / "photos"
+    album = photos / "Trips"
+    _make_exif_jpeg(album / "lake.jpg", make="Canon", model="EOS R5")
+
+    db_root = tmp_path / "state"
+    conn = open_library_db(db_root)
+    run_index(photos, conn, db_root=db_root)
+
+    aid = int(conn.execute("SELECT id FROM assets WHERE filename = 'lake.jpg'").fetchone()[0])
+    meta_before = get_asset_metadata(conn, aid)
+    assert meta_before is not None
+    assert meta_before["sidecar_json"] is None
+    assert search_metadata_text(conn, "como")[1] == 0
+
+    # Add a sidecar after initial indexing and re-run normal run_index().
+    (album / "lake.jpg.supplemental-metadata.json").write_text(
+        json.dumps({"title": "lake.jpg", "description": "Morning boat on Lake Como"}),
+        encoding="utf-8",
+    )
+    run_index(photos, conn, db_root=db_root)
+
+    meta_after_sidecar = get_asset_metadata(conn, aid)
+    assert meta_after_sidecar is not None
+    assert meta_after_sidecar["sidecar_json"] is not None
+    assert "Lake Como" in meta_after_sidecar["sidecar_json"]
+    assert "EOS R5" in (meta_after_sidecar["exif_json"] or "")
+    assert search_metadata_text(conn, "como")[1] == 1
+
+    # Replace image with updated EXIF and re-run normal run_index().
+    _make_exif_jpeg(album / "lake.jpg", make="Nikon", model="Z8")
+    run_index(photos, conn, db_root=db_root)
+
+    meta_after_img = get_asset_metadata(conn, aid)
+    assert meta_after_img is not None
+    assert "Nikon" in (meta_after_img["exif_json"] or "")
+    assert search_metadata_text(conn, "nikon")[1] == 1
+    assert search_metadata_text(conn, "como")[1] == 1
+    conn.close()
