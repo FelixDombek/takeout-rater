@@ -179,13 +179,14 @@ def cancel_all_jobs(app: object, wait_seconds: float = 5.0) -> list[str]:
     app.state.detached_jobs = detached  # type: ignore[union-attr]
     app.state.jobs = {}  # type: ignore[union-attr]
     # Drop any queued deletion batches belonging to the previous library.
-    del_lock = getattr(app.state, "delete_runner_lock", None)
+    app_state = getattr(app, "state", None)
+    del_lock = getattr(app_state, "delete_runner_lock", None)
     if del_lock is not None:
         with del_lock:
-            pending = getattr(app.state, "delete_pending_batches", None)
+            pending = getattr(app_state, "delete_pending_batches", None)
             if pending is not None:
                 pending.clear()
-            inflight = getattr(app.state, "delete_inflight_ids", None)
+            inflight = getattr(app_state, "delete_inflight_ids", None)
             if inflight is not None:
                 inflight.clear()
     # The CLIP page shows the last map on load; it must not be the old library's.
