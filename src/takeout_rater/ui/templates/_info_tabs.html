@@ -8,15 +8,16 @@
   Parameters
   ----------
   scores       : list of score dicts (scorer_id, variant_id, metric_key, value)
-  sidecar_json : str | None  – raw sidecar JSON
-  exif_data    : str | None  – EXIF JSON
-  asset_id     : int         – asset database ID
-  clip_job_url : str         – URL for the "run CLIP embed" link (default /clip)
-  ocr          : dict | None – stored OCR row (text, n_lines, mean_score, …) or None
-  faces        : list | None – prepared per-face dicts (index, color, scores, …)
-  faces_json   : str         – compact JSON array for the bounding-box overlay
+  sidecar_json    : str | None  – raw sidecar JSON
+  exif_data       : str | None  – EXIF JSON
+  asset_id        : int         – asset database ID
+  clip_job_url    : str         – URL for the "run CLIP embed" link (default /clip)
+  ocr             : dict | None – stored OCR row (text, n_lines, mean_score, …) or None
+  faces           : list | None – prepared per-face dicts (index, color, scores, …)
+  faces_json      : str         – compact JSON array for the bounding-box overlay
+  pnginfo_entries : list | None – list of {key, value, is_json} dicts from PNG text chunks
 #}
-{% macro info_tabs(scores, sidecar_json, exif_data, asset_id, clip_job_url='/clip', ocr=None, faces=None, faces_json='[]') %}
+{% macro info_tabs(scores, sidecar_json, exif_data, asset_id, clip_job_url='/clip', ocr=None, faces=None, faces_json='[]', pnginfo_entries=None) %}
 <div class="lb-info-tabs">
   <div class="lb-tab-bar" role="tablist">
     <button class="lb-tab-btn active" role="tab" aria-selected="true"
@@ -25,10 +26,18 @@
             data-tab="faces">Faces{% if faces %} ({{ faces | length }}){% endif %}</button>
     <button class="lb-tab-btn" role="tab" aria-selected="false"
             data-tab="ocr">Text</button>
+    {% if sidecar_json %}
     <button class="lb-tab-btn" role="tab" aria-selected="false"
             data-tab="json">JSON</button>
+    {% endif %}
+    {% if exif_data %}
     <button class="lb-tab-btn" role="tab" aria-selected="false"
             data-tab="exif">EXIF</button>
+    {% endif %}
+    {% if pnginfo_entries %}
+    <button class="lb-tab-btn" role="tab" aria-selected="false"
+            data-tab="pnginfo">PNGInfo</button>
+    {% endif %}
     <button class="lb-tab-btn" role="tab" aria-selected="false"
             data-tab="clip">Tags</button>
   </div>
@@ -105,22 +114,30 @@
   </div>
 
   {# JSON tab #}
+  {% if sidecar_json %}
   <div class="lb-tab-panel" data-panel="json">
-    {% if sidecar_json %}
     <pre class="lb-sidecar-pre json-highlight">{{ sidecar_json }}</pre>
-    {% else %}
-    <p class="lb-empty-note">No sidecar JSON available.</p>
-    {% endif %}
   </div>
+  {% endif %}
 
   {# EXIF tab #}
+  {% if exif_data %}
   <div class="lb-tab-panel" data-panel="exif">
-    {% if exif_data %}
     <pre class="lb-sidecar-pre lb-exif-pre json-highlight">{{ exif_data }}</pre>
-    {% else %}
-    <p class="lb-empty-note">No EXIF data available.</p>
-    {% endif %}
   </div>
+  {% endif %}
+
+  {# PNGInfo tab #}
+  {% if pnginfo_entries %}
+  <div class="lb-tab-panel" data-panel="pnginfo">
+    {% for entry in pnginfo_entries %}
+    <div class="lb-pnginfo-entry"{% if not loop.first %} style="margin-top:0.65rem;"{% endif %}>
+      <div class="lb-pnginfo-key" style="font-size:0.78rem; font-weight:600; opacity:0.85; margin-bottom:0.2rem;">{{ entry.key }}</div>
+      <pre class="lb-sidecar-pre lb-exif-pre{% if entry.is_json %} json-highlight{% endif %}">{{ entry.value }}</pre>
+    </div>
+    {% endfor %}
+  </div>
+  {% endif %}
 
   {# Tags tab (CLIP + SigLIP 2 stacked) #}
   <div class="lb-tab-panel" data-panel="clip" data-asset-id="{{ asset_id }}">

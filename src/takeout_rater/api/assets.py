@@ -253,6 +253,8 @@ def _read_sidecar_json(photos_root: Path | None, asset: AssetRow) -> str | None:
     sidecar_path = photos_root / asset.sidecar_relpath
     try:
         raw = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        if not raw:
+            return None
         return json.dumps(raw, indent=2, ensure_ascii=False)
     except (OSError, json.JSONDecodeError):
         return None
@@ -429,28 +431,62 @@ def _extract_exif_from_image(img: object) -> str | None:
         except Exception:  # noqa: BLE001
             pass
 
+        if not data:
+            return None
         return json.dumps(data, indent=2, ensure_ascii=False)
     except Exception:  # noqa: BLE001
         return None
 
 
-def _read_exif_data(photos_root: Path | None, asset: AssetRow) -> str | None:
-    """Return a pretty-printed JSON string of all EXIF data for *asset*, or ``None``.
+def _extract_pnginfo_from_image(img: object) -> list[dict[str, object]] | None:
+    """Return PNG text-chunk metadata entries from an already-open PIL Image.
 
-    Reads EXIF tags from the original image file using Pillow, including the
-    main IFD, EXIF sub-IFD, and GPS sub-IFD.  Tag IDs are resolved to their
-    human-readable names where possible.  Returns ``None`` on any error so
-    that the UI can gracefully degrade.
+    Reads ``img.text`` (PNG ``tEXt``, ``zTXt``, and ``iTXt`` chunks — used by
+    Automatic1111/Forge ``parameters``, ComfyUI ``prompt``/``workflow``, NovelAI
+    metadata, and standard PNG comments).  JSON-valued chunks are pretty-printed
+    and flagged with ``is_json=True`` for syntax highlighting; multi-line plain
+    text chunks are preserved verbatim.  Returns ``None`` when no non-empty PNG
+    text metadata is present.
     """
-    if photos_root is None or asset.relpath is None:
+    raw_text = getattr(img, "text", None)
+    if not isinstance(raw_text, dict) or not raw_text:
         return None
+
+    entries: list[dict[str, object]] = []
+    for raw_key, raw_val in raw_text.items():
+        key = str(raw_key).strip()
+        val_str = str(raw_val)
+        stripped = val_str.strip()
+        if not key or not stripped:
+            continue
+        is_json = False
+        formatted = val_str
+        if stripped[0] in ("{", "["):
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, (dict, list)):
+                    formatted = json.dumps(parsed, indent=2, ensure_ascii=False)
+                    is_json = True
+            except (ValueError, TypeError):
+                pass
+        entries.append({"key": key, "value": formatted, "is_json": is_json})
+
+    return entries or None
+
+
+def _read_image_metadata(
+    photos_root: Path | None, asset: AssetRow
+) -> tuple[str | None, list[dict[str, object]] | None]:
+    """Return ``(exif_json, pnginfo_entries)`` read in one pass from *asset*'s file."""
+    if photos_root is None or asset.relpath is None:
+        return None, None
     image_path = photos_root / asset.relpath
     if not image_path.exists():
-        return None
+        return None, None
     try:
         from PIL import Image
     except ImportError:
-        return None
+        return None, None
 
     try:
         import pillow_heif
@@ -464,9 +500,21 @@ def _read_exif_data(photos_root: Path | None, asset: AssetRow) -> str | None:
     allow_large_local_images()
     try:
         with Image.open(image_path) as img:
-            return _extract_exif_from_image(img)
+            return _extract_exif_from_image(img), _extract_pnginfo_from_image(img)
     except Exception:  # noqa: BLE001
-        return None
+        return None, None
+
+
+def _read_exif_data(photos_root: Path | None, asset: AssetRow) -> str | None:
+    """Return a pretty-printed JSON string of all EXIF data for *asset*, or ``None``.
+
+    Reads EXIF tags from the original image file using Pillow, including the
+    main IFD, EXIF sub-IFD, and GPS sub-IFD.  Tag IDs are resolved to their
+    human-readable names where possible.  Returns ``None`` on any error so
+    that the UI can gracefully degrade.
+    """
+    exif_data, _ = _read_image_metadata(photos_root, asset)
+    return exif_data
 
 
 def _parse_score(raw: str | None) -> float | None:
@@ -925,8 +973,8 @@ def asset_detail(
     # Load raw sidecar JSON for the main asset.
     sidecar_json = _read_sidecar_json(photos_root, asset)
 
-    # Load EXIF data from the original image file.
-    exif_data = _read_exif_data(photos_root, asset)
+    # Load EXIF and PNG info metadata from the original image file in one pass.
+    exif_data, pnginfo_entries = _read_image_metadata(photos_root, asset)
 
     # Load pHash for the asset (used in both partial and full views).
     phash_row = get_phash(conn, asset_id)
@@ -947,6 +995,7 @@ def asset_detail(
         "alias_paths": alias_paths,
         "sidecar_json": sidecar_json,
         "exif_data": exif_data,
+        "pnginfo_entries": pnginfo_entries,
         "phash_hex": phash_hex,
         "phash_lines": phash_lines,
         "faces": faces,
@@ -1515,8 +1564,9 @@ async def analyze_uploaded_image(
     except Exception:  # noqa: BLE001
         result["phash"] = None
 
-    # ── EXIF ───────────────────────────────────────────────────────────────
+    # ── EXIF & PNGInfo ─────────────────────────────────────────────────────
     result["exif"] = _extract_exif_from_image(img)
+    result["pnginfo"] = _extract_pnginfo_from_image(img)
 
     # ── CLIP embedding + words ─────────────────────────────────────────────
     try:

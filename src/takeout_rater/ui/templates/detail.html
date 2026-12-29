@@ -439,7 +439,7 @@
 
 {# ── Info tabs (shared macro) ────────────────────────────────────────── #}
 <div class="info-tabs">
-  {{ info_tabs(scores, sidecar_json, exif_data, asset.id, ocr=ocr, faces=faces, faces_json=faces_json) }}
+  {{ info_tabs(scores, sidecar_json, exif_data, asset.id, ocr=ocr, faces=faces, faces_json=faces_json, pnginfo_entries=pnginfo_entries) }}
 </div>
 
 {# ── More like this panel ──────────────────────────────────────────────────── #}
@@ -551,32 +551,32 @@ var _detailFaceOverlay = window.FaceOverlay
   if (_detailFaceOverlay) {
     _detailFaceOverlay.bindPanel(tabsEl.querySelector('.lb-tab-panel[data-panel="faces"]'));
   }
-  tabsEl.querySelectorAll('.lb-tab-btn').forEach(function (btn) {
-    btn.addEventListener('click', function () {
-      var name = btn.dataset.tab;
-      tabsEl.querySelectorAll('.lb-tab-btn').forEach(function (b) {
-        var active = b.dataset.tab === name;
-        b.classList.toggle('active', active);
-        b.setAttribute('aria-selected', active ? 'true' : 'false');
-      });
-      tabsEl.querySelectorAll('.lb-tab-panel').forEach(function (panel) {
-        panel.classList.toggle('active', panel.dataset.panel === name);
-      });
-      if (_detailFaceOverlay) {
-        _detailFaceOverlay.setVisible(name === 'faces');
-      }
-      if (name === 'clip') {
-        var clipPanel = tabsEl.querySelector('.lb-tab-panel[data-panel="clip"]');
-        if (
-          clipPanel &&
-          !clipPanel.dataset.loaded &&
-          !clipPanel.dataset.loading &&
-          !tabsEl._externalLoading
-        ) {
-          loadClipWords(clipPanel);
-        }
-      }
+  tabsEl.addEventListener('click', function (e) {
+    var btn = e.target.closest('.lb-tab-btn');
+    if (!btn || !tabsEl.contains(btn)) return;
+    var name = btn.dataset.tab;
+    tabsEl.querySelectorAll('.lb-tab-btn').forEach(function (b) {
+      var active = b.dataset.tab === name;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-selected', active ? 'true' : 'false');
     });
+    tabsEl.querySelectorAll('.lb-tab-panel').forEach(function (panel) {
+      panel.classList.toggle('active', panel.dataset.panel === name);
+    });
+    if (_detailFaceOverlay) {
+      _detailFaceOverlay.setVisible(name === 'faces');
+    }
+    if (name === 'clip') {
+      var clipPanel = tabsEl.querySelector('.lb-tab-panel[data-panel="clip"]');
+      if (
+        clipPanel &&
+        !clipPanel.dataset.loaded &&
+        !clipPanel.dataset.loading &&
+        !tabsEl._externalLoading
+      ) {
+        loadClipWords(clipPanel);
+      }
+    }
   });
 })();
 
@@ -809,6 +809,47 @@ var _mltPanel = SimilarityPanel.init({ assetId: {{ asset.id }} });
     if (panel) panel.innerHTML = html;
   }
 
+  function ensureOptionalTab(name, label) {
+    var btn = tabsEl.querySelector('.lb-tab-btn[data-tab="' + name + '"]');
+    if (!btn) {
+      btn = document.createElement('button');
+      btn.className = 'lb-tab-btn';
+      btn.setAttribute('role', 'tab');
+      btn.setAttribute('aria-selected', 'false');
+      btn.dataset.tab = name;
+      btn.textContent = label;
+      var tabBar = tabsEl.querySelector('.lb-tab-bar');
+      var clipBtn = tabBar && tabBar.querySelector('.lb-tab-btn[data-tab="clip"]');
+      if (tabBar) {
+        tabBar.insertBefore(btn, clipBtn || null);
+      }
+    }
+    btn.style.display = '';
+    var panel = tabsEl.querySelector('.lb-tab-panel[data-panel="' + name + '"]');
+    if (!panel) {
+      panel = document.createElement('div');
+      panel.className = 'lb-tab-panel';
+      panel.dataset.panel = name;
+      var wrap = tabsEl.querySelector('.lb-info-tabs') || tabsEl;
+      var clipPanel = wrap.querySelector('.lb-tab-panel[data-panel="clip"]');
+      wrap.insertBefore(panel, clipPanel || null);
+    }
+    panel.style.display = '';
+    return panel;
+  }
+
+  function hideOptionalTab(name) {
+    var btn = tabsEl.querySelector('.lb-tab-btn[data-tab="' + name + '"]');
+    var panel = tabsEl.querySelector('.lb-tab-panel[data-panel="' + name + '"]');
+    var wasActive = btn && btn.classList.contains('active');
+    if (btn) btn.style.display = 'none';
+    if (panel) {
+      panel.style.display = 'none';
+      panel.classList.remove('active');
+    }
+    if (wasActive) setTabActive('scores');
+  }
+
   // ── Render: called once both the data URL and analyze response are ready ──
 
   function renderExternalImage(dataUrl, file, data) {
@@ -821,10 +862,7 @@ var _mltPanel = SimilarityPanel.init({ assetId: {{ asset.id }} });
 
     // Hide Faces tab & clear bounding-box overlay for external uploads
     if (_detailFaceOverlay) _detailFaceOverlay.clear();
-    var facesBtn = tabsEl.querySelector('.lb-tab-btn[data-tab="faces"]');
-    var facesPanel = tabsEl.querySelector('.lb-tab-panel[data-panel="faces"]');
-    if (facesBtn) facesBtn.style.display = 'none';
-    if (facesPanel) facesPanel.style.display = 'none';
+    hideOptionalTab('faces');
 
     // Meta table
     metaLibrary.style.display = 'none';
@@ -839,19 +877,46 @@ var _mltPanel = SimilarityPanel.init({ assetId: {{ asset.id }} });
     setPanelContent('scores', '<p class="lb-empty-note">Scores are not available for external images.</p>');
 
     // JSON — no sidecar for an arbitrary dropped file
-    setPanelContent('json', '<p class="lb-empty-note">No sidecar JSON available.</p>');
+    hideOptionalTab('json');
 
     // EXIF
     if (data.exif) {
+      var exifPanel = ensureOptionalTab('exif', 'EXIF');
       var pre = document.createElement('pre');
       pre.className = 'lb-sidecar-pre lb-exif-pre json-highlight';
       pre.textContent = data.exif;
-      var exifPanel = tabsEl.querySelector('.lb-tab-panel[data-panel="exif"]');
       exifPanel.innerHTML = '';
       exifPanel.appendChild(pre);
       highlightJson(pre);
     } else {
-      setPanelContent('exif', '<p class="lb-empty-note">No EXIF tags found in this file.</p>');
+      hideOptionalTab('exif');
+    }
+
+    // PNGInfo
+    if (data.pnginfo && data.pnginfo.length) {
+      var pngPanel = ensureOptionalTab('pnginfo', 'PNGInfo');
+      pngPanel.innerHTML = '';
+      data.pnginfo.forEach(function (entry, idx) {
+        var wrap = document.createElement('div');
+        wrap.className = 'lb-pnginfo-entry';
+        if (idx > 0) wrap.style.marginTop = '0.65rem';
+        var keyEl = document.createElement('div');
+        keyEl.className = 'lb-pnginfo-key';
+        keyEl.style.fontSize = '0.78rem';
+        keyEl.style.fontWeight = '600';
+        keyEl.style.opacity = '0.85';
+        keyEl.style.marginBottom = '0.2rem';
+        keyEl.textContent = entry.key;
+        var pPre = document.createElement('pre');
+        pPre.className = 'lb-sidecar-pre lb-exif-pre' + (entry.is_json ? ' json-highlight' : '');
+        pPre.textContent = entry.value;
+        wrap.appendChild(keyEl);
+        wrap.appendChild(pPre);
+        pngPanel.appendChild(wrap);
+        if (entry.is_json) highlightJson(pPre);
+      });
+    } else {
+      hideOptionalTab('pnginfo');
     }
 
     // CLIP embedding + words (keep lb-embed-wrap above the tag cloud)
