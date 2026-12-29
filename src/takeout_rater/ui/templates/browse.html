@@ -1038,6 +1038,10 @@ const PLACE_PARAMS = ["country", "region", "city"];
 
 const FILTER_PARAMS = ["favorited", "name", "name_not", "view", "folder", "subfolders"].concat(PLACE_PARAMS);
 
+if (typeof window.saveAssetsBrowseState === "function") {
+  window.saveAssetsBrowseState(window.location.search);
+}
+
 /** Switch between All Photos ('grid') and Filesystem ('fs') views while preserving filters & sort. */
 function setBrowseView(mode) {
   const params = new URLSearchParams(window.location.search);
@@ -1684,6 +1688,9 @@ function savePreset() {
         vsCardTop: card ? card.top : 0,
       });
       history.replaceState(state, '', url.toString());
+      if (typeof window.saveAssetsBrowseState === 'function') {
+        window.saveAssetsBrowseState(url.search);
+      }
     }, 250);
   }
 
