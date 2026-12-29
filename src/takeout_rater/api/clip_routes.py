@@ -394,11 +394,16 @@ def _tag_settings_payload(request: Request, conn: sqlite3.Connection) -> dict[st
     cap_stats = get_caption_stats(conn)
     tagger_stats = get_asset_tagger_stats(conn, WD_TAGGER_MODEL_ID)
 
-    # Lightweight cached count of harvested terms (avoid re-scanning on every poll)
-    cached_harv_count = getattr(request.app.state, "harvested_term_count", None)
+    # Lightweight cached count of harvested terms scoped per active library
+    lib_key = str(getattr(request.app.state, "db_path", "") or "")
+    counts_map = getattr(request.app.state, "harvested_term_counts", None)
+    if not isinstance(counts_map, dict):
+        counts_map = {}
+        request.app.state.harvested_term_counts = counts_map
+    cached_harv_count = counts_map.get(lib_key)
     if cached_harv_count is None:
         _, cached_harv_count = harvest_library_terms(conn)
-        request.app.state.harvested_term_count = cached_harv_count
+        counts_map[lib_key] = cached_harv_count
 
     return {
         "settings": settings,
@@ -451,9 +456,10 @@ def refresh_harvested_vocab(
     """Re-harvest terms from library captions & prompts and invalidate cached embeddings."""
     from takeout_rater.tagging.harvest import harvest_library_terms
 
+    lib_key = str(getattr(request.app.state, "db_path", "") or "")
     request.app.state.harvested_vocab_matrices = {}
     _, count = harvest_library_terms(conn)
-    request.app.state.harvested_term_count = count
+    request.app.state.harvested_term_counts = {lib_key: count}
     return JSONResponse(_tag_settings_payload(request, conn))
 
 

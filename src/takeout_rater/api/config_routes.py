@@ -406,6 +406,11 @@ def switch_library(body: _SwitchLibraryBody, request: Request) -> JSONResponse:
     request.app.state.db_root = db_root_path
     request.app.state.photos_root = photos_root
     request.app.state.thumbs_dir = state_dir / "thumbs"
+    # Invalidate library-scoped tag & harvested-vocabulary caches
+    request.app.state.harvested_vocab_matrices = {}
+    request.app.state.harvested_term_counts = {}
+    request.app.state.clip_user_tags_matrix = None
+    request.app.state.siglip2_user_tags_matrix = None
 
     return JSONResponse(
         {"status": "ok", "photos_root": str(photos_root), "db_root": str(db_root_path)}

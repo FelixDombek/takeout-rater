@@ -1243,8 +1243,10 @@
   </div>
 </div>
 
+<div id="img-search-grid" class="grid" style="display:none"></div>
+
 {% if assets %}
-  <div id="photo-grid" class="grid" data-page-size="{{ page_size }}">
+  <div id="photo-grid" class="grid grid--active" data-page-size="{{ page_size }}">
   <div class="page-block" data-page-anchor="{{ page }}">
     {% for asset in assets %}
     <div class="card"
@@ -1580,7 +1582,6 @@ let _imgSearchFile = null;
 let _imgSearchDataUrl = null;
 let _imgSearchMethod = "clip";
 let _imgSearchActive = false;
-let _savedGridHtml = null;
 
 function getSelectedTextFields() {
   const checked = [];
@@ -1848,13 +1849,36 @@ function clearImageSearch(restoreGrid) {
   const banner = document.getElementById("img-search-banner");
   if (banner) banner.style.display = "none";
   if (restoreGrid) {
-    if (_savedGridHtml !== null) {
-      window.location.reload();
+    const loader = document.getElementById("browse-loading-state");
+    if (loader) loader.style.display = "none";
+    const imgGrid = document.getElementById("img-search-grid");
+    if (imgGrid) {
+      imgGrid.style.display = "none";
+      imgGrid.classList.remove("grid--active");
+      imgGrid.innerHTML = "";
+    }
+    const gridEl = document.getElementById("photo-grid");
+    if (gridEl) {
+      gridEl.style.display = "";
+      gridEl.classList.add("grid--active");
     } else {
-      const loader = document.getElementById("browse-loading-state");
-      if (loader) loader.style.display = "none";
-      const gridEl = document.getElementById("photo-grid");
-      if (gridEl) gridEl.style.display = "";
+      const container =
+        document.querySelector(".fs-content-pane") || document.querySelector(".browse-main");
+      if (container) {
+        container.querySelectorAll(":scope > .empty-state").forEach(function (el) {
+          el.style.display = "";
+        });
+      }
+    }
+    const simBanner = document.getElementById("similar-to-banner");
+    if (simBanner) simBanner.style.display = "";
+    const tlBar = document.getElementById("timeline-bar");
+    if (tlBar && tlBar.querySelector(".tl-year-tick")) {
+      tlBar.style.display = "block";
+      document.body.classList.add("has-timeline");
+    }
+    if (window._vs && typeof window._vs.resume === "function") {
+      window._vs.resume();
     }
   }
   renderSearchSummary();
@@ -1918,18 +1942,20 @@ function executeImageSearch() {
 
       const container =
         document.querySelector(".fs-content-pane") || document.querySelector(".browse-main");
-      let gridEl = document.getElementById("photo-grid");
-      if (!gridEl && container) {
-        gridEl = document.createElement("div");
-        gridEl.id = "photo-grid";
-        gridEl.className = "grid";
-        container.appendChild(gridEl);
+      const mainGrid = document.getElementById("photo-grid");
+      if (mainGrid) {
+        mainGrid.style.display = "none";
+        mainGrid.classList.remove("grid--active");
       }
-      if (gridEl && _savedGridHtml === null) {
-        _savedGridHtml = gridEl.innerHTML;
+      let imgGrid = document.getElementById("img-search-grid");
+      if (!imgGrid && container) {
+        imgGrid = document.createElement("div");
+        imgGrid.id = "img-search-grid";
+        imgGrid.className = "grid";
+        container.appendChild(imgGrid);
       }
       if (container) {
-        container.querySelectorAll(".empty-state").forEach(function (el) { el.style.display = "none"; });
+        container.querySelectorAll(":scope > .empty-state").forEach(function (el) { el.style.display = "none"; });
       }
       const simBanner = document.getElementById("similar-to-banner");
       if (simBanner) simBanner.style.display = "none";
@@ -1952,15 +1978,16 @@ function executeImageSearch() {
       if (tlBar) tlBar.style.display = "none";
       document.body.classList.remove("has-timeline");
 
-      if (!gridEl) return;
-      gridEl.style.display = "";
-      gridEl.innerHTML = "";
+      if (!imgGrid) return;
+      imgGrid.style.display = "";
+      imgGrid.classList.add("grid--active");
+      imgGrid.innerHTML = "";
       if (!results.length) {
         const empty = document.createElement("div");
         empty.className = "empty-state";
         empty.style.gridColumn = "1 / -1";
         empty.innerHTML = "<h2>No similar photos found</h2><p>Try lowering the similarity threshold or switching methods via <strong>⚙ Adjust</strong>.</p>";
-        gridEl.appendChild(empty);
+        imgGrid.appendChild(empty);
         return;
       }
 
@@ -2006,7 +2033,7 @@ function executeImageSearch() {
         card.appendChild(a);
         frag.appendChild(card);
       });
-      gridEl.appendChild(frag);
+      imgGrid.appendChild(frag);
     })
     .catch(function (err) {
       const loader = document.getElementById("browse-loading-state");
@@ -3247,6 +3274,7 @@ function savePreset() {
 
   // ── Maintain the buffer around the visible area ────────────────────────
   function maintainBuffer() {
+    if (_imgSearchActive || grid.style.display === 'none') return;
     const first = pageAtY(0), last = pageAtY(window.innerHeight);
     // A little more room below than above: scrolling down is the common case.
     const keepMin = Math.max(1, first - BUFFER_PAGES);
@@ -3319,6 +3347,7 @@ function savePreset() {
 
   let anchorRaf = false;
   function trackAnchor() {
+    if (_imgSearchActive || grid.style.display === 'none') return;
     if (anchorRaf) return;
     anchorRaf = true;
     requestAnimationFrame(function () { anchorRaf = false; viewAnchor = topCard(); });
@@ -3326,8 +3355,10 @@ function savePreset() {
 
   let urlTimer = null;
   function syncUrl() {
+    if (_imgSearchActive || grid.style.display === 'none') return;
     clearTimeout(urlTimer);
     urlTimer = setTimeout(function () {
+      if (_imgSearchActive || grid.style.display === 'none') return;
       // Remember the first card on screen and where it sits; restoring by
       // card is immune to day headers appearing or vanishing above it.
       const card = topCard();
@@ -3359,6 +3390,7 @@ function savePreset() {
   let resizeSettleTimer = null;
 
   function onGridWidthResized() {
+    if (_imgSearchActive || grid.style.display === 'none') return;
     isResizing = true;
     clearTimeout(resizeSettleTimer);
     if (!resizeRaf) {
@@ -3451,6 +3483,7 @@ function savePreset() {
     pageSize: PAGE_SIZE,
     ensurePage: ensurePage,
     scrollToPage: scrollToPage,
+    resume: function () { scheduleBuffer(); trackAnchor(); },
     totalPages: function () { return totalPages; },
     topCard: topCard,
   };
@@ -3502,7 +3535,7 @@ function savePreset() {
 
   window._browseLightbox = window.SharedLightbox.init({
     gridEl: browseMain || document,
-    cardSelector: '#photo-grid .card[data-lb-id]',
+    cardSelector: '.grid--active .card[data-lb-id]',
     formatCounter: function (card, idx, count) {
       if (_imgSearchActive) {
         return (idx + 1).toLocaleString() + ' / ' + count.toLocaleString();
@@ -3516,7 +3549,7 @@ function savePreset() {
       if (foldersChanged) reloadBrowse();
     },
     stepCard: function (fromCard, dir, openCardFn) {
-      const cards = Array.from(document.querySelectorAll('#photo-grid .card[data-lb-id]'));
+      const cards = Array.from(document.querySelectorAll('.grid--active .card[data-lb-id]'));
       const i = cards.indexOf(fromCard);
       const target = cards[i + dir];
       if (i >= 0 && target) { openCardFn(target); return; }
@@ -3524,7 +3557,7 @@ function savePreset() {
       const page = (parseInt(fromCard.dataset.page, 10) || 1) + dir;
       window._vs.ensurePage(page, function () {
         if (!window._browseLightbox || !window._browseLightbox.isOpen()) return;
-        const now = Array.from(document.querySelectorAll('#photo-grid .card[data-lb-id]'));
+        const now = Array.from(document.querySelectorAll('.grid--active .card[data-lb-id]'));
         const j = now.indexOf(fromCard);
         if (j >= 0 && now[j + dir]) openCardFn(now[j + dir]);
       });

@@ -139,6 +139,7 @@ window.SharedLightbox = (function () {
     var stageW = 720;
     var stageH = 560;
     var lastProgress = 0;
+    var suppressScrollSave = false;
 
     // Zoom & pan state
     var zoomed = false;
@@ -257,7 +258,7 @@ window.SharedLightbox = (function () {
       if (!isOpen || !stageWrap || !scroller || !heroOverlay || !heroArt) return;
       var frame = curFrame();
       var st = zoomed ? 0 : scroller.scrollTop;
-      if (frame) frame.scrollTop = st;
+      if (frame && !suppressScrollSave) frame.scrollTop = st;
 
       var range = getCollapseRange();
       var p = zoomed ? 0 : clamp01(st / range);
@@ -915,6 +916,8 @@ window.SharedLightbox = (function () {
       var frame = curFrame();
       if (!frame) return;
 
+      var targetScrollTop = restoreScroll ? (frame.scrollTop || 0) : 0;
+      suppressScrollSave = true;
       setZoomMode(false);
       renderStackBar();
 
@@ -967,12 +970,13 @@ window.SharedLightbox = (function () {
 
       syncStageDimensions();
       if (scroller) {
-        scroller.scrollTop = restoreScroll ? (frame.scrollTop || 0) : 0;
+        scroller.scrollTop = targetScrollTop;
       }
+      suppressScrollSave = false;
       updateScrollLayout();
 
       // Eagerly load similar on standalone /assets/{id}, external image, or when restored scrolled down
-      if (isStandalone || frame.externalFile || (restoreScroll && (frame.scrollTop || 0) > 12)) {
+      if (isStandalone || frame.externalFile || (restoreScroll && targetScrollTop > 12)) {
         loadSimilarForCurrentFrame(false);
       }
     }

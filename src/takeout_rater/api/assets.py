@@ -1308,8 +1308,9 @@ def _get_vocab_matrix(
         if cached is not None:
             return cached
 
+    raw_cache = getattr(request.app.state, "vocab_matrices", None)
     cache_map: dict[tuple[str, str], tuple[object, list[str]]] = (
-        getattr(request.app.state, "vocab_matrices", None) or {}
+        raw_cache if isinstance(raw_cache, dict) else {}
     )
     cache_key = (vocab, model_key)
     if cache_key in cache_map:
@@ -1321,10 +1322,11 @@ def _get_vocab_matrix(
             cached = getattr(request.app.state, attr, None)
             if cached is not None:
                 return cached
-        cache_map = getattr(request.app.state, "vocab_matrices", None)
-        if cache_map is None:
-            cache_map = {}
-            request.app.state.vocab_matrices = cache_map
+        raw_cache = getattr(request.app.state, "vocab_matrices", None)
+        if not isinstance(raw_cache, dict):
+            raw_cache = {}
+            request.app.state.vocab_matrices = raw_cache
+        cache_map = raw_cache
         if cache_key in cache_map:
             return cache_map[cache_key]  # type: ignore[return-value]
 
@@ -1348,29 +1350,33 @@ def _get_harvested_vocab_matrix(
     conn: sqlite3.Connection,
     model_key: str,
 ) -> tuple[__import__("numpy").ndarray, list[str], int] | None:  # type: ignore[name-defined]
-    """Return cached ``(matrix, terms, harvested_count)`` built from library captions & prompts."""
+    """Return cached ``(matrix, terms, harvested_count)`` scoped to the active library & backbone."""
     from takeout_rater.tagging.harvest import harvest_library_terms
 
-    cache_map: dict[str, tuple[object, list[str], int]] = (
-        getattr(request.app.state, "harvested_vocab_matrices", None) or {}
+    lib_key = str(getattr(request.app.state, "db_path", "") or "")
+    cache_key = (lib_key, model_key)
+    raw_cache = getattr(request.app.state, "harvested_vocab_matrices", None)
+    cache_map: dict[tuple[str, str], tuple[object, list[str], int]] = (
+        raw_cache if isinstance(raw_cache, dict) else {}
     )
-    if model_key in cache_map:
-        return cache_map[model_key]  # type: ignore[return-value]
+    if cache_key in cache_map:
+        return cache_map[cache_key]  # type: ignore[return-value]
 
     with _VOCAB_MATRIX_LOCK:
-        cache_map = getattr(request.app.state, "harvested_vocab_matrices", None)
-        if cache_map is None:
-            cache_map = {}
-            request.app.state.harvested_vocab_matrices = cache_map
-        if model_key in cache_map:
-            return cache_map[model_key]  # type: ignore[return-value]
+        raw_cache = getattr(request.app.state, "harvested_vocab_matrices", None)
+        if not isinstance(raw_cache, dict):
+            raw_cache = {}
+            request.app.state.harvested_vocab_matrices = raw_cache
+        cache_map = raw_cache
+        if cache_key in cache_map:
+            return cache_map[cache_key]  # type: ignore[return-value]
 
         terms, harvested_count = harvest_library_terms(conn)
         matrix = _encode_terms_for_model(terms, model_key)
         if matrix is None:
             return None
         result = (matrix, terms, harvested_count)
-        cache_map[model_key] = result
+        cache_map[cache_key] = result
         return result
 
 
@@ -1511,7 +1517,8 @@ def get_clip_words(
     cfg = get_tag_cloud_settings()
     eff_mode = mode if (mode in TAG_CLOUD_MODES) else str(cfg["mode"])
     eff_vocab = vocab if (vocab in TAG_CLOUD_VOCABS) else str(cfg["vocab"])
-    tagger_thr = float(cfg.get("tagger_threshold", 0.35))
+    raw_thr = cfg.get("tagger_threshold", 0.35)
+    tagger_thr = float(raw_thr) if isinstance(raw_thr, (int, float)) else 0.35
 
     # ── Mode 4: Open-vocabulary keywords from caption & AI prompt ──────────
     if eff_mode == "caption":

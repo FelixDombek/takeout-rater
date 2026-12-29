@@ -256,8 +256,11 @@ def test_all_four_tag_modes_via_api(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert "knight" in words4
     assert any("armor" in w for w in words4)
 
-    # Mode 2: Library-harvested vocabulary (mock pre-cached harvested matrix)
-    app.state.harvested_vocab_matrices = {"clip-vit-l-14": (mock_mat, ["plate armor", "sunset"], 1)}
+    # Mode 2: Library-harvested vocabulary (scoped by active db_path + model_key)
+    lib_key = str(app.state.db_path)
+    app.state.harvested_vocab_matrices = {
+        (lib_key, "clip-vit-l-14"): (mock_mat, ["plate armor", "sunset"], 1)
+    }
     r_set2 = client.post("/api/clip/tag-settings", json={"mode": "harvested"})
     assert r_set2.status_code == 200
     r2 = client.get(f"/api/assets/{aid}/clip-words?model=clip")
@@ -265,5 +268,17 @@ def test_all_four_tag_modes_via_api(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     d2 = r2.json()
     assert d2["mode"] == "harvested"
     assert d2["words"][0]["word"] == "plate armor"
+
+    # Switching to another library invalidates harvested caches
+    lib2_root = tmp_path / "state2"
+    conn2 = open_library_db(lib2_root)
+    conn2.close()
+    r_sw = client.post(
+        "/api/config/switch-library",
+        json={"db_root": str(lib2_root), "photos_root": str(tmp_path)},
+    )
+    assert r_sw.status_code == 200
+    assert app.state.harvested_vocab_matrices == {}
+    assert app.state.harvested_term_counts == {}
 
     conn.close()
