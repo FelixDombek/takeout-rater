@@ -90,6 +90,116 @@
     font-style: italic;
   }
 
+  /* ── Tag cloud source settings ───────────────────────────────────────── */
+  .tag-mode-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
+  }
+  .tag-mode-card {
+    border: 1.5px solid #dde2ec;
+    border-radius: 7px;
+    padding: 0.75rem 0.95rem;
+    background: #fafbfd;
+    cursor: pointer;
+    transition: border-color 0.14s, background 0.14s, box-shadow 0.14s;
+  }
+  .tag-mode-card:hover { border-color: #93b4f5; }
+  .tag-mode-card.active {
+    border-color: #1a5cdb;
+    background: #f4f8ff;
+    box-shadow: 0 0 0 2px rgba(26, 92, 219, 0.12);
+  }
+  .tag-mode-header {
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+    font-weight: 600;
+    font-size: 0.92rem;
+    color: #1e293b;
+  }
+  .tag-mode-header input[type="radio"] {
+    margin: 0;
+    accent-color: #1a5cdb;
+  }
+  .tag-mode-badge {
+    margin-left: auto;
+    font-size: 0.74rem;
+    font-weight: 500;
+    color: #475569;
+    background: #e9eef6;
+    padding: 0.12rem 0.5rem;
+    border-radius: 999px;
+  }
+  .tag-mode-desc {
+    margin: 0.3rem 0 0 1.45rem;
+    font-size: 0.82rem;
+    color: #555;
+    line-height: 1.45;
+  }
+  .tag-mode-sub {
+    margin: 0.55rem 0 0 1.45rem;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.55rem 0.9rem;
+    font-size: 0.82rem;
+  }
+  .vocab-radio-group {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+  }
+  .vocab-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.28rem 0.65rem;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    background: #fff;
+    font-size: 0.8rem;
+    color: #334155;
+    cursor: pointer;
+    transition: border-color 0.12s, background 0.12s;
+  }
+  .vocab-pill:hover { border-color: #60a5fa; }
+  .vocab-pill.active {
+    border-color: #1a5cdb;
+    background: #dbeafe;
+    color: #1e3a8a;
+    font-weight: 600;
+  }
+  .vocab-pill input[type="radio"] {
+    margin: 0;
+    accent-color: #1a5cdb;
+  }
+  .vocab-pill-meta {
+    font-size: 0.72rem;
+    font-weight: 400;
+    color: #64748b;
+  }
+  .tagger-progress-wrap {
+    width: 100%;
+    max-width: 360px;
+    height: 7px;
+    background: #e2e8f0;
+    border-radius: 4px;
+    overflow: hidden;
+  }
+  .tagger-progress-bar {
+    height: 100%;
+    width: 0%;
+    background: #1a5cdb;
+    transition: width 0.25s ease;
+  }
+  .tag-mode-save-status {
+    margin-top: 0.65rem;
+    font-size: 0.82rem;
+    min-height: 1.2em;
+    color: #1e7e34;
+  }
+
   /* ── Embedding visualization ─────────────────────────────────────────── */
   .viz-section {
     background: #fff;
@@ -286,6 +396,112 @@
       </div>
     </div>
     <div id="viz-legend"></div>
+  </div>
+
+  <!-- ── Tag Cloud Source Settings ──────────────────────────────────────── -->
+  <h2 class="section-heading">Tag Cloud Source</h2>
+  <div class="tag-section" id="tag-source-section">
+    <p class="desc">
+      Choose how the <strong>Tags</strong> tab in the photo viewer generates tags.
+      Changes take effect immediately the next time you open a photo's Tags tab.
+    </p>
+
+    <div class="tag-mode-grid" id="tag-mode-grid">
+      <!-- Mode 1: Embedding vocabulary -->
+      <div class="tag-mode-card" data-mode-card="vocab">
+        <label class="tag-mode-header">
+          <input type="radio" name="tag-cloud-mode" value="vocab">
+          <span>1. Embedding Vocabulary (CLIP &amp; SigLIP 2)</span>
+          <span class="tag-mode-badge" id="badge-mode-vocab">instant · disk-cached</span>
+        </label>
+        <p class="tag-mode-desc">
+          Matches each photo's CLIP and SigLIP 2 embeddings against a visual concept list
+          (plus your custom terms below). Large vocabularies are downloaded once and their
+          text embeddings are cached on disk per model.
+        </p>
+        <div class="tag-mode-sub">
+          <div class="vocab-radio-group" role="radiogroup" aria-label="Vocabulary list">
+            <label class="vocab-pill" data-vocab-pill="small">
+              <input type="radio" name="tag-cloud-vocab" value="small">
+              <span>Small</span>
+              <span class="vocab-pill-meta" id="vocab-meta-small">~350 terms</span>
+            </label>
+            <label class="vocab-pill" data-vocab-pill="ram">
+              <input type="radio" name="tag-cloud-vocab" value="ram">
+              <span>RAM</span>
+              <span class="vocab-pill-meta" id="vocab-meta-ram">~4,500 tags</span>
+            </label>
+            <label class="vocab-pill" data-vocab-pill="openimages">
+              <input type="radio" name="tag-cloud-vocab" value="openimages">
+              <span>OpenImages V7</span>
+              <span class="vocab-pill-meta" id="vocab-meta-openimages">~9,600 classes</span>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <!-- Mode 2: Library-harvested vocabulary -->
+      <div class="tag-mode-card" data-mode-card="harvested">
+        <label class="tag-mode-header">
+          <input type="radio" name="tag-cloud-mode" value="harvested">
+          <span>2. Library-Harvested Vocabulary (CLIP &amp; SigLIP 2)</span>
+          <span class="tag-mode-badge" id="badge-mode-harvested">loading…</span>
+        </label>
+        <p class="tag-mode-desc">
+          Automatically harvests the most frequent concepts from your library's stored
+          Florence-2 captions and PNGInfo/EXIF prompts, merges them with the base vocabulary,
+          and ranks them using CLIP &amp; SigLIP 2 — even on photos that have no caption or prompt.
+        </p>
+        <div class="tag-mode-sub">
+          <button type="button" class="btn" id="btn-refresh-harvest">↻ Refresh harvested terms</button>
+          <span class="vocab-pill-meta" id="harvest-status-note"></span>
+        </div>
+      </div>
+
+      <!-- Mode 3: Dedicated Multi-Label Tagger (WD-EVA02) -->
+      <div class="tag-mode-card" data-mode-card="tagger">
+        <label class="tag-mode-header">
+          <input type="radio" name="tag-cloud-mode" value="tagger">
+          <span>3. Dedicated Multi-Label Tagger (WD-EVA02-Large-Tagger-v3)</span>
+          <span class="tag-mode-badge" id="badge-mode-tagger">loading…</span>
+        </label>
+        <p class="tag-mode-desc">
+          Predicts calibrated probabilities across ~10,800 general &amp; character tags
+          (great for clothing, armor, fantasy, objects, and scenes). Opening an untagged
+          photo tags it on demand, or batch-tag the whole library below.
+        </p>
+        <div class="tag-mode-sub">
+          <label style="display:inline-flex; align-items:center; gap:0.4rem;">
+            Min confidence:
+            <input type="range" id="tagger-threshold" min="0.15" max="0.85" step="0.05" value="0.35">
+            <strong id="tagger-threshold-val" style="min-width:2.5rem;">35%</strong>
+          </label>
+          <button type="button" class="btn btn-primary" id="btn-tagger-run">Run Tagger</button>
+          <button type="button" class="btn" id="btn-tagger-rescan">Re-tag all</button>
+          <button type="button" class="btn" id="btn-tagger-cancel" style="display:none">Cancel</button>
+        </div>
+        <div class="tag-mode-sub" id="tagger-job-row" style="display:none">
+          <div class="tagger-progress-wrap"><div class="tagger-progress-bar" id="tagger-progress-bar"></div></div>
+          <span class="vocab-pill-meta" id="tagger-job-msg"></span>
+        </div>
+      </div>
+
+      <!-- Mode 4: Caption & Prompt Keywords -->
+      <div class="tag-mode-card" data-mode-card="caption">
+        <label class="tag-mode-header">
+          <input type="radio" name="tag-cloud-mode" value="caption">
+          <span>4. Caption &amp; Prompt Keywords (Open Vocabulary)</span>
+          <span class="tag-mode-badge" id="badge-mode-caption">loading…</span>
+        </label>
+        <p class="tag-mode-desc">
+          Extracts descriptive phrases directly from each photo's Florence-2 auto-caption
+          and/or PNGInfo/EXIF prompt with zero fixed word list and zero GPU cost.
+          <a href="/jobs#card-caption">Manage Auto-Captioning on Jobs →</a>
+        </p>
+      </div>
+    </div>
+
+    <div class="tag-mode-save-status" id="tag-mode-save-status"></div>
   </div>
 
   <!-- ── User tagging terms ─────────────────────────────────────────────── -->
@@ -836,6 +1052,219 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
   // Load tags on page load
   loadTags();
+
+  // ── Tag Cloud Source Settings & WD-EVA02 Tagger Job ───────────────────
+  var taggerPollTimer = null;
+
+  function setSaveStatus(msg, isErr) {
+    var el = document.getElementById('tag-mode-save-status');
+    if (!el) return;
+    el.textContent = msg;
+    el.style.color = isErr ? '#c0392b' : '#1e7e34';
+  }
+
+  function applyTagSettingsUi(data) {
+    if (!data || !data.settings) return;
+    var s = data.settings;
+
+    document.querySelectorAll('input[name="tag-cloud-mode"]').forEach(function(r) {
+      r.checked = (r.value === s.mode);
+    });
+    document.querySelectorAll('[data-mode-card]').forEach(function(card) {
+      card.classList.toggle('active', card.dataset.modeCard === s.mode);
+    });
+    document.querySelectorAll('input[name="tag-cloud-vocab"]').forEach(function(r) {
+      r.checked = (r.value === s.vocab);
+    });
+    document.querySelectorAll('[data-vocab-pill]').forEach(function(pill) {
+      pill.classList.toggle('active', pill.dataset.vocabPill === s.vocab);
+    });
+
+    var thrInp = document.getElementById('tagger-threshold');
+    var thrVal = document.getElementById('tagger-threshold-val');
+    if (thrInp && typeof s.tagger_threshold === 'number') {
+      thrInp.value = String(s.tagger_threshold);
+      if (thrVal) thrVal.textContent = Math.round(s.tagger_threshold * 100) + '%';
+    }
+
+    if (data.vocabs) {
+      ['small', 'ram', 'openimages'].forEach(function(vk) {
+        var info = data.vocabs[vk];
+        var metaEl = document.getElementById('vocab-meta-' + vk);
+        if (!info || !metaEl) return;
+        if (vk === 'small') {
+          metaEl.textContent = Number(info.term_count || 0).toLocaleString() + ' terms';
+        } else if (info.downloaded) {
+          var cachedCount = (info.cached_models || []).length;
+          metaEl.textContent = Number(info.term_count).toLocaleString() + ' terms'
+            + (cachedCount ? (' · ' + cachedCount + ' cached') : ' · downloaded');
+        } else {
+          metaEl.textContent = (vk === 'ram' ? '~4,500' : '~9,600') + ' (auto-downloads)';
+        }
+      });
+    }
+
+    if (data.harvest) {
+      var hb = document.getElementById('badge-mode-harvested');
+      if (hb) hb.textContent = '+' + Number(data.harvest.harvested_count || 0).toLocaleString() + ' library terms';
+    }
+
+    if (data.captions) {
+      var cb = document.getElementById('badge-mode-caption');
+      if (cb) {
+        cb.textContent = Number(data.captions.captioned || 0).toLocaleString() + ' / '
+          + Number(data.captions.total_assets || 0).toLocaleString() + ' captioned';
+      }
+    }
+
+    if (data.tagger) {
+      renderTaggerStatus(data.tagger);
+    }
+  }
+
+  function renderTaggerStatus(t) {
+    var badge = document.getElementById('badge-mode-tagger');
+    if (badge) {
+      badge.textContent = Number(t.tagged || 0).toLocaleString() + ' / '
+        + Number(t.total_assets || 0).toLocaleString() + ' tagged';
+    }
+    var runBtn = document.getElementById('btn-tagger-run');
+    var rescanBtn = document.getElementById('btn-tagger-rescan');
+    var cancelBtn = document.getElementById('btn-tagger-cancel');
+    var jobRow = document.getElementById('tagger-job-row');
+    var bar = document.getElementById('tagger-progress-bar');
+    var msg = document.getElementById('tagger-job-msg');
+
+    var job = t.job || {};
+    var running = !!job.running;
+    if (runBtn) runBtn.disabled = running || !t.available;
+    if (rescanBtn) rescanBtn.disabled = running || !t.available;
+    if (cancelBtn) cancelBtn.style.display = running ? '' : 'none';
+
+    if (jobRow && (running || job.message || job.error)) {
+      jobRow.style.display = '';
+      var pct = job.total > 0 ? Math.min(100, Math.round((job.processed / job.total) * 100)) : (job.done ? 100 : 0);
+      if (bar) bar.style.width = pct + '%';
+      if (msg) msg.textContent = job.error ? ('Error: ' + job.error) : (job.message || '');
+    } else if (jobRow) {
+      jobRow.style.display = 'none';
+    }
+
+    if (running && !taggerPollTimer) {
+      taggerPollTimer = setInterval(pollTaggerStatus, 1500);
+    } else if (!running && taggerPollTimer) {
+      clearInterval(taggerPollTimer);
+      taggerPollTimer = null;
+    }
+  }
+
+  function pollTaggerStatus() {
+    fetch('/api/tags/status')
+      .then(function(r) { return r.ok ? r.json() : null; })
+      .then(function(t) { if (t) renderTaggerStatus(t); })
+      .catch(function() {});
+  }
+
+  function saveTagSettings(payload) {
+    setSaveStatus('Saving\u2026', false);
+    fetch('/api/clip/tag-settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+      .then(function(r) {
+        if (!r.ok) return r.json().then(function(d) { throw new Error(d.detail || r.statusText); });
+        return r.json();
+      })
+      .then(function(data) {
+        applyTagSettingsUi(data);
+        setSaveStatus('\u2713 Saved tag cloud setting.', false);
+        setTimeout(function() { setSaveStatus('', false); }, 2500);
+      })
+      .catch(function(err) {
+        setSaveStatus('\u2717 ' + err.message, true);
+      });
+  }
+
+  document.querySelectorAll('input[name="tag-cloud-mode"]').forEach(function(radio) {
+    radio.addEventListener('change', function() {
+      if (radio.checked) saveTagSettings({ mode: radio.value });
+    });
+  });
+
+  document.querySelectorAll('[data-mode-card]').forEach(function(card) {
+    card.addEventListener('click', function(e) {
+      if (e.target.closest('button, input, a, label.vocab-pill')) return;
+      var radio = card.querySelector('input[name="tag-cloud-mode"]');
+      if (radio && !radio.checked) {
+        radio.checked = true;
+        saveTagSettings({ mode: radio.value });
+      }
+    });
+  });
+
+  document.querySelectorAll('input[name="tag-cloud-vocab"]').forEach(function(radio) {
+    radio.addEventListener('change', function() {
+      if (radio.checked) saveTagSettings({ mode: 'vocab', vocab: radio.value });
+    });
+  });
+
+  var thrSlider = document.getElementById('tagger-threshold');
+  var thrValEl = document.getElementById('tagger-threshold-val');
+  if (thrSlider) {
+    thrSlider.addEventListener('input', function() {
+      if (thrValEl) thrValEl.textContent = Math.round(parseFloat(thrSlider.value) * 100) + '%';
+    });
+    thrSlider.addEventListener('change', function() {
+      saveTagSettings({ tagger_threshold: parseFloat(thrSlider.value) });
+    });
+  }
+
+  var refreshHarvBtn = document.getElementById('btn-refresh-harvest');
+  if (refreshHarvBtn) {
+    refreshHarvBtn.addEventListener('click', function() {
+      refreshHarvBtn.disabled = true;
+      setSaveStatus('Refreshing harvested terms\u2026', false);
+      fetch('/api/clip/tag-settings/refresh-harvest', { method: 'POST' })
+        .then(function(r) { return r.json(); })
+        .then(function(data) {
+          applyTagSettingsUi(data);
+          setSaveStatus('\u2713 Refreshed library-harvested vocabulary.', false);
+        })
+        .catch(function(err) { setSaveStatus('\u2717 ' + err.message, true); })
+        .finally(function() { refreshHarvBtn.disabled = false; });
+    });
+  }
+
+  function startTaggerJob(rescore) {
+    fetch('/api/tags/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rescore: !!rescore }),
+    })
+      .then(function(r) {
+        if (!r.ok) return r.json().then(function(d) { throw new Error(d.detail || r.statusText); });
+        return r.json();
+      })
+      .then(function() { pollTaggerStatus(); })
+      .catch(function(err) { setSaveStatus('\u2717 ' + err.message, true); });
+  }
+
+  var runTagBtn = document.getElementById('btn-tagger-run');
+  var rescanTagBtn = document.getElementById('btn-tagger-rescan');
+  var cancelTagBtn = document.getElementById('btn-tagger-cancel');
+  if (runTagBtn) runTagBtn.addEventListener('click', function() { startTaggerJob(false); });
+  if (rescanTagBtn) rescanTagBtn.addEventListener('click', function() { startTaggerJob(true); });
+  if (cancelTagBtn) {
+    cancelTagBtn.addEventListener('click', function() {
+      fetch('/api/tags/cancel', { method: 'POST' }).then(pollTaggerStatus).catch(function() {});
+    });
+  }
+
+  fetch('/api/clip/tag-settings')
+    .then(function(r) { return r.ok ? r.json() : null; })
+    .then(function(data) { if (data) applyTagSettingsUi(data); })
+    .catch(function() {});
 })();
 </script>
 {% endblock %}

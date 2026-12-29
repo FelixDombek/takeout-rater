@@ -818,6 +818,16 @@
   background: rgba(134, 239, 172, 0.15);
   color: #86efac;
 }
+.lb-clip-tag--char {
+  background: rgba(244, 180, 255, 0.16);
+  color: #e9a8ff;
+}
+.lb-tags-source-note {
+  margin: 0.75rem 0 0;
+  font-size: 0.72rem;
+  color: #777;
+}
+.lb-tags-source-note a { color: #7ec8e3; }
 
 @media (max-width: 820px) {
   .lb-container { flex-direction: column; }

@@ -27,6 +27,14 @@ _CLIP_ACCELERATORS = {"auto", "onnx", "torch", "tensorrt"}
 _CLIP_BATCH_SIZES = {64, 96, 128, 160}
 _SCORE_BATCH_SIZES = {64, 128, 256}
 
+TAG_CLOUD_MODES = ("vocab", "harvested", "tagger", "caption")
+TAG_CLOUD_VOCABS = ("small", "ram", "openimages")
+_TAG_CLOUD_DEFAULTS: dict[str, object] = {
+    "mode": "vocab",
+    "vocab": "small",
+    "tagger_threshold": 0.35,
+}
+
 
 def get_app_dir() -> Path:
     """Return the user-local app directory used for web UI state."""
@@ -149,6 +157,57 @@ def set_performance_settings(
     data["performance"] = _normalize_performance_settings(payload)
     _save(data)
     return dict(data["performance"])
+
+
+def _normalize_tag_cloud_settings(raw: object) -> dict[str, object]:
+    settings = dict(_TAG_CLOUD_DEFAULTS)
+    if not isinstance(raw, dict):
+        return settings
+    mode = raw.get("mode")
+    if isinstance(mode, str) and mode in TAG_CLOUD_MODES:
+        settings["mode"] = mode
+    vocab = raw.get("vocab")
+    if isinstance(vocab, str) and vocab in TAG_CLOUD_VOCABS:
+        settings["vocab"] = vocab
+    thr = raw.get("tagger_threshold")
+    if isinstance(thr, (int, float)) and not isinstance(thr, bool):
+        settings["tagger_threshold"] = round(max(0.05, min(0.95, float(thr))), 2)
+    return settings
+
+
+def get_tag_cloud_settings() -> dict[str, object]:
+    """Return persisted tag-cloud settings with defaults filled in."""
+    return _normalize_tag_cloud_settings(_load().get("tag_cloud"))
+
+
+def set_tag_cloud_settings(
+    *,
+    mode: str | None = None,
+    vocab: str | None = None,
+    tagger_threshold: float | None = None,
+) -> dict[str, object]:
+    """Persist tag-cloud settings and return the normalised values."""
+    if mode is not None and mode not in TAG_CLOUD_MODES:
+        raise ValueError(f"Unsupported tag cloud mode: {mode}")
+    if vocab is not None and vocab not in TAG_CLOUD_VOCABS:
+        raise ValueError(f"Unsupported vocabulary: {vocab}")
+    if tagger_threshold is not None and not (0.05 <= float(tagger_threshold) <= 0.95):
+        raise ValueError("tagger_threshold must be between 0.05 and 0.95")
+
+    data = _load()
+    existing = _normalize_tag_cloud_settings(data.get("tag_cloud"))
+    payload = {
+        "mode": mode if mode is not None else existing["mode"],
+        "vocab": vocab if vocab is not None else existing["vocab"],
+        "tagger_threshold": (
+            round(float(tagger_threshold), 2)
+            if tagger_threshold is not None
+            else existing["tagger_threshold"]
+        ),
+    }
+    data["tag_cloud"] = _normalize_tag_cloud_settings(payload)
+    _save(data)
+    return dict(data["tag_cloud"])
 
 
 def _library_record(photos_root: Path, db_root: Path) -> dict[str, str]:
