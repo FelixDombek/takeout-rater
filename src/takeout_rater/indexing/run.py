@@ -515,7 +515,8 @@ def run_index(
                 if trt_bundle is not None:
                     trt_session = trt_bundle[0]
                     get_providers = getattr(trt_session, "get_providers", None)
-                    providers = list(get_providers()) if callable(get_providers) else []
+                    raw_providers: Any = get_providers() if callable(get_providers) else ()
+                    providers = [str(p) for p in raw_providers]
                     _siglip2_using_trt = True
                     _diag_set("siglip2_accelerator", "tensorrt")
                     _diag_set("siglip2_providers", ", ".join(providers))
