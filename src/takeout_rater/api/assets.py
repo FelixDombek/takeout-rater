@@ -49,6 +49,8 @@ from takeout_rater.db.queries import (
 )
 from takeout_rater.indexing.metadata import (
     deserialize_pnginfo,
+    enrich_pnginfo_entries,
+    extract_sd_params_from_exif,
     read_image_metadata_from_path,
     read_sidecar_json_text,
 )
@@ -825,6 +827,8 @@ def asset_detail(
     else:
         sidecar_json = _read_sidecar_json(photos_root, asset)
         exif_data, pnginfo_entries = _read_image_metadata(photos_root, asset)
+    pnginfo_entries = enrich_pnginfo_entries(pnginfo_entries)
+    exif_parsed_params = extract_sd_params_from_exif(exif_data)
 
     # Load pHash for the asset (used in both partial and full views).
     phash_row = get_phash(conn, asset_id)
@@ -845,6 +849,7 @@ def asset_detail(
         "alias_paths": alias_paths,
         "sidecar_json": sidecar_json,
         "exif_data": exif_data,
+        "exif_parsed_params": exif_parsed_params,
         "pnginfo_entries": pnginfo_entries,
         "phash_hex": phash_hex,
         "phash_lines": phash_lines,
@@ -1415,8 +1420,10 @@ async def analyze_uploaded_image(
         result["phash"] = None
 
     # ── EXIF & PNGInfo ─────────────────────────────────────────────────────
-    result["exif"] = _extract_exif_from_image(img)
-    result["pnginfo"] = _extract_pnginfo_from_image(img)
+    exif_json = _extract_exif_from_image(img)
+    result["exif"] = exif_json
+    result["exif_parsed_params"] = extract_sd_params_from_exif(exif_json)
+    result["pnginfo"] = enrich_pnginfo_entries(_extract_pnginfo_from_image(img))
 
     # ── CLIP embedding + words ─────────────────────────────────────────────
     try:

@@ -347,6 +347,56 @@
     });
   }
 
+  function applyFavoriteButtonState(btn, favorited) {
+    var fav = !!favorited;
+    btn.setAttribute('aria-pressed', fav ? 'true' : 'false');
+    btn.classList.toggle('is-favorited', fav);
+    var label = fav ? 'Remove from favorites' : 'Add to favorites';
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+    btn.textContent = fav ? '\u2605' : '\u2606';
+  }
+
+  function syncFavoriteButtons(ids, favorited) {
+    var idSet = new Set(ids);
+    document.querySelectorAll('[data-favorite-asset-id]').forEach(function (btn) {
+      var aid = parseInt(btn.dataset.favoriteAssetId, 10);
+      if (!idSet.has(aid)) return;
+      applyFavoriteButtonState(btn, favorited);
+    });
+  }
+
+  function ensureLightboxFavButton() {
+    var closeBtn = document.getElementById('lb-close');
+    if (!closeBtn || !closeBtn.parentNode) return null;
+    var existing = document.getElementById('lb-fav');
+    if (existing) return existing;
+    var btn = document.createElement('button');
+    btn.type = 'button';
+    btn.id = 'lb-fav';
+    btn.className = 'lb-fav';
+    btn.style.display = 'none';
+    applyFavoriteButtonState(btn, false);
+    closeBtn.parentNode.insertBefore(btn, closeBtn);
+    return btn;
+  }
+
+  function syncLightboxFavFromDom() {
+    var lbDetails = document.getElementById('lb-details');
+    if (!lbDetails) return;
+    var btn = ensureLightboxFavButton();
+    if (!btn) return;
+    var inner = lbDetails.querySelector('.lb-detail-inner[data-asset-id]');
+    if (!inner) {
+      delete btn.dataset.favoriteAssetId;
+      btn.style.display = 'none';
+      return;
+    }
+    btn.dataset.favoriteAssetId = inner.dataset.assetId;
+    applyFavoriteButtonState(btn, inner.dataset.favorited === '1');
+    btn.style.display = '';
+  }
+
   function runFavorite(favorited) {
     var ids = Array.from(selectedIds);
     if (!ids.length) return;
@@ -366,6 +416,7 @@
       })
       .then(function (data) {
         updateCardFavBadges(ids, favorited);
+        syncFavoriteButtons(ids, favorited);
         showToast(
           favorited
             ? 'Favorited ' + data.updated + ' photo' + (data.updated === 1 ? '' : 's') + '.'
@@ -377,6 +428,38 @@
       })
       .finally(function () {
         setToolbarBusy(false);
+      });
+  }
+
+  function toggleSingleFavorite(btn) {
+    var aid = parseInt(btn.dataset.favoriteAssetId, 10);
+    if (!Number.isFinite(aid)) return;
+    var nextFav = btn.getAttribute('aria-pressed') !== 'true';
+    btn.disabled = true;
+    fetch('/api/selection/favorite', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ asset_ids: [aid], favorited: nextFav }),
+    })
+      .then(function (r) {
+        if (!r.ok) {
+          return r.json().then(function (d) {
+            throw new Error(d.detail || r.statusText);
+          });
+        }
+        return r.json();
+      })
+      .then(function () {
+        syncFavoriteButtons([aid], nextFav);
+        updateCardFavBadges([aid], nextFav);
+        var inner = document.querySelector('#lb-details .lb-detail-inner[data-asset-id="' + aid + '"]');
+        if (inner) inner.dataset.favorited = nextFav ? '1' : '0';
+      })
+      .catch(function (err) {
+        if (typeof global.showError === 'function') global.showError(err.message);
+      })
+      .finally(function () {
+        btn.disabled = false;
       });
   }
 
@@ -592,18 +675,33 @@
   function init() {
     buildToolbar();
     scanRoot(document.body);
+    syncLightboxFavFromDom();
     if (typeof global._deletionCandidatesCount === 'number' || global._deletionJobRunning) {
       refreshQueuedDeleteIds(global._deletionCandidatesCount || 0, !!global._deletionJobRunning);
     }
 
     var observer = new MutationObserver(function (mutations) {
+      var lbDetails = document.getElementById('lb-details');
+      var lbTouched = false;
       mutations.forEach(function (m) {
+        if (lbDetails && (m.target === lbDetails || lbDetails.contains(m.target))) {
+          lbTouched = true;
+        }
         m.addedNodes.forEach(function (node) {
           if (node.nodeType === 1) scanRoot(node);
         });
       });
+      if (lbTouched) syncLightboxFavFromDom();
     });
     observer.observe(document.body, { childList: true, subtree: true });
+
+    document.addEventListener('click', function (e) {
+      var favBtn = e.target && e.target.closest ? e.target.closest('[data-favorite-asset-id]') : null;
+      if (favBtn) {
+        e.preventDefault();
+        toggleSingleFavorite(favBtn);
+      }
+    });
 
     document.addEventListener('keydown', function (e) {
       if (e.key !== 'Escape') return;

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -429,3 +430,216 @@ def deserialize_pnginfo(raw: str | None) -> list[dict[str, object]] | None:
     except (ValueError, TypeError):
         pass
     return None
+
+
+# ---------------------------------------------------------------------------
+# Stable Diffusion / A1111 / SD.Next PNGInfo parameter parser
+# ---------------------------------------------------------------------------
+
+_SD_KV_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _./()\-]{0,50}:(?:\s|$)")
+_SD_NEG_PROMPT_RE = re.compile(r"^Negative prompt:(.*)$", re.IGNORECASE)
+_SD_KNOWN_PARAM_KEYS: frozenset[str] = frozenset(
+    {
+        "steps",
+        "sampler",
+        "cfg scale",
+        "seed",
+        "size",
+        "model",
+        "model hash",
+        "app",
+        "pipeline",
+        "operations",
+        "version",
+        "schedule type",
+        "denoising strength",
+        "clip skip",
+        "hires upscale",
+        "hires steps",
+        "hires upscaler",
+        "vae",
+        "vae hash",
+        "distilled cfg scale",
+        "guidance",
+    }
+)
+
+
+def _unwrap_quoted(val: str) -> str:
+    """Strip a single enclosing pair of double quotes, preserving internal escapes."""
+    if len(val) < 2 or val[0] != '"' or val[-1] != '"':
+        return val
+    escaped = False
+    for idx in range(1, len(val) - 1):
+        ch = val[idx]
+        if escaped:
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == '"':
+            return val
+    if escaped:
+        return val
+    return val[1:-1].replace('\\"', '"')
+
+
+def _parse_sd_kv_line(line: str) -> list[dict[str, str]] | None:
+    """Parse a comma-separated A1111 / SD.Next parameter line into key/value dicts."""
+    s = line.strip()
+    if not s or not _SD_KV_KEY_RE.match(s):
+        return None
+
+    segments: list[str] = []
+    start = 0
+    in_quote = False
+    escaped = False
+    brace_depth = 0
+    bracket_depth = 0
+
+    for i, ch in enumerate(s):
+        if escaped:
+            escaped = False
+            continue
+        if in_quote:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_quote = False
+            continue
+        if ch == '"':
+            in_quote = True
+        elif ch == "{":
+            brace_depth += 1
+        elif ch == "}" and brace_depth > 0:
+            brace_depth -= 1
+        elif ch == "[":
+            bracket_depth += 1
+        elif ch == "]" and bracket_depth > 0:
+            bracket_depth -= 1
+        elif ch == "," and brace_depth == 0 and bracket_depth == 0:
+            rest = s[i + 1 :].lstrip()
+            if _SD_KV_KEY_RE.match(rest):
+                segments.append(s[start:i])
+                start = i + 1
+
+    segments.append(s[start:])
+
+    pairs: list[dict[str, str]] = []
+    for seg in segments:
+        k, sep, v = seg.strip().partition(":")
+        key = k.strip()
+        if not sep or not key:
+            return None
+        pairs.append({"key": key, "value": _unwrap_quoted(v.strip())})
+
+    if not pairs:
+        return None
+
+    if len(pairs) >= 2:
+        if not any(p["key"].lower() in _SD_KNOWN_PARAM_KEYS for p in pairs):
+            return None
+    else:
+        if pairs[0]["key"].lower() != "steps" or not pairs[0]["value"].isdigit():
+            return None
+
+    return pairs
+
+
+def parse_sd_parameters(text: str) -> list[dict[str, str]] | None:
+    """Parse Stable Diffusion / A1111 / SD.Next ``parameters`` text into table rows.
+
+    Returns a list of ``{"key": ..., "value": ...}`` dicts when *text* follows
+    the ``Prompt / Negative prompt / Steps: ..., Size: ..., ...`` format, or
+    ``None`` if it does not match.
+    """
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if not lines:
+        return None
+
+    kv_pairs = _parse_sd_kv_line(lines[-1])
+    if kv_pairs is None:
+        return None
+
+    header_lines = lines[:-1]
+    neg_idx: int | None = None
+    neg_first = ""
+    for idx, ln in enumerate(header_lines):
+        m = _SD_NEG_PROMPT_RE.match(ln)
+        if m:
+            neg_idx = idx
+            neg_first = m.group(1).strip()
+            break
+
+    if neg_idx is not None:
+        prompt = "\n".join(header_lines[:neg_idx]).strip()
+        neg_rest = "\n".join(header_lines[neg_idx + 1 :]).strip()
+        neg_prompt = "\n".join(part for part in (neg_first, neg_rest) if part).strip()
+    else:
+        prompt = "\n".join(header_lines).strip()
+        neg_prompt = ""
+
+    rows: list[dict[str, str]] = []
+    if prompt:
+        rows.append({"key": "Prompt", "value": prompt})
+    if neg_prompt:
+        rows.append({"key": "Negative prompt", "value": neg_prompt})
+    rows.extend(kv_pairs)
+    return rows
+
+
+def enrich_pnginfo_entries(
+    entries: list[dict[str, object]] | None,
+) -> list[dict[str, object]] | None:
+    """Attach ``parsed_params`` to PNGInfo entries matching SD parameter syntax."""
+    if not entries:
+        return entries
+    enriched: list[dict[str, object]] = []
+    for entry in entries:
+        item = dict(entry)
+        if not item.get("is_json") and isinstance(item.get("value"), str):
+            parsed = parse_sd_parameters(str(item["value"]))
+            if parsed:
+                item["parsed_params"] = parsed
+        enriched.append(item)
+    return enriched
+
+
+def extract_sd_params_from_exif(exif_json: str | None) -> list[dict[str, object]] | None:
+    """Extract parsed Stable Diffusion parameter tables from EXIF JSON strings.
+
+    Inspects string fields (such as ``ExifIFD.UserComment``) and returns a list
+    of ``{"source": "<field>", "rows": [{"key": ..., "value": ...}, ...]}``
+    entries for every unique field matching :func:`parse_sd_parameters`, or
+    ``None`` when no EXIF field contains SD generation parameters.
+    """
+    if not exif_json:
+        return None
+    try:
+        data = json.loads(exif_json)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+
+    results: list[dict[str, object]] = []
+    seen_values: set[str] = set()
+
+    def _walk(obj: Any, prefix: str) -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                key = str(k)
+                path = f"{prefix}.{key}" if prefix else key
+                if isinstance(v, str):
+                    stripped = v.strip()
+                    if stripped and stripped not in seen_values:
+                        parsed = parse_sd_parameters(stripped)
+                        if parsed:
+                            seen_values.add(stripped)
+                            results.append({"source": path, "rows": parsed})
+                elif isinstance(v, dict):
+                    _walk(v, path)
+
+    _walk(data, "")
+    return results or None

@@ -1,13 +1,15 @@
 {% from "_info_tabs.html" import info_tabs %}
 {% from "_path_entry.html" import path_entry %}
-<div class="lb-detail-inner">
+<div class="lb-detail-inner" data-asset-id="{{ asset.id }}" data-favorited="{{ '1' if asset.favorited else '0' }}">
   <h2 class="lb-detail-title">{{ asset.title or asset.filename }}</h2>
   {% if asset.description %}
   <p class="lb-detail-desc">{{ asset.description }}</p>
   {% endif %}
 
   <table class="lb-detail-table">
+    {% if asset.title and asset.title != asset.filename %}
     <tr><td>Filename</td><td>{{ asset.filename }}</td></tr>
+    {% endif %}
     <tr><td>Type</td><td>{{ asset.mime or asset.ext }}</td></tr>
     {% if asset.taken_at %}
     <tr><td>Taken</td><td>{{ asset.taken_at | timestamp_fmt }}</td></tr>
@@ -28,9 +30,6 @@
       <td><a href="/assets?{{ {"country": place.country_code, "region": place.admin1 or "", "city": place.city or ""} | urlencode }}"
              title="Browse photos from this place">{{ [place.city, place.admin1, place.country] | select | unique | join(", ") }}</a></td>
     </tr>
-    {% endif %}
-    {% if asset.favorited %}
-    <tr><td>Favorited</td><td>⭐ Yes</td></tr>
     {% endif %}
     {% if asset.origin_type %}
     <tr><td>Origin</td><td>{{ asset.origin_type }}{% if asset.origin_device_type %} ({{ asset.origin_device_type }}){% endif %}</td></tr>
@@ -64,6 +63,6 @@
   </table>
 
   {# ── Info tabs: SCORES / FACES / TEXT / JSON / EXIF / PNGINFO / TAGS (shared macro) ─── #}
-  {{ info_tabs(scores, sidecar_json, exif_data, asset.id, ocr=ocr, faces=faces, faces_json=faces_json, pnginfo_entries=pnginfo_entries) }}
+  {{ info_tabs(scores, sidecar_json, exif_data, asset.id, ocr=ocr, faces=faces, faces_json=faces_json, pnginfo_entries=pnginfo_entries, exif_parsed_params=exif_parsed_params) }}
 </div>
 

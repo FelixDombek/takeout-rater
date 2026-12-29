@@ -466,6 +466,23 @@ window.FaceOverlay = (function () {
     });
   }
 
+  // Delegated toggle for parsed PNGInfo table <-> raw text (works in both
+  // full detail view and dynamically injected lightbox panels).
+  document.addEventListener('click', function (e) {
+    var btn = e.target && e.target.closest ? e.target.closest('[data-pnginfo-raw-toggle]') : null;
+    if (!btn) return;
+    var entry = btn.closest('.lb-pnginfo-entry');
+    if (!entry) return;
+    var tbl = entry.querySelector('.lb-pnginfo-table');
+    var pre = entry.querySelector('.lb-pnginfo-raw');
+    if (!tbl || !pre) return;
+    var showRaw = pre.hidden;
+    pre.hidden = !showRaw;
+    tbl.hidden = showRaw;
+    btn.setAttribute('aria-expanded', showRaw ? 'true' : 'false');
+    btn.textContent = showRaw ? 'Table' : 'Raw';
+  });
+
   return {
     attach: attach,
     drawEmbedCanvas: drawEmbedCanvas,
