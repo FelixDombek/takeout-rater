@@ -3451,6 +3451,9 @@ def start_delete_job(
 
             while True:
                 requeue_on_cancel: list[int] = []
+                next_batch: tuple[list[int], bool] | None = None
+                waiting_batches = 0
+                waiting_assets = 0
                 with lock:
                     if progress.cancel_event.is_set():
                         while pending:
@@ -3458,21 +3461,19 @@ def start_delete_job(
                             requeue_on_cancel.extend(rem_ids)
                             inflight.difference_update(rem_ids)
                         _finalize_unlocked()
-                        done_now = True
                     elif not pending:
                         # Atomic check-and-idle under the same lock as start_delete_job.
                         _finalize_unlocked()
-                        done_now = True
                     else:
-                        done_now = False
-                        batch_ids, batch_physical = pending.popleft()
-                        active_batch_ids = list(batch_ids)
+                        next_batch = pending.popleft()
+                        active_batch_ids = list(next_batch[0])
                         waiting_batches = len(pending)
                         waiting_assets = sum(len(b[0]) for b in pending)
                 if requeue_on_cancel:
                     _requeue_surviving_assets(worker_conn, requeue_on_cancel)
-                if done_now:
+                if next_batch is None:
                     break
+                batch_ids, batch_physical = next_batch
 
                 batches_run += 1
                 any_physical = any_physical or batch_physical

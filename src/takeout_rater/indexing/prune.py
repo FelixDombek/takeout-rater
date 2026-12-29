@@ -24,7 +24,7 @@ import errno
 import logging
 import os
 import sqlite3
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -72,9 +72,9 @@ def list_library_relpaths(photos_root: Path) -> set[str]:
     return found
 
 
-def _chunks(ids: list[int]) -> Iterable[list[int]]:
-    for i in range(0, len(ids), _CHUNK):
-        yield ids[i : i + _CHUNK]
+def _chunks[T](items: Sequence[T]) -> Iterable[Sequence[T]]:
+    for i in range(0, len(items), _CHUNK):
+        yield items[i : i + _CHUNK]
 
 
 def _non_cascading_asset_refs(conn: sqlite3.Connection) -> list[tuple[str, str]]:
