@@ -1769,3 +1769,45 @@ def test_extract_exif_decodes_utf16_xp_tags_user_comment_and_padding() -> None:
     assert sub["UserComment"] == user_comment_text
     assert "\x00" not in sub["UserComment"]
     assert sub["ExposureTime"] == pytest.approx(1 / 250)
+
+
+def test_browse_uses_unified_grid_with_display_contents_page_blocks(tmp_path: Path) -> None:
+    """#photo-grid owns the CSS Grid and loaded .page-block wrappers use display: contents."""
+    import re
+    import shutil
+    import subprocess
+
+    from takeout_rater.api.assets import _PAGE_SIZE
+
+    conn = _make_db()
+    for i in range(_PAGE_SIZE * 2 + 5):
+        _add_asset(conn, f"Photos/img{i}.jpg")
+    app = create_app(tmp_path, conn, db_root=tmp_path)
+    client = TestClient(app, follow_redirects=True)
+
+    html = client.get("/assets").text
+    assert f'<div id="photo-grid" class="grid" data-page-size="{_PAGE_SIZE}">' in html
+    assert '<div class="page-block" data-page-anchor="1">' in html
+    assert '<div class="grid page-block"' not in html
+    assert ".page-block {\n    display: contents;\n  }" in html
+    assert ".page-spacer,\n  .page-block.page-placeholder" in html
+    assert "grid-column: 1 / -1;" in html
+    assert "syncColumnAnchors()" in html
+    assert "ResizeObserver" in html
+
+    # Verify rendered inline JS parses cleanly across grid, deep-page, and filesystem views.
+    node = shutil.which("node")
+    if node:
+        for url in ("/assets", "/assets?page=2", "/assets?view=fs"):
+            page_html = client.get(url).text
+            scripts = re.findall(r"<script>(.*?)</script>", page_html, re.S)
+            assert scripts, url
+            for idx, script in enumerate(scripts):
+                res = subprocess.run(
+                    [node, "--check"],
+                    input=script,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                assert res.returncode == 0, f"{url} script[{idx}] syntax error: {res.stderr}"

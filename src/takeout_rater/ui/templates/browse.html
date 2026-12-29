@@ -200,15 +200,20 @@
     user-select: none;
   }
 
-  /* ── One grid per result page (kept in the DOM even while empty) ─────── */
-  .page-block + .page-block { margin-top: 8px; }
+  /* ── Loaded page blocks flow transparently into the parent #photo-grid ── */
+  .page-block {
+    display: contents;
+  }
 
-  /* ── Empty page: keeps its (estimated or measured) height ─────────────── */
-  .page-placeholder {
+  /* ── Empty / off-screen page spacers span the full grid width ─────────── */
+  .page-spacer,
+  .page-block.page-placeholder {
+    display: block;
+    grid-column: 1 / -1;
     background: transparent;
     pointer-events: none;
   }
-  .page-placeholder--loading {
+  .page-block.page-placeholder--loading {
     border-radius: 6px;
     background: linear-gradient(90deg, #eee 25%, #f4f4f4 50%, #eee 75%);
     background-size: 200% 100%;
@@ -850,8 +855,8 @@
 {% endif %}
 
 {% if assets %}
-  <div id="photo-grid" data-page-size="{{ page_size }}">
-  <div class="grid page-block" data-page-anchor="{{ page }}">
+  <div id="photo-grid" class="grid" data-page-size="{{ page_size }}">
+  <div class="page-block" data-page-anchor="{{ page }}">
     {% for asset in assets %}
     <div class="card"
          data-lb-id="{{ asset.id }}"
@@ -1219,13 +1224,12 @@ function savePreset() {
   'use strict';
 
   // ── Virtual infinite scroll ────────────────────────────────────────────
-  // #photo-grid holds one block per result page, each its own CSS grid.
-  // Every page gets its block up front, sized by an estimate, so the native
-  // scrollbar spans the whole library and can be dragged anywhere.  Pages
-  // load when they come near the viewport and are emptied again (keeping
-  // their measured height) when they leave it, so the DOM stays small.  The
-  // server renders whatever ?page= was asked for (e.g. after a timeline
-  // jump); the view opens there.
+  // #photo-grid is one unified CSS Grid.  Loaded .page-block wrappers use
+  // display: contents so cards flow continuously across page boundaries with
+  // no short/ragged rows at any viewport width.  Only a small active window
+  // around the viewport (winMin..winMax) has .page-block elements in the DOM;
+  // pages above and below are represented by two full-width spacers sized
+  // from pageHeights[], keeping DOM size small and resizes O(1).
   const grid = document.getElementById('photo-grid');
   if (!grid) return;
 
@@ -1253,19 +1257,36 @@ function savePreset() {
 
   // ── State ──────────────────────────────────────────────────────────────
   let totalPages = {{ total_pages }};
-  let minPage = START_PAGE;          // lowest page block in the DOM
-  let maxPage = START_PAGE;          // highest page block in the DOM
-  const blocks = new Map();          // pageNum → page block element
+  let winMin = START_PAGE;           // lowest page block currently in the DOM
+  let winMax = START_PAGE;           // highest page block currently in the DOM
+  const blocks = new Map();          // pageNum → page block element (winMin..winMax)
   const fetchingPages = new Set();
-  // pageState: undefined = no block; 'loading' | 'loaded' | 'unloaded' | 'error'
+  // pageState: undefined = not in active window; 'loading' | 'loaded' | 'unloaded' | 'error'
   const pageState   = {};
   const loadedPages = new Set();
+  // 1-indexed height model for all pages (used to size topSpacer/bottomSpacer
+  // and placeholders without keeping thousands of off-screen DOM nodes).
+  const pageHeights  = [0];
+  const pageMeasured = [false];
+  // Remembered 1-based column pin for date-ordered continuation pages when the
+  // preceding same-day page unloads above them.
+  const pageColPin   = {};
   // Kept after a page is emptied: first/last day (for day headers) and the
   // sort key + id of its first/last card (for cursor requests).
   const pageDateEnd = {};
   const pageFirst   = {};
   const pageLast    = {};
   const loadCallbacks = {};          // pageNum → [fn, ...]
+
+  const topSpacer = document.createElement('div');
+  topSpacer.className = 'page-spacer';
+  topSpacer.setAttribute('aria-hidden', 'true');
+  topSpacer.style.display = 'none';
+
+  const bottomSpacer = document.createElement('div');
+  bottomSpacer.className = 'page-spacer';
+  bottomSpacer.setAttribute('aria-hidden', 'true');
+  bottomSpacer.style.display = 'none';
 
   // ── Date helpers ───────────────────────────────────────────────────────
   const DAY_NAMES = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
@@ -1322,82 +1343,226 @@ function savePreset() {
     pageDateEnd[pageNum] = tsToDateKey(cards[cards.length - 1].dataset.ts);
   }
 
+  // ── Layout geometry helpers (display: contents has no box of its own) ──
+  function firstBoxIn(block) {
+    if (!block) return null;
+    if (block.classList.contains('page-placeholder')) {
+      return block.style.display === 'none' ? null : block;
+    }
+    return block.firstElementChild;
+  }
+
+  function lastBoxIn(block) {
+    if (!block) return null;
+    if (block.classList.contains('page-placeholder')) {
+      return block.style.display === 'none' ? null : block;
+    }
+    return block.lastElementChild;
+  }
+
+  function blockTop(block) {
+    const box = firstBoxIn(block);
+    return box ? box.getBoundingClientRect().top : null;
+  }
+
+  function blockBottom(block) {
+    const box = lastBoxIn(block);
+    return box ? box.getBoundingClientRect().bottom : null;
+  }
+
+  function elementColumn(el) {
+    if (!el || layoutCols <= 1) return 1;
+    const gRect = grid.getBoundingClientRect();
+    const eRect = el.getBoundingClientRect();
+    const colStep = (gRect.width + colGap) / layoutCols;
+    if (colStep <= 0) return 1;
+    return Math.max(1, Math.min(layoutCols, Math.round((eRect.left - gRect.left) / colStep) + 1));
+  }
+
+  // ── Height estimates & spacers ─────────────────────────────────────────
+  let layoutCols = 1;
+  let rowH = 208;
+  let rowGap = 8;
+  let colGap = 8;
+
+  function gridColumns() {
+    return getComputedStyle(grid).gridTemplateColumns.split(' ').filter(Boolean).length || 1;
+  }
+
+  function measureRow() {
+    const style = getComputedStyle(grid);
+    rowGap = parseFloat(style.rowGap) || 0;
+    colGap = parseFloat(style.columnGap) || rowGap;
+    const card = grid.querySelector('.card[data-lb-id]');
+    if (card) {
+      const h = card.getBoundingClientRect().height;
+      if (h > 0) rowH = h + rowGap;
+    } else if (!rowH) {
+      rowH = 200 + rowGap;
+    }
+  }
+
+  // Exact telescoping row count for page p inside a unified grid of layoutCols
+  // columns: the sum across 1..totalPages equals Math.ceil(TOTAL / layoutCols).
+  function estimateHeight(pageNum) {
+    const startIdx = (pageNum - 1) * PAGE_SIZE;
+    const startRow = Math.floor(startIdx / layoutCols);
+    let endRow;
+    if (pageNum < totalPages || !TOTAL) {
+      endRow = Math.floor((pageNum * PAGE_SIZE) / layoutCols);
+    } else {
+      endRow = Math.ceil(Math.max(startIdx + 1, TOTAL) / layoutCols);
+    }
+    return Math.max(1, endRow - startRow) * rowH;
+  }
+
+  function sumHeights(fromPage, toPage) {
+    let sum = 0;
+    for (let p = fromPage; p <= toPage; p++) {
+      sum += pageHeights[p] || estimateHeight(p);
+    }
+    return sum;
+  }
+
+  function setSpacerHeight(spacer, totalPx) {
+    if (totalPx > 0) {
+      spacer.style.display = '';
+      spacer.style.height = Math.max(0, totalPx - rowGap) + 'px';
+    } else {
+      spacer.style.display = 'none';
+      spacer.style.height = '0px';
+    }
+  }
+
+  function syncSpacers() {
+    setSpacerHeight(topSpacer, winMin > 1 ? sumHeights(1, winMin - 1) : 0);
+    setSpacerHeight(bottomSpacer, winMax < totalPages ? sumHeights(winMax + 1, totalPages) : 0);
+  }
+
+  // Keep every loaded page aligned to its exact grid column even when the
+  // preceding page is unloaded (a full-width spacer/placeholder).  In
+  // score-sorted views this completely prevents horizontal card jumping when
+  // pages load or unload above the viewport.
+  function syncColumnAnchors() {
+    for (let p = winMin; p <= winMax; p++) {
+      if (pageState[p] !== 'loaded') continue;
+      const block = blocks.get(p);
+      const firstEl = block && block.firstElementChild;
+      if (!firstEl || firstEl.classList.contains('day-header')) continue;
+      const prevLoaded = p > 1 && pageState[p - 1] === 'loaded';
+      if (prevLoaded || p === 1) {
+        firstEl.style.gridColumnStart = '';
+      } else if (!SHOW_DAY_HDR) {
+        const col = (((p - 1) * PAGE_SIZE) % layoutCols) + 1;
+        firstEl.style.gridColumnStart = col > 1 ? String(col) : '';
+      } else {
+        const pin = pageColPin[p];
+        firstEl.style.gridColumnStart = (pin && pin > 1 && pin <= layoutCols) ? String(pin) : '';
+      }
+    }
+  }
+
   // ── Page blocks ────────────────────────────────────────────────────────
-  // An empty block ("placeholder") has a fixed height; a loaded block sizes
-  // to its cards.
   function setEmpty(block, height, loading) {
     block.replaceChildren();
-    block.style.height = height + 'px';
+    block.style.display = '';
+    block.style.height = Math.max(0, height - rowGap) + 'px';
     block.classList.add('page-placeholder');
     block.classList.toggle('page-placeholder--loading', !!loading);
   }
 
   function makeBlock(pageNum) {
     const block = document.createElement('div');
-    block.className = 'grid page-block';
+    block.className = 'page-block';
     block.dataset.pageAnchor = pageNum;
     blocks.set(pageNum, block);
     return block;
   }
 
+  // Measure the vertical footprint contributed by loaded page p before it is
+  // removed from the DOM.
+  function measureLoadedHeight(pageNum) {
+    const block = blocks.get(pageNum);
+    const top = blockTop(block);
+    if (top === null) return 0;
+    const nextBlock = blocks.get(pageNum + 1);
+    const nextTop = blockTop(nextBlock);
+    if (nextTop !== null) return Math.max(0, nextTop - top);
+    const bot = blockBottom(block);
+    return bot !== null ? Math.max(0, bot - top + rowGap) : (pageHeights[pageNum] || estimateHeight(pageNum));
+  }
+
   // ── Scroll compensation ────────────────────────────────────────────────
-  // Run fn(), which changes the height of page pageNum, without moving what
-  // the user is looking at.  If the page starts below the viewport top, the
-  // change happens below its top edge and nothing visible above it moves.
-  // If it starts above, everything from the next page on shifts by the
-  // height change, so scroll by the same amount.
+  // Find the first boxed element strictly after pageNum that will stay in the
+  // DOM while pageNum mutates, so we can keep its viewport Y unchanged.
+  function nextAnchorBox(pageNum) {
+    for (let q = Math.max(winMin, pageNum + 1); q <= winMax; q++) {
+      const box = firstBoxIn(blocks.get(q));
+      if (box) return box;
+    }
+    if (bottomSpacer.style.display !== 'none') return bottomSpacer;
+    return null;
+  }
+
   function keepScroll(pageNum, fn) {
-    const own = blocks.get(pageNum);
-    const ref = blocks.get(pageNum + 1);
-    if (!ref || (own && own.getBoundingClientRect().top >= 0)) { fn(); return; }
+    const ownTop = blockTop(blocks.get(pageNum));
+    const ref = nextAnchorBox(pageNum);
+    if (!ref || (ownTop !== null && ownTop >= 0)) { fn(); return; }
     keepElementInPlace(ref, fn);
   }
 
   function keepElementInPlace(ref, fn) {
+    if (!ref) { fn(); return; }
     const before = ref.getBoundingClientRect().top;
     fn();
     const delta = ref.getBoundingClientRect().top - before;
     if (delta) window.scrollBy(0, delta);
   }
 
-  // ── Visible-page lookup (binary search over block positions) ───────────
-  // Highest page whose block starts at or above viewport-relative y.
+  // ── Visible-page lookup (spacers + active window) ──────────────────────
   function pageAtY(y) {
-    let lo = minPage, hi = maxPage, ans = minPage;
-    while (lo <= hi) {
-      const mid = (lo + hi) >> 1;
-      if (blocks.get(mid).getBoundingClientRect().top <= y) { ans = mid; lo = mid + 1; }
-      else { hi = mid - 1; }
+    const gridTop = grid.getBoundingClientRect().top;
+    if (winMin > 1) {
+      const firstWinTop = blockTop(blocks.get(winMin));
+      const topLimit = firstWinTop !== null ? firstWinTop : (gridTop + sumHeights(1, winMin - 1));
+      if (y < topLimit) {
+        const rel = Math.max(0, y - gridTop);
+        let acc = 0;
+        for (let p = 1; p < winMin; p++) {
+          const h = pageHeights[p] || estimateHeight(p);
+          if (acc + h > rel) return p;
+          acc += h;
+        }
+        return winMin - 1;
+      }
+    }
+
+    if (winMax < totalPages && bottomSpacer.style.display !== 'none') {
+      const botTop = bottomSpacer.getBoundingClientRect().top;
+      if (y >= botTop) {
+        const rel = y - botTop;
+        let acc = 0;
+        for (let p = winMax + 1; p <= totalPages; p++) {
+          const h = pageHeights[p] || estimateHeight(p);
+          if (acc + h > rel) return p;
+          acc += h;
+        }
+        return totalPages;
+      }
+    }
+
+    let ans = winMin;
+    for (let p = winMin; p <= winMax; p++) {
+      const t = blockTop(blocks.get(p));
+      if (t !== null && t <= y) ans = p;
+      else if (t !== null && t > y) break;
     }
     return ans;
   }
 
   function firstVisiblePage() { return pageAtY(0); }
 
-  // ── Height estimates ───────────────────────────────────────────────────
-  function gridColumns() {
-    const block = blocks.get(START_PAGE);
-    return getComputedStyle(block).gridTemplateColumns.split(' ').filter(Boolean).length || 1;
-  }
-
-  let rowH = 0;
-  function measureRow() {
-    const card = grid.querySelector('.card[data-lb-id]');
-    const gap = parseFloat(getComputedStyle(blocks.get(START_PAGE)).rowGap) || 0;
-    rowH = (card ? card.getBoundingClientRect().height : 200) + gap;
-  }
-
-  function pageCount(pageNum) {
-    if (pageNum < totalPages || !TOTAL) return PAGE_SIZE;
-    return TOTAL - (totalPages - 1) * PAGE_SIZE;
-  }
-
-  let layoutCols = 1;
-  function estimateHeight(pageNum) {
-    return Math.ceil(pageCount(pageNum) / layoutCols) * rowH;
-  }
-
-  // ── Boot: the server-rendered page, then blocks for all others ─────────
+  // ── Boot: the server-rendered page, then virtual spacers ───────────────
   function initFirstPage() {
     const block = grid.querySelector('[data-page-anchor="' + START_PAGE + '"]');
     blocks.set(START_PAGE, block);
@@ -1416,72 +1581,215 @@ function savePreset() {
     });
   }
 
-  function createAllBlocks() {
+  let lastGridWidth = 0;
+  function initVirtualWindow() {
     layoutCols = gridColumns();
     measureRow();
+    lastGridWidth = Math.round(grid.getBoundingClientRect().width);
+
+    totalPages = Math.max(START_PAGE, totalPages);
+    for (let p = 1; p <= totalPages; p++) {
+      pageHeights[p] = estimateHeight(p);
+      pageMeasured[p] = false;
+    }
     const startBlock = blocks.get(START_PAGE);
-    const make = function (frag, p) {
-      const block = makeBlock(p);
-      setEmpty(block, estimateHeight(p), false);
-      pageState[p] = 'unloaded';
-      frag.appendChild(block);
-    };
-    keepElementInPlace(startBlock, function () {
-      const before = document.createDocumentFragment();
-      for (let p = 1; p < START_PAGE; p++) make(before, p);
-      grid.insertBefore(before, startBlock);
+    const startTop = blockTop(startBlock);
+    const startBot = blockBottom(startBlock);
+    if (startTop !== null && startBot !== null) {
+      pageHeights[START_PAGE] = Math.max(0, startBot - startTop + rowGap);
+      pageMeasured[START_PAGE] = true;
+    }
+
+    grid.insertBefore(topSpacer, startBlock);
+    grid.appendChild(bottomSpacer);
+    winMin = START_PAGE;
+    winMax = START_PAGE;
+
+    keepElementInPlace(firstBoxIn(startBlock), function () {
+      syncSpacers();
+      syncColumnAnchors();
     });
-    const after = document.createDocumentFragment();
-    for (let p = START_PAGE + 1; p <= totalPages; p++) make(after, p);
-    grid.appendChild(after);
-    minPage = 1;
-    maxPage = Math.max(START_PAGE, totalPages);
   }
 
-  // When the column count changes, every empty block's height is off by the
-  // ratio of row counts; rescale them while keeping the view in place.
-  // By the time this runs the loaded pages have already re-wrapped, so the
-  // view is put back on the card that was at the top before the resize.
-  function rescalePlaceholders() {
+  // Rescale off-screen heights in O(1) DOM writes and re-pin the first loaded
+  // card whenever the grid width changes (window resize or Filesystem drag).
+  function handleGridWidthChange() {
     const cols = gridColumns();
-    if (cols !== layoutCols) {
-      const ratio = Math.ceil(PAGE_SIZE / cols) / Math.ceil(PAGE_SIZE / layoutCols);
+    const prevCols = layoutCols;
+    const prevRowH = rowH;
+    measureRow();
+    if (cols !== prevCols || Math.abs(rowH - prevRowH) > 0.5) {
       layoutCols = cols;
-      measureRow();
-      grid.querySelectorAll('.page-placeholder').forEach(function (block) {
-        block.style.height = (parseFloat(block.style.height) * ratio) + 'px';
-      });
+      if (cols !== prevCols) {
+        Object.keys(pageColPin).forEach(function (k) { delete pageColPin[k]; });
+      }
+      const scale = prevRowH > 0 ? (prevCols / cols) * (rowH / prevRowH) : 1;
+      for (let p = 1; p <= totalPages; p++) {
+        if (!pageMeasured[p]) {
+          pageHeights[p] = estimateHeight(p);
+        } else {
+          pageHeights[p] = pageHeights[p] * scale;
+        }
+      }
+      syncSpacers();
+      for (let p = winMin; p <= winMax; p++) {
+        const block = blocks.get(p);
+        if (block && block.classList.contains('page-placeholder')) {
+          block.style.height = Math.max(0, pageHeights[p] - rowGap) + 'px';
+        }
+      }
+      syncColumnAnchors();
     }
     restoreTopCard(viewAnchor);
   }
 
   // A page past the current end (the library grew since the page loaded).
   function appendBlock(pageNum) {
-    if (pageNum !== maxPage + 1) return false;
+    if (pageNum !== totalPages + 1) return false;
+    totalPages = pageNum;
+    pageHeights[pageNum] = estimateHeight(pageNum);
+    pageMeasured[pageNum] = false;
     const block = makeBlock(pageNum);
     block.appendChild(makeSkeletons(pageNum));
-    grid.appendChild(block);
-    maxPage = pageNum;
+    grid.insertBefore(block, bottomSpacer);
+    winMax = pageNum;
     pageState[pageNum] = 'loading';
+    syncSpacers();
     return true;
   }
 
-  // Drop blocks past the real end (the library shrank since the page loaded).
+  // Drop pages past the real end (the library shrank since the page loaded).
   function trimAfter(lastPage) {
-    for (let p = maxPage; p > lastPage; p--) {
+    for (let p = winMax; p > lastPage; p--) {
       const block = blocks.get(p);
       if (block) block.remove();
       blocks.delete(p);
       delete pageState[p];
       loadedPages.delete(p);
     }
-    maxPage = Math.max(minPage, lastPage);
+    totalPages = Math.max(1, lastPage);
+    pageHeights.length = totalPages + 1;
+    pageMeasured.length = totalPages + 1;
+    winMax = Math.min(winMax, totalPages);
+    winMin = Math.min(winMin, winMax);
+    syncSpacers();
+  }
+
+  // Ensure the active DOM window covers [targetMin, targetMax], unloading
+  // pages outside it into topSpacer/bottomSpacer while keeping scroll steady.
+  function syncWindow(targetMin, targetMax) {
+    targetMin = Math.max(1, targetMin);
+    targetMax = Math.min(totalPages, Math.max(targetMin, targetMax));
+
+    // Disjoint jump (e.g. native scrollbar drag or timeline jump): drop old
+    // blocks, record their heights, and mount placeholders at the new range.
+    if (targetMin > winMax + 1 || targetMax < winMin - 1) {
+      for (let p = winMin; p <= winMax; p++) {
+        if (pageState[p] === 'loaded') {
+          pageHeights[p] = measureLoadedHeight(p);
+          pageMeasured[p] = true;
+        }
+        const b = blocks.get(p);
+        if (b) b.remove();
+        blocks.delete(p);
+        loadedPages.delete(p);
+        pageState[p] = undefined;
+      }
+      const frag = document.createDocumentFragment();
+      for (let p = targetMin; p <= targetMax; p++) {
+        const b = makeBlock(p);
+        setEmpty(b, pageHeights[p] || estimateHeight(p), false);
+        pageState[p] = 'unloaded';
+        frag.appendChild(b);
+      }
+      grid.insertBefore(frag, bottomSpacer);
+      winMin = targetMin;
+      winMax = targetMax;
+      syncSpacers();
+      return;
+    }
+
+    // 1. Expand top if needed (scrolled up).
+    if (targetMin < winMin) {
+      const anchor = firstBoxIn(blocks.get(winMin));
+      const oldMin = winMin;
+      keepElementInPlace(anchor, function () {
+        const frag = document.createDocumentFragment();
+        for (let p = targetMin; p < oldMin; p++) {
+          const b = makeBlock(p);
+          setEmpty(b, pageHeights[p] || estimateHeight(p), false);
+          pageState[p] = 'unloaded';
+          frag.appendChild(b);
+        }
+        grid.insertBefore(frag, blocks.get(oldMin));
+        winMin = targetMin;
+        syncSpacers();
+      });
+    }
+
+    // 2. Expand bottom if needed (scrolled down).
+    if (targetMax > winMax) {
+      const frag = document.createDocumentFragment();
+      for (let p = winMax + 1; p <= targetMax; p++) {
+        const b = makeBlock(p);
+        setEmpty(b, pageHeights[p] || estimateHeight(p), false);
+        pageState[p] = 'unloaded';
+        frag.appendChild(b);
+      }
+      grid.insertBefore(frag, bottomSpacer);
+      winMax = targetMax;
+      syncSpacers();
+    }
+
+    // 3. Shrink top (unload pages scrolled far above the viewport).
+    while (winMin < targetMin && winMin < winMax) {
+      const p = winMin;
+      const nextBlock = blocks.get(p + 1);
+      if (pageState[p] === 'loaded') {
+        pageHeights[p] = measureLoadedHeight(p);
+        pageMeasured[p] = true;
+        if (SHOW_DAY_HDR && pageState[p + 1] === 'loaded') {
+          const nextFirst = nextBlock && nextBlock.firstElementChild;
+          if (nextFirst && !nextFirst.classList.contains('day-header')) {
+            pageColPin[p + 1] = elementColumn(nextFirst);
+          }
+        }
+      }
+      const anchor = firstBoxIn(nextBlock);
+      keepElementInPlace(anchor, function () {
+        const b = blocks.get(p);
+        if (b) b.remove();
+        blocks.delete(p);
+        loadedPages.delete(p);
+        pageState[p] = undefined;
+        winMin += 1;
+        syncSpacers();
+        syncColumnAnchors();
+      });
+    }
+
+    // 4. Shrink bottom (unload pages scrolled far below the viewport).
+    while (winMax > targetMax && winMax > winMin) {
+      const p = winMax;
+      if (pageState[p] === 'loaded') {
+        pageHeights[p] = measureLoadedHeight(p);
+        pageMeasured[p] = true;
+      }
+      const b = blocks.get(p);
+      if (b) b.remove();
+      blocks.delete(p);
+      loadedPages.delete(p);
+      pageState[p] = undefined;
+      winMax -= 1;
+      syncSpacers();
+    }
   }
 
   // ── Put fetched cards into their block ─────────────────────────────────
   function completeLoad(pageNum, cards) {
+    fetchingPages.delete(pageNum);
     const block = blocks.get(pageNum);
-    if (!block) return;
+    if (!block) return;  // scrolled away while request was in flight
 
     let lastKey = pageNum > 1 && pageDateEnd[pageNum - 1] !== undefined
       ? pageDateEnd[pageNum - 1] : null;
@@ -1497,19 +1805,34 @@ function savePreset() {
       frag.appendChild(card);
     });
 
+    pageState[pageNum] = 'loaded';
+    loadedPages.add(pageNum);
+
     keepScroll(pageNum, function () {
       block.replaceChildren(frag);
       block.style.height = '';
-      block.classList.remove('page-placeholder', 'page-placeholder--loading');
+      if (!cards.length) {
+        block.style.display = 'none';
+        block.classList.add('page-placeholder');
+        block.classList.remove('page-placeholder--loading');
+      } else {
+        block.style.display = '';
+        block.classList.remove('page-placeholder', 'page-placeholder--loading');
+      }
+      syncColumnAnchors();
     });
+
     // If the next page was rendered before this one, it may start with a
     // header for the day this page ends on; drop the duplicate.
     const next = blocks.get(pageNum + 1);
-    const nextFirst = next && next.firstElementChild;
+    const nextFirst = pageState[pageNum + 1] === 'loaded' && next && next.firstElementChild;
     if (nextFirst && nextFirst.classList.contains('day-header')
         && nextFirst.dataset.dayKey === lastKey) {
       const after = nextFirst.nextElementSibling;
-      const remove = function () { nextFirst.remove(); };
+      const remove = function () {
+        nextFirst.remove();
+        syncColumnAnchors();
+      };
       // Keep the cards below the header still unless they are off-screen below.
       if (after && after.getBoundingClientRect().top < window.innerHeight) {
         keepElementInPlace(after, remove);
@@ -1518,10 +1841,13 @@ function savePreset() {
       }
     }
 
+    if (pageNum > winMin && pageState[pageNum - 1] === 'loaded') {
+      pageHeights[pageNum - 1] = measureLoadedHeight(pageNum - 1);
+      pageMeasured[pageNum - 1] = true;
+    }
+    pageHeights[pageNum] = measureLoadedHeight(pageNum);
+    pageMeasured[pageNum] = true;
     recordEdges(pageNum, cards);
-    pageState[pageNum] = 'loaded';
-    loadedPages.add(pageNum);
-    fetchingPages.delete(pageNum);
 
     const cbs = loadCallbacks[pageNum];
     if (cbs) {
@@ -1560,25 +1886,30 @@ function savePreset() {
         const meta = tmp.querySelector('[data-partial-meta]');
         if (meta) {
           if (meta.dataset.hasMore === '0') {
-            totalPages = pageNum;
-            if (maxPage > pageNum) trimAfter(pageNum);
-          } else if (meta.dataset.hasMore === '1') {
-            totalPages = Math.max(totalPages, pageNum + 1);
+            if (totalPages > pageNum) trimAfter(pageNum);
+            else totalPages = pageNum;
+          } else if (meta.dataset.hasMore === '1' && pageNum >= totalPages) {
+            totalPages = pageNum + 1;
+            pageHeights[totalPages] = estimateHeight(totalPages);
+            pageMeasured[totalPages] = false;
+            syncSpacers();
           }
         }
         completeLoad(pageNum, Array.from(tmp.querySelectorAll('.card')));
       })
       .catch(function () {
         fetchingPages.delete(pageNum);
-        pageState[pageNum] = 'error';
         const block = blocks.get(pageNum);
-        if (block) {
-          block.querySelectorAll('[data-skel-page]').forEach(function (el) {
-            el.className = 'card';
-            el.innerHTML = '<div class="card-thumb-placeholder" style="display:flex">⚠</div>';
-          });
-          block.classList.remove('page-placeholder--loading');
+        if (!block) {
+          pageState[pageNum] = undefined;
+          return;
         }
+        pageState[pageNum] = 'error';
+        block.querySelectorAll('[data-skel-page]').forEach(function (el) {
+          el.className = 'card';
+          el.innerHTML = '<div class="card-thumb-placeholder" style="display:flex">⚠</div>';
+        });
+        block.classList.remove('page-placeholder--loading');
         // Retry once the user is still (or again) near this page.
         setTimeout(function () {
           if (pageState[pageNum] === 'error') { pageState[pageNum] = 'loading'; scheduleBuffer(); }
@@ -1586,23 +1917,14 @@ function savePreset() {
       });
   }
 
-  // ── Empty a page (keeps its measured height) ───────────────────────────
-  function unloadPage(pageNum) {
-    if (pageState[pageNum] !== 'loaded') return;
-    const block = blocks.get(pageNum);
-    if (!block) return;
-    const height = block.getBoundingClientRect().height;
-    keepScroll(pageNum, function () { setEmpty(block, height, false); });
-    pageState[pageNum] = 'unloaded';
-    loadedPages.delete(pageNum);
-  }
-
   // ── Load an empty page ─────────────────────────────────────────────────
   // The block keeps its height (with a shimmer) until the cards arrive, so
   // nothing shifts while the request is in flight.
   function reloadPage(pageNum) {
     if (pageState[pageNum] !== 'unloaded') return;
-    blocks.get(pageNum).classList.add('page-placeholder--loading');
+    const block = blocks.get(pageNum);
+    if (!block) return;
+    block.classList.add('page-placeholder--loading');
     pageState[pageNum] = 'loading';
     fetchPage(pageNum);
   }
@@ -1614,9 +1936,7 @@ function savePreset() {
     const keepMin = Math.max(1, first - BUFFER_PAGES);
     const keepMax = Math.min(totalPages, last + BUFFER_PAGES + 1);
 
-    Array.from(loadedPages).forEach(function (p) {
-      if (p < keepMin || p > keepMax) unloadPage(p);
-    });
+    syncWindow(keepMin, keepMax);
 
     // Nearest to the viewport first, so cursor requests can chain off
     // freshly loaded neighbours.
@@ -1652,17 +1972,33 @@ function savePreset() {
 
   function topCard() {
     const p = firstVisiblePage();
-    const card = Array.from(grid.querySelectorAll('.card[data-lb-id][data-page="' + p + '"],'
-                                                  + '.card[data-lb-id][data-page="' + (p + 1) + '"]'))
-      .find(function (c) { return c.getBoundingClientRect().bottom > 0; });
-    return card ? { id: card.dataset.lbId, ts: card.dataset.ts,
-                    top: Math.round(card.getBoundingClientRect().top) } : null;
+    const lo = Math.max(winMin, p - 1);
+    const hi = Math.min(winMax, p + 1);
+    for (let q = lo; q <= hi; q++) {
+      const block = blocks.get(q);
+      if (!block || pageState[q] !== 'loaded') continue;
+      const cards = block.querySelectorAll('.card[data-lb-id]');
+      for (let i = 0; i < cards.length; i++) {
+        const rect = cards[i].getBoundingClientRect();
+        if (rect.bottom > 0) {
+          return {
+            id: cards[i].dataset.lbId,
+            ts: cards[i].dataset.ts,
+            top: Math.round(rect.top),
+            page: q,
+          };
+        }
+      }
+    }
+    return null;
   }
 
   function restoreTopCard(anchor) {
-    if (!anchor) return;
+    if (!anchor) return false;
     const card = grid.querySelector('.card[data-lb-id="' + anchor.id + '"]');
-    if (card) window.scrollBy(0, card.getBoundingClientRect().top - anchor.top);
+    if (!card) return false;
+    window.scrollBy(0, card.getBoundingClientRect().top - anchor.top);
+    return true;
   }
 
   let anchorRaf = false;
@@ -1676,10 +2012,10 @@ function savePreset() {
   function syncUrl() {
     clearTimeout(urlTimer);
     urlTimer = setTimeout(function () {
-      const p = firstVisiblePage();
       // Remember the first card on screen and where it sits; restoring by
       // card is immune to day headers appearing or vanishing above it.
       const card = topCard();
+      const p = (card && card.page) ? card.page : firstVisiblePage();
       const url = new URL(window.location.href);
       if (p > 1) url.searchParams.set('page', p); else url.searchParams.delete('page');
       const state = Object.assign({}, history.state, {
@@ -1701,26 +2037,65 @@ function savePreset() {
     rafPending = true;
     requestAnimationFrame(function () { rafPending = false; maintainBuffer(); });
   }
+
+  let isResizing = false;
+  let resizeRaf = false;
+  let resizeSettleTimer = null;
+
+  function onGridWidthResized() {
+    isResizing = true;
+    clearTimeout(resizeSettleTimer);
+    if (!resizeRaf) {
+      resizeRaf = true;
+      requestAnimationFrame(function () {
+        resizeRaf = false;
+        handleGridWidthChange();
+      });
+    }
+    resizeSettleTimer = setTimeout(function () {
+      resizeSettleTimer = null;
+      isResizing = false;
+      handleGridWidthChange();
+      scheduleBuffer();
+      trackAnchor();
+    }, 150);
+  }
+
   window.addEventListener('scroll', function () {
     scheduleBuffer();
     syncUrl();
-    if (!resizeTimer) trackAnchor();  // keep the pre-resize anchor while resizing
+    if (!isResizing) trackAnchor();  // keep the pre-resize anchor while resizing
   }, { passive: true });
-  let resizeTimer = null;
-  window.addEventListener('resize', function () {
-    clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(function () {
-      resizeTimer = null;
-      rescalePlaceholders();
-      scheduleBuffer();
-    }, 150);
-  }, { passive: true });
+
+  if (typeof ResizeObserver === 'function') {
+    const ro = new ResizeObserver(function (entries) {
+      const w = entries.length
+        ? Math.round(entries[0].contentRect.width)
+        : Math.round(grid.getBoundingClientRect().width);
+      if (w > 0 && w !== lastGridWidth) {
+        lastGridWidth = w;
+        onGridWidthResized();
+      }
+    });
+    ro.observe(grid);
+  } else {
+    window.addEventListener('resize', function () {
+      const w = Math.round(grid.getBoundingClientRect().width);
+      if (w > 0 && w !== lastGridWidth) {
+        lastGridWidth = w;
+        onGridWidthResized();
+      }
+    }, { passive: true });
+  }
 
   // ── Expose API for the lightbox ────────────────────────────────────────
   function ensurePage(pageNum, callback) {
     if (pageNum < 1 || pageNum > totalPages) return;
     if (pageState[pageNum] === 'loaded') { callback(); return; }
     (loadCallbacks[pageNum] = loadCallbacks[pageNum] || []).push(callback);
+    if (pageNum < winMin || pageNum > winMax) {
+      syncWindow(Math.min(winMin, pageNum), Math.max(winMax, pageNum));
+    }
     const st = pageState[pageNum];
     if (st === undefined) {
       if (appendBlock(pageNum)) fetchPage(pageNum);
@@ -1731,14 +2106,27 @@ function savePreset() {
     }
   }
 
-  // Jump within the already laid-out library (used by the timeline): the
-  // page's block exists, so just scroll to it and let it load.
+  // Jump within the already laid-out library (used by the timeline): scroll
+  // to the page's computed offset and let maintainBuffer() load it.
   function scrollToPage(pageNum) {
-    const block = blocks.get(pageNum);
-    if (!block) return false;
+    if (pageNum < 1 || pageNum > totalPages) return false;
     const header = document.querySelector('header');
     const offset = header ? header.getBoundingClientRect().bottom : 0;
-    window.scrollTo(0, block.getBoundingClientRect().top + window.scrollY - offset - 8);
+    let targetY;
+    if (pageNum >= winMin && pageNum <= winMax && blocks.get(pageNum)) {
+      const t = blockTop(blocks.get(pageNum));
+      if (t !== null) targetY = t + window.scrollY;
+    }
+    if (targetY === undefined) {
+      if (pageNum > winMax && bottomSpacer.style.display !== 'none') {
+        targetY = bottomSpacer.getBoundingClientRect().top + window.scrollY
+                  + sumHeights(winMax + 1, pageNum - 1);
+      } else {
+        const gridDocTop = grid.getBoundingClientRect().top + window.scrollY;
+        targetY = gridDocTop + sumHeights(1, pageNum - 1);
+      }
+    }
+    window.scrollTo(0, Math.max(0, targetY - offset - 8));
     scheduleBuffer();
     return true;
   }
@@ -1753,16 +2141,18 @@ function savePreset() {
 
   // ── Boot ──────────────────────────────────────────────────────────────
   initFirstPage();
-  createAllBlocks();
+  initVirtualWindow();
   maintainBuffer();
   const st = history.state;
   if (st && st.vsPage === START_PAGE && st.vsCard) {
     // Returning via back/forward or reload: put the remembered card back
-    // where it was.  It may sit on the next page, so re-apply once that page
-    // has loaded.
-    const restore = function () { restoreTopCard({ id: st.vsCard, top: st.vsCardTop }); };
-    restore();
-    ensurePage(START_PAGE + 1, restore);
+    // where it was.  On a shared boundary row it may sit on an adjacent page,
+    // so retry once either neighbour has loaded if not yet present.
+    const restore = function () { return restoreTopCard({ id: st.vsCard, top: st.vsCardTop }); };
+    if (!restore()) {
+      if (START_PAGE > 1) ensurePage(START_PAGE - 1, restore);
+      ensurePage(START_PAGE + 1, restore);
+    }
     scheduleBuffer();
   }
   viewAnchor = topCard();
