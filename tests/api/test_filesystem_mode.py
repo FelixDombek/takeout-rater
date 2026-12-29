@@ -187,3 +187,55 @@ def test_browse_ui_toggles_between_grid_and_filesystem_mode(tmp_path: Path) -> N
     assert "tower.jpg" in r_fs.text
     assert "root_photo.jpg" not in r_fs.text
     conn.close()
+
+
+def test_assets_folders_cache_hits_and_invalidates_on_changes(tmp_path: Path, monkeypatch) -> None:
+    import takeout_rater.api.assets as assets_mod
+
+    photos_dir = tmp_path / "MyPhotos"
+    photos_dir.mkdir()
+    conn, _ids = _seed_tree_db(tmp_path)
+    app = create_app(photos_dir, conn, db_root=tmp_path)
+    client = TestClient(app)
+
+    calls = 0
+    real_fn = assets_mod.list_folder_tree
+
+    def counting_tree(c, *, exclude_folders: bool = True):
+        nonlocal calls
+        calls += 1
+        return real_fn(c, exclude_folders=exclude_folders)
+
+    monkeypatch.setattr(assets_mod, "list_folder_tree", counting_tree)
+
+    # First call computes the tree; second call hits the server cache.
+    r1 = client.get("/api/assets/folders")
+    r2 = client.get("/api/assets/folders")
+    assert r1.status_code == 200 and r2.status_code == 200
+    assert r1.json() == r2.json()
+    assert calls == 1
+
+    # Adding an excluded folder invalidates the cache immediately.
+    add_excluded_folder(conn, "Private")
+    r3 = client.get("/api/assets/folders")
+    assert r3.status_code == 200
+    assert calls == 2
+    assert r3.json()["root_total_count"] == 4
+
+    # Adding a new photo also invalidates the cache immediately.
+    upsert_asset(
+        conn,
+        {
+            "relpath": "NewFolder/fresh.jpg",
+            "filename": "fresh.jpg",
+            "ext": ".jpg",
+            "size_bytes": 100,
+            "sha256": "sha_fresh",
+            "indexed_at": int(time.time()),
+        },
+    )
+    r4 = client.get("/api/assets/folders")
+    assert r4.status_code == 200
+    assert calls == 3
+    assert r4.json()["root_total_count"] == 5
+    conn.close()

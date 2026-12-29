@@ -384,6 +384,29 @@ def _file_filter(
     return None if ff.is_empty() else ff
 
 
+def _folder_tree_cache_key(
+    request: Request,
+    conn: sqlite3.Connection,
+    photos_root: Path | None,
+) -> tuple[object, ...]:
+    """Cheap index-only fingerprint that invalidates the cached folder tree on mutations."""
+    a_cnt, a_max_id = conn.execute("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM assets").fetchone()
+    p_cnt, p_max_id = conn.execute(
+        "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM asset_paths"
+    ).fetchone()
+    excluded = tuple(list_excluded_folders(conn))
+    db_id = str(getattr(request.app.state, "db_path", None) or id(conn))
+    return (
+        db_id,
+        str(photos_root or ""),
+        int(a_cnt),
+        int(a_max_id),
+        int(p_cnt),
+        int(p_max_id),
+        excluded,
+    )
+
+
 @router.get("/api/assets/folders")
 def api_assets_folders(
     request: Request,
@@ -391,9 +414,16 @@ def api_assets_folders(
     photos_root: Path | None = Depends(_get_photos_root),  # noqa: B008
 ) -> JSONResponse:
     """Return the nested folder tree for Filesystem Mode on ``/assets``."""
+    cache_key = _folder_tree_cache_key(request, conn, photos_root)
+    cached = getattr(request.app.state, "folder_tree_cache", None)
+    if cached is not None and cached[0] == cache_key:
+        return JSONResponse(cached[1])
+
     tree = list_folder_tree(conn, exclude_folders=True)
     root_label = photos_root.name if photos_root is not None and photos_root.name else "Library"
-    return JSONResponse({"root_label": root_label, **tree})
+    payload = {"root_label": root_label, **tree}
+    request.app.state.folder_tree_cache = (cache_key, payload)
+    return JSONResponse(payload)
 
 
 @router.get("/assets", response_class=HTMLResponse)

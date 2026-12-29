@@ -1053,8 +1053,18 @@ function setBrowseView(mode) {
   window.location.href = "/assets?" + params.toString();
 }
 
+/** Persist Filesystem tree scroll position right before navigating. */
+function saveFsTreeScroll() {
+  var body = document.getElementById("fs-tree-body");
+  if (!body) return;
+  try {
+    sessionStorage.setItem("takeout-rater-fs-scroll", String(Math.round(body.scrollTop)));
+  } catch (e) { /* ignore */ }
+}
+
 /** Navigate to a folder in Filesystem mode, keeping active filters & sort. */
 function selectFsFolder(folderPath) {
+  saveFsTreeScroll();
   const params = new URLSearchParams(window.location.search);
   params.set("page", "1");
   params.set("view", "fs");
@@ -1069,6 +1079,7 @@ function selectFsFolder(folderPath) {
 
 /** Toggle recursive vs direct-only listing in Filesystem mode. */
 function onFsSubfoldersChange() {
+  saveFsTreeScroll();
   const params = new URLSearchParams(window.location.search);
   params.set("page", "1");
   params.set("view", "fs");
@@ -2248,9 +2259,21 @@ function savePreset() {
   var INCLUDE_SUBFOLDERS = {{ 'true' if include_subfolders else 'false' }};
   var EXPANDED_KEY = 'takeout-rater-fs-expanded';
   var WIDTH_KEY = 'takeout-rater-fs-width';
+  var TREE_CACHE_KEY = 'takeout-rater-fs-tree-cache';
+  var SCROLL_KEY = 'takeout-rater-fs-scroll';
+  var FILTER_KEY = 'takeout-rater-fs-filter';
 
   var treeData = null;
+  var cachedTreeRaw = null;
   var expanded = new Set();
+
+  // Restore folder filter text if any.
+  if (filterInput) {
+    try {
+      var savedFilter = sessionStorage.getItem(FILTER_KEY);
+      if (savedFilter) filterInput.value = savedFilter;
+    } catch (e) { /* ignore */ }
+  }
 
   // Restore sidebar width if previously resized.
   try {
@@ -2420,7 +2443,10 @@ function savePreset() {
   }
 
   if (filterInput) {
-    filterInput.addEventListener('input', renderTree);
+    filterInput.addEventListener('input', function () {
+      try { sessionStorage.setItem(FILTER_KEY, filterInput.value); } catch (e) { /* ignore */ }
+      renderTree();
+    });
   }
   if (expandAllBtn) {
     expandAllBtn.addEventListener('click', function () {
@@ -2463,21 +2489,72 @@ function savePreset() {
     });
   }
 
+  function restoreScrollOrRevealActive() {
+    var restored = false;
+    try {
+      var savedScroll = parseInt(sessionStorage.getItem(SCROLL_KEY) || '', 10);
+      if (Number.isFinite(savedScroll) && savedScroll >= 0) {
+        treeBody.scrollTop = savedScroll;
+        restored = true;
+      }
+    } catch (e) { /* ignore */ }
+    var activeRow = treeBody.querySelector('.fs-node-row.active');
+    if (activeRow && activeRow.scrollIntoView) {
+      if (!restored) {
+        activeRow.scrollIntoView({ block: 'nearest' });
+      } else {
+        // Only nudge scroll if the active row is completely out of the visible tree pane.
+        var bodyRect = treeBody.getBoundingClientRect();
+        var rowRect = activeRow.getBoundingClientRect();
+        if (rowRect.bottom < bodyRect.top || rowRect.top > bodyRect.bottom) {
+          activeRow.scrollIntoView({ block: 'nearest' });
+        }
+      }
+    }
+  }
+
+  // Paint immediately from sessionStorage cache so clicking folders never flashes "Loading…".
+  try {
+    cachedTreeRaw = sessionStorage.getItem(TREE_CACHE_KEY);
+    if (cachedTreeRaw) {
+      var parsed = JSON.parse(cachedTreeRaw);
+      if (parsed && Array.isArray(parsed.folders)) {
+        treeData = parsed;
+        renderTree();
+        restoreScrollOrRevealActive();
+      }
+    }
+  } catch (e) {
+    cachedTreeRaw = null;
+  }
+
+  // Revalidate in the background against the server's cached folder tree endpoint.
   fetch('/api/assets/folders')
     .then(function (r) {
       if (!r.ok) throw new Error('HTTP ' + r.status);
       return r.json();
     })
     .then(function (data) {
+      var nextRaw = JSON.stringify(data);
+      if (nextRaw === cachedTreeRaw && treeData) {
+        return;
+      }
+      var prevScroll = treeBody.scrollTop;
+      var hadTree = !!treeData;
       treeData = data;
+      cachedTreeRaw = nextRaw;
+      try { sessionStorage.setItem(TREE_CACHE_KEY, nextRaw); } catch (e) { /* ignore */ }
       renderTree();
-      var activeRow = treeBody.querySelector('.fs-node-row.active');
-      if (activeRow && activeRow.scrollIntoView) {
-        activeRow.scrollIntoView({ block: 'nearest' });
+      if (hadTree) {
+        treeBody.scrollTop = prevScroll;
+      } else {
+        restoreScrollOrRevealActive();
       }
     })
     .catch(function (err) {
-      treeBody.innerHTML = '<div class="fs-tree-status">Could not load folders (' + err.message + ').</div>';
+      if (!treeData) {
+        treeBody.innerHTML = '<div class="fs-tree-status">Could not load folders (' + err.message + ').</div>';
+      }
     });
 })();
 {% endif %}
