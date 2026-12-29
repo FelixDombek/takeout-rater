@@ -52,30 +52,26 @@
     window._deletionJobRunning = false;
     window._deletionResultKey = null;
 
-    window.isDeletionQueueLocked = function () {
-      return !!window._deletionJobRunning ||
-        ((window._deletionCandidatesCount || 0) === 0 && !!window._deletionResultKey);
-    };
-
     window.renderJobsNavBadge = function () {
       var n = window._deletionCandidatesCount || 0;
-      var hasBanner = n === 0 && !!window._deletionResultKey && !window._deletionJobRunning;
+      var hasBanner = !!window._deletionResultKey && !window._deletionJobRunning;
       var total = n + (hasBanner ? 1 : 0);
       var pill = document.getElementById('nav-delete-pill');
       if (pill) {
         if (total > 0) {
           pill.textContent = String(total);
-          pill.title = n > 0
-            ? n + ' photo' + (n === 1 ? '' : 's') + ' queued for deletion'
-            : 'Deletion job summary ready to view';
+          if (n > 0 && hasBanner) {
+            pill.title = n + ' photo' + (n === 1 ? '' : 's') + ' queued for deletion + 1 completed summary';
+          } else if (n > 0) {
+            pill.title = n + ' photo' + (n === 1 ? '' : 's') + ' queued for deletion';
+          } else {
+            pill.title = 'Deletion job summary ready to view';
+          }
           pill.style.display = '';
         } else {
           pill.textContent = '';
           pill.style.display = 'none';
         }
-      }
-      if (window.SelectionMode && typeof window.SelectionMode.syncDeleteButton === 'function') {
-        window.SelectionMode.syncDeleteButton();
       }
     };
 
@@ -84,7 +80,7 @@
       window._deletionCandidatesCount = n;
       window.renderJobsNavBadge();
       if (window.SelectionMode && typeof window.SelectionMode.onDeletionQueueCount === 'function') {
-        window.SelectionMode.onDeletionQueueCount(n);
+        window.SelectionMode.onDeletionQueueCount(n, !!window._deletionJobRunning);
       }
     };
 

@@ -30,11 +30,13 @@ POST /api/jobs/send_immich_scores/cancel – cancel the running send
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import sqlite3
 import sys
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -176,6 +178,16 @@ def cancel_all_jobs(app: object, wait_seconds: float = 5.0) -> list[str]:
     detached.extend(p for p in running if p.running)
     app.state.detached_jobs = detached  # type: ignore[union-attr]
     app.state.jobs = {}  # type: ignore[union-attr]
+    # Drop any queued deletion batches belonging to the previous library.
+    del_lock = getattr(app.state, "delete_runner_lock", None)
+    if del_lock is not None:
+        with del_lock:
+            pending = getattr(app.state, "delete_pending_batches", None)
+            if pending is not None:
+                pending.clear()
+            inflight = getattr(app.state, "delete_inflight_ids", None)
+            if inflight is not None:
+                inflight.clear()
     # The CLIP page shows the last map on load; it must not be the old library's.
     app.state.clip_embedding_map = None  # type: ignore[union-attr]
     return [p.job_type for p in running]
@@ -3296,100 +3308,238 @@ class _DeleteStartBody(BaseModel):
     physical: bool = False
 
 
+def _get_delete_runner_state(
+    app: object,
+) -> tuple[threading.Lock, deque[tuple[list[int], bool]], set[int]]:
+    """Return (lock, pending_batches_deque, inflight_ids_set) stored on *app.state*."""
+    state = app.state  # type: ignore[union-attr]
+    lock: threading.Lock | None = getattr(state, "delete_runner_lock", None)
+    if lock is None:
+        lock = threading.Lock()
+        state.delete_runner_lock = lock
+    pending: deque[tuple[list[int], bool]] | None = getattr(state, "delete_pending_batches", None)
+    if pending is None:
+        pending = deque()
+        state.delete_pending_batches = pending
+    inflight: set[int] | None = getattr(state, "delete_inflight_ids", None)
+    if inflight is None:
+        inflight = set()
+        state.delete_inflight_ids = inflight
+    return lock, pending, inflight
+
+
+def _requeue_surviving_assets(conn: sqlite3.Connection, asset_ids: list[int]) -> int:
+    """Return any still-existing *asset_ids* to ``deletion_candidates``."""
+    if not asset_ids:
+        return 0
+    from takeout_rater.db.queries import add_deletion_candidates
+
+    return add_deletion_candidates(conn, asset_ids)
+
+
 @router.post("/api/jobs/delete/start")
 def start_delete_job(
     request: Request,
     body: _DeleteStartBody | None = None,
 ) -> JSONResponse:
-    """Delete all queued deletion candidates from the DB (and optionally Trash files).
+    """Detach the current staging deletion queue into a background FIFO runner.
 
-    When ``body.physical`` is ``True``, original photo files, duplicate alias
-    copies, and sidecar JSONs are moved to the OS Recycle Bin / Trash via
-    ``send2trash`` before removing their database records.  When ``False``
-    (default), only database rows and cached thumbnails are removed.
-
-    Returns ``409`` if a delete job is already running.
+    Snapshotting and clearing ``deletion_candidates`` up front keeps the staging
+    queue immediately open for new selections.  If a deletion batch is already
+    running, the new batch is appended to the FIFO queue and executes right
+    after the current batch finishes (preserving each batch's own ``physical``
+    setting).  Any assets that fail or are cancelled before deletion are
+    automatically returned to ``deletion_candidates``.
     """
     _require_db(request)
-    jobs = _get_jobs(request.app)
-
-    existing = jobs.get("delete")
-    if existing is not None and existing.running:
-        raise HTTPException(status_code=409, detail="A deletion job is already running.")
-
     physical = bool(body.physical) if body is not None else False
     if physical:
         _require_photos_root(request)
 
-    progress = JobProgress(job_type="delete", running=True, message="Starting deletion…")
-    jobs["delete"] = progress
+    from takeout_rater.db.queries import list_deletion_candidates, remove_deletion_candidates
+
+    snap_conn = _open_worker_conn(request.app)
+    try:
+        candidates = list_deletion_candidates(snap_conn)
+        asset_ids = [int(c["asset_id"]) for c in candidates]
+        if asset_ids:
+            remove_deletion_candidates(snap_conn, asset_ids)
+    finally:
+        snap_conn.close()
+
+    jobs = _get_jobs(request.app)
+    lock, pending, inflight = _get_delete_runner_state(request.app)
+
+    with lock:
+        existing = jobs.get("delete")
+        if not asset_ids:
+            if existing is not None and existing.running:
+                raise HTTPException(status_code=400, detail="Deletion queue is empty.")
+            jobs["delete"] = JobProgress(
+                job_type="delete",
+                running=False,
+                done=True,
+                message="Deletion queue is empty.",
+            )
+            return JSONResponse({"status": "started"})
+
+        inflight.update(asset_ids)
+        pending.append((asset_ids, physical))
+
+        if existing is not None and existing.running:
+            existing.diagnostics = {
+                **existing.diagnostics,
+                "waiting_batches": len(pending),
+                "waiting_assets": sum(len(b[0]) for b in pending),
+            }
+            return JSONResponse(
+                {
+                    "status": "queued",
+                    "waiting_batches": len(pending),
+                    "batch_size": len(asset_ids),
+                }
+            )
+
+        progress = JobProgress(job_type="delete", running=True, message="Starting deletion…")
+        jobs["delete"] = progress
+
     trash_fn = getattr(request.app.state, "delete_trash_fn", None)  # injectable for tests
 
     def _worker() -> None:
         from takeout_rater.api.search import invalidate_search_indexes
-        from takeout_rater.db.queries import list_deletion_candidates
         from takeout_rater.indexing.prune import delete_assets
 
         worker_conn = _open_worker_conn(request.app)
+        total_deleted = 0
+        total_trashed = 0
+        total_failed = 0
+        batches_run = 0
+        any_physical = False
+        all_errors: list[str] = []
+        active_batch_ids: list[int] = []
         try:
-            candidates = list_deletion_candidates(worker_conn)
-            asset_ids = [int(c["asset_id"]) for c in candidates]
-            total = len(asset_ids)
-            progress.total = total
-            if total == 0:
-                progress.message = "Deletion queue is empty."
-                progress.running = False
-                progress.done = True
-                return
-
             photos_root = _configured_photos_root(request.app)
             thumbs_dir = _configured_thumbs_dir(request.app)
-            action_verb = "Trashing & deleting" if physical else "Deleting from database"
-            progress.message = f"{action_verb} {total} photo(s)…"
 
-            def _cb(done_n: int, tot: int, relpath: str) -> None:
-                progress.processed = done_n
-                progress.total = tot
-                progress.current_item = relpath
-                progress.message = f"{action_verb}… {done_n}\u202f/\u202f{tot}"
+            while True:
+                with lock:
+                    if progress.cancel_event.is_set():
+                        # Return any waiting batches back to the staging queue.
+                        while pending:
+                            rem_ids, _ = pending.popleft()
+                            _requeue_surviving_assets(worker_conn, rem_ids)
+                            inflight.difference_update(rem_ids)
+                        break
+                    if not pending:
+                        break
+                    batch_ids, batch_physical = pending.popleft()
+                    active_batch_ids = list(batch_ids)
+                    waiting_batches = len(pending)
+                    waiting_assets = sum(len(b[0]) for b in pending)
 
-            res = delete_assets(
-                worker_conn,
-                asset_ids,
-                thumbs_dir,
-                photos_root=photos_root,
-                physical=physical,
-                trash_fn=trash_fn,
-                on_progress=_cb,
-                cancel_check=progress.cancel_event.is_set,
-            )
+                batches_run += 1
+                any_physical = any_physical or batch_physical
+                batch_total = len(batch_ids)
+                progress.processed = 0
+                progress.total = batch_total
+                progress.phase_started_at = time.time()
+                progress.diagnostics = {
+                    **progress.diagnostics,
+                    "waiting_batches": waiting_batches,
+                    "waiting_assets": waiting_assets,
+                }
+                action_verb = "Trashing & deleting" if batch_physical else "Deleting from database"
+                progress.message = f"{action_verb} {batch_total} photo(s)…"
 
-            parts = [f"Deleted {res.assets_deleted} photo(s) from database"]
-            if physical:
-                parts.append(f"moved {res.files_trashed} file(s) to Recycle Bin / Trash")
-            if res.failed_assets:
-                parts.append(f"{res.failed_assets} failed (kept in queue)")
-            if res.cancelled:
+                def _cb(
+                    done_n: int,
+                    tot: int,
+                    relpath: str,
+                    verb: str = action_verb,
+                ) -> None:
+                    progress.processed = done_n
+                    progress.total = tot
+                    progress.current_item = relpath
+                    progress.message = f"{verb}… {done_n}\u202f/\u202f{tot}"
+
+                res = delete_assets(
+                    worker_conn,
+                    batch_ids,
+                    thumbs_dir,
+                    photos_root=photos_root,
+                    physical=batch_physical,
+                    trash_fn=trash_fn,
+                    on_progress=_cb,
+                    cancel_check=progress.cancel_event.is_set,
+                )
+
+                total_deleted += res.assets_deleted
+                total_trashed += res.files_trashed
+                total_failed += res.failed_assets
+                all_errors.extend(res.errors)
+
+                # Return failed or cancelled surviving assets back to the staging queue.
+                if res.failed_assets or res.cancelled:
+                    _requeue_surviving_assets(worker_conn, batch_ids)
+
+                with lock:
+                    inflight.difference_update(batch_ids)
+                    active_batch_ids = []
+                    progress.diagnostics = {
+                        **progress.diagnostics,
+                        "waiting_batches": len(pending),
+                        "waiting_assets": sum(len(b[0]) for b in pending),
+                    }
+
+                if res.cancelled:
+                    with lock:
+                        while pending:
+                            rem_ids, _ = pending.popleft()
+                            _requeue_surviving_assets(worker_conn, rem_ids)
+                            inflight.difference_update(rem_ids)
+                    break
+
+            parts = [f"Deleted {total_deleted} photo(s) from database"]
+            if any_physical:
+                parts.append(f"moved {total_trashed} file(s) to Recycle Bin / Trash")
+            if batches_run > 1:
+                parts.append(f"across {batches_run} batches")
+            if total_failed:
+                parts.append(f"{total_failed} failed (returned to queue)")
+            if progress.cancel_event.is_set():
                 progress.message = f"Deletion cancelled — {'; '.join(parts)}."
             else:
                 progress.message = f"Deletion complete — {'; '.join(parts)}."
-            if res.errors:
-                progress.diagnostics = {
-                    "assets_deleted": res.assets_deleted,
-                    "files_trashed": res.files_trashed,
-                    "failed_assets": res.failed_assets,
-                    "errors": res.errors[:20],
-                }
+            progress.diagnostics = {
+                "assets_deleted": total_deleted,
+                "files_trashed": total_trashed,
+                "failed_assets": total_failed,
+                "batches_run": batches_run,
+                "waiting_batches": 0,
+                "waiting_assets": 0,
+                **({"errors": all_errors[:20]} if all_errors else {}),
+            }
             progress.current_item = ""
-            progress.running = False
-            progress.done = True
+            with lock:
+                progress.running = False
+                progress.done = True
         except Exception as exc:  # noqa: BLE001
             _log.exception("Deletion job failed")
-            progress.error = str(exc)
-            progress.message = f"Error: {exc}"
-            progress.current_item = ""
-            progress.running = False
-            progress.done = True
+            if active_batch_ids:
+                with contextlib.suppress(Exception):
+                    _requeue_surviving_assets(worker_conn, active_batch_ids)
+            with lock:
+                inflight.difference_update(active_batch_ids)
+                while pending:
+                    rem_ids, _ = pending.popleft()
+                    with contextlib.suppress(Exception):
+                        _requeue_surviving_assets(worker_conn, rem_ids)
+                    inflight.difference_update(rem_ids)
+                progress.error = str(exc)
+                progress.message = f"Error: {exc}"
+                progress.current_item = ""
+                progress.running = False
+                progress.done = True
         finally:
             worker_conn.close()
             _invalidate_clip_caches(request.app.state)

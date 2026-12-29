@@ -183,20 +183,30 @@
     navigate away and return to check progress.
   </p>
 
-  <!-- ── Deletion Queue completion banner (shown when queue is empty) ─── -->
+  <!-- ── Active deletion runner strip (shown while batches are running) ─ -->
+  <div class="job-card" id="delete-run-strip" style="display:none;">
+    <div class="job-card-header">
+      <h2>🗑 Running Deletion <span id="delete-waiting-badge" class="muted"></span></h2>
+      <span class="badge-running" id="badge-delete" style="display:none;">Running…</span>
+      <button class="btn btn-cancel" id="btn-cancel-delete" style="display:none;" onclick="cancelJob('delete')">✕ Cancel</button>
+    </div>
+    <div class="progress-bar-wrap" id="prog-wrap-delete"><div class="progress-bar" id="prog-bar-delete"></div></div>
+    <div class="job-current-item" id="current-item-delete"></div>
+    <div class="job-status" id="status-delete"></div>
+  </div>
+
+  <!-- ── Deletion Queue completion banner (dismissible) ─────────────────── -->
   <div class="delete-result-banner" id="delete-result-banner" role="status" style="display:none;">
     <span id="delete-result-text"></span>
     <button type="button" class="btn delete-result-dismiss" onclick="dismissDeleteBanner()" aria-label="Dismiss">✕</button>
   </div>
 
-  <!-- ── Deletion Queue ────────────────────────────────────────────────── -->
+  <!-- ── Deletion Queue staging draft (shown only when non-empty) ──────── -->
   <div class="job-card" id="card-delete" style="display:none;">
     <div class="job-card-header">
       <h2>🗑 Deletion Queue <span id="delete-queue-count" class="muted"></span></h2>
-      <span class="badge-running" id="badge-delete" style="display:none;">Running…</span>
       <button class="btn" id="btn-clear-delete-queue" onclick="clearDeleteQueue()" style="display:none;">Clear list</button>
       <button class="btn btn-danger btn-run" id="btn-delete" onclick="startDeleteJob()" disabled>Run Deletion</button>
-      <button class="btn btn-cancel" id="btn-cancel-delete" style="display:none;" onclick="cancelJob('delete')">✕ Cancel</button>
     </div>
     <p class="desc">
       Review and edit photos queued for deletion from any photo list. By default, running
@@ -216,9 +226,6 @@
         </span>
       </label>
     </div>
-    <div class="progress-bar-wrap" id="prog-wrap-delete"><div class="progress-bar" id="prog-bar-delete"></div></div>
-    <div class="job-current-item" id="current-item-delete"></div>
-    <div class="job-status" id="status-delete"></div>
   </div>
 
   <!-- ── Rescan library ─────────────────────────────────────────────────── -->
@@ -319,6 +326,8 @@
   var _deleteQueueItems = [];
   var _deleteJobRunning = false;
   var _wasDeleteRunning = false;
+  var _deleteWaitingBatches = 0;
+  var _deleteWaitingAssets = 0;
   var _lastDeleteResult = null;
 
   window.dismissDeleteBanner = function () {
@@ -359,20 +368,28 @@
 
   function syncDeleteControls() {
     var count = _deleteQueueItems.length;
+    var runStripEl = document.getElementById('delete-run-strip');
+    var waitingEl = document.getElementById('delete-waiting-badge');
     var cardEl = document.getElementById('card-delete');
     var bannerEl = document.getElementById('delete-result-banner');
     var bannerTextEl = document.getElementById('delete-result-text');
     var countEl = document.getElementById('delete-queue-count');
     var clearBtn = document.getElementById('btn-clear-delete-queue');
     var runBtn = document.getElementById('btn-delete');
+    if (runStripEl) {
+      runStripEl.style.display = _deleteJobRunning ? '' : 'none';
+    }
+    if (waitingEl) {
+      waitingEl.textContent = _deleteWaitingBatches > 0
+        ? '(' + _deleteWaitingBatches + ' batch' + (_deleteWaitingBatches === 1 ? '' : 'es')
+          + ', ' + _deleteWaitingAssets + ' photo' + (_deleteWaitingAssets === 1 ? '' : 's') + ' waiting)'
+        : '';
+    }
     if (cardEl) {
-      cardEl.style.display = (count > 0 || _deleteJobRunning) ? '' : 'none';
+      cardEl.style.display = count > 0 ? '' : 'none';
     }
     if (bannerEl && bannerTextEl) {
-      var showBanner =
-        count === 0 &&
-        !_deleteJobRunning &&
-        _lastDeleteResult !== null;
+      var showBanner = !_deleteJobRunning && _lastDeleteResult !== null;
       if (showBanner) {
         bannerEl.className = 'delete-result-banner' + (_lastDeleteResult.cls ? ' ' + _lastDeleteResult.cls : '');
         bannerTextEl.textContent = _lastDeleteResult.text;
@@ -386,14 +403,12 @@
     }
     if (clearBtn) {
       clearBtn.style.display = count > 0 ? '' : 'none';
-      clearBtn.disabled = _deleteJobRunning;
+      clearBtn.disabled = false;
     }
     if (runBtn) {
-      runBtn.disabled = _deleteJobRunning || count === 0;
+      runBtn.disabled = count === 0;
+      runBtn.textContent = _deleteJobRunning ? 'Queue Deletion Batch' : 'Run Deletion';
     }
-    document.querySelectorAll('#delete-queue-list .delete-queue-remove').forEach(function (btn) {
-      btn.disabled = _deleteJobRunning;
-    });
     if (typeof window.updateDeletionCandidatesBadge === 'function') {
       window.updateDeletionCandidatesBadge(count);
     }
@@ -452,7 +467,6 @@
       rmBtn.type = 'button';
       rmBtn.className = 'btn delete-queue-remove';
       rmBtn.textContent = '\u2715 Remove';
-      rmBtn.disabled = _deleteJobRunning;
       rmBtn.addEventListener('click', function () {
         removeDeleteCandidate(item.asset_id);
       });
@@ -533,14 +547,9 @@
         + ' from the database and thumbnail cache? Original files on disk will NOT be touched.';
     if (!confirm(msg)) return;
 
-    _deleteJobRunning = true;
-    _wasDeleteRunning = true;
-    syncDeleteControls();
-    setJobBadge('delete', false);
-    setJobStatus('delete', 'Starting\u2026', 'info');
-    setJobProgress('delete', 0);
-    setJobCurrentItem('delete', '');
-    delete _jobStats['delete'];
+    var wasAlreadyRunning = _deleteJobRunning;
+    var runBtn = document.getElementById('btn-delete');
+    if (runBtn) runBtn.disabled = true;
 
     fetch('/api/jobs/delete/start', {
       method: 'POST',
@@ -555,15 +564,27 @@
         }
         return r.json();
       })
-      .then(function () {
-        setJobBadge('delete', true);
+      .then(function (resp) {
+        _deleteJobRunning = true;
+        _wasDeleteRunning = true;
+        _lastDeleteResult = null;
+        window._deletionJobRunning = true;
+        window._deletionResultKey = null;
+        if (!wasAlreadyRunning) {
+          setJobBadge('delete', true);
+          setJobStatus('delete', 'Starting\u2026', 'info');
+          setJobProgress('delete', 0);
+          setJobCurrentItem('delete', '');
+          delete _jobStats['delete'];
+        } else if (resp && typeof resp.waiting_batches === 'number') {
+          _deleteWaitingBatches = resp.waiting_batches;
+        }
+        // Staging queue was detached immediately on the server; clear the draft card.
+        renderDeleteQueue([]);
         startPolling('delete');
       })
       .catch(function (err) {
-        _deleteJobRunning = false;
-        _wasDeleteRunning = false;
-        setJobStatus('delete', '✗ ' + err.message, 'error');
-        setJobProgress('delete', null);
+        showError('Failed to start deletion: ' + err.message);
         syncDeleteControls();
       });
   };
@@ -812,6 +833,9 @@
       var finishedNow = _wasDeleteRunning && !data.running;
       _deleteJobRunning = !!data.running;
       _wasDeleteRunning = !!data.running;
+      var delDiag = data.diagnostics || {};
+      _deleteWaitingBatches = data.running ? Number(delDiag.waiting_batches || 0) : 0;
+      _deleteWaitingAssets = data.running ? Number(delDiag.waiting_assets || 0) : 0;
       if (!data.running && (data.error || data.done)) {
         var resultText = data.error
           ? '\u2717 ' + data.error

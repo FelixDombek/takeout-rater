@@ -138,19 +138,6 @@ body.sel-active .sel-card:hover .sel-check {
   background: #991b1b;
 }
 
-#sel-toolbar .sel-del-wrap {
-  display: inline-flex;
-}
-
-#sel-toolbar .sel-btn-danger.sel-btn-locked,
-#sel-toolbar .sel-btn-danger:disabled.sel-btn-locked {
-  background: #475569;
-  border-color: #64748b;
-  color: #cbd5e1;
-  opacity: 0.65;
-  cursor: not-allowed;
-}
-
 #sel-toolbar .sel-btn-ghost {
   background: transparent;
   border-color: transparent;

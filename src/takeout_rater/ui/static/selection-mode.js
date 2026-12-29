@@ -28,9 +28,6 @@
   var pendingRangeFetches = 0;
   var toolbarEl = null;
   var countEl = null;
-  var delBtnEl = null;
-  var delWrapEl = null;
-  var toolbarBusy = false;
   var modalEl = null;
   var toastEl = null;
   var toastTimer = null;
@@ -86,15 +83,15 @@
     }
   }
 
-  function refreshQueuedDeleteIds(expectedCount) {
+  function refreshQueuedDeleteIds(expectedCount, hasInflight) {
     var n = parseInt(expectedCount, 10) || 0;
-    if (n <= 0) {
+    if (n <= 0 && !hasInflight) {
       queuedDeleteIds.clear();
       queuedDeleteLoadedCount = 0;
       syncAllVisuals();
       return;
     }
-    if (n === queuedDeleteLoadedCount && queuedDeleteIds.size === n) return;
+    if (!hasInflight && n === queuedDeleteLoadedCount && queuedDeleteIds.size === n) return;
     fetch('/api/deletion-candidates?ids_only=1')
       .then(function (r) {
         if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -106,7 +103,7 @@
           var num = parseInt(id, 10);
           if (Number.isFinite(num) && num > 0) queuedDeleteIds.add(num);
         });
-        queuedDeleteLoadedCount = queuedDeleteIds.size;
+        queuedDeleteLoadedCount = hasInflight ? -1 : queuedDeleteIds.size;
         syncAllVisuals();
       })
       .catch(function () { /* ignore */ });
@@ -305,26 +302,11 @@
     root.querySelectorAll(CARD_SELECTOR).forEach(enhanceCard);
   }
 
-  function syncDeleteButton() {
-    if (!delBtnEl) return;
-    var locked =
-      typeof global.isDeletionQueueLocked === 'function' && global.isDeletionQueueLocked();
-    delBtnEl.disabled = toolbarBusy || locked;
-    delBtnEl.classList.toggle('sel-btn-locked', locked);
-    var tip = locked
-      ? 'Deletion queue is currently being processed'
-      : 'Queue selected photos for deletion';
-    delBtnEl.title = tip;
-    if (delWrapEl) delWrapEl.title = tip;
-  }
-
   function setToolbarBusy(busy) {
-    toolbarBusy = !!busy;
     if (!toolbarEl) return;
     toolbarEl.querySelectorAll('button:not(.sel-btn-ghost)').forEach(function (b) {
-      b.disabled = toolbarBusy;
+      b.disabled = !!busy;
     });
-    syncDeleteButton();
   }
 
   function updateCardFavBadges(ids, favorited) {
@@ -567,15 +549,12 @@
     btnUnfav.textContent = '\u2606 Unfavorite';
     btnUnfav.addEventListener('click', function () { runFavorite(false); });
 
-    delWrapEl = document.createElement('span');
-    delWrapEl.className = 'sel-del-wrap';
-    delBtnEl = document.createElement('button');
-    delBtnEl.type = 'button';
-    delBtnEl.className = 'sel-btn sel-btn-danger';
-    delBtnEl.textContent = '\ud83d\uddd1 Delete';
-    delBtnEl.addEventListener('click', runQueueDelete);
-    delWrapEl.appendChild(delBtnEl);
-    syncDeleteButton();
+    var btnDel = document.createElement('button');
+    btnDel.type = 'button';
+    btnDel.className = 'sel-btn sel-btn-danger';
+    btnDel.textContent = '\ud83d\uddd1 Delete';
+    btnDel.title = 'Queue selected photos for deletion';
+    btnDel.addEventListener('click', runQueueDelete);
 
     var btnClear = document.createElement('button');
     btnClear.type = 'button';
@@ -588,7 +567,7 @@
     toolbarEl.appendChild(btnAlbum);
     toolbarEl.appendChild(btnFav);
     toolbarEl.appendChild(btnUnfav);
-    toolbarEl.appendChild(delWrapEl);
+    toolbarEl.appendChild(btnDel);
     toolbarEl.appendChild(btnClear);
     document.body.appendChild(toolbarEl);
   }
@@ -596,8 +575,8 @@
   function init() {
     buildToolbar();
     scanRoot(document.body);
-    if (typeof global._deletionCandidatesCount === 'number') {
-      refreshQueuedDeleteIds(global._deletionCandidatesCount);
+    if (typeof global._deletionCandidatesCount === 'number' || global._deletionJobRunning) {
+      refreshQueuedDeleteIds(global._deletionCandidatesCount || 0, !!global._deletionJobRunning);
     }
 
     var observer = new MutationObserver(function (mutations) {
@@ -627,7 +606,6 @@
     clear: clearSelection,
     getSelectedIds: function () { return Array.from(selectedIds); },
     onDeletionQueueCount: refreshQueuedDeleteIds,
-    syncDeleteButton: syncDeleteButton,
   };
 
   if (document.readyState === 'loading') {

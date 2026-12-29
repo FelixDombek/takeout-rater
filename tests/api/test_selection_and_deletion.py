@@ -418,19 +418,18 @@ def test_delete_job_runs_db_only_and_physical_modes(tmp_path: Path) -> None:
     assert lib_status["deletion_job_running"] is False
     assert lib_status["deletion_result_key"] is not None
 
-    # Queue is locked for new submissions until the completion banner is dismissed.
-    r_locked = client.post("/api/deletion-candidates", json={"asset_ids": [ids["img1.jpg"]]})
-    assert r_locked.status_code == 409
-    assert "being processed" in r_locked.json()["detail"].lower()
+    # Undismissed completion banner does NOT block queueing new photos.
+    r_add2 = client.post("/api/deletion-candidates", json={"asset_ids": [ids["img1.jpg"]]})
+    assert r_add2.status_code == 200
+    assert r_add2.json() == {"added": 1, "count": 1}
 
-    # Dismissing the banner unlocks the queue and clears deletion_result_key.
+    # Dismissing the banner clears deletion_result_key while leaving the new staging queue intact.
     r_dismiss = client.post("/api/jobs/delete/dismiss")
     assert r_dismiss.status_code == 200
     assert client.get("/api/library/status").json()["deletion_result_key"] is None
+    assert client.get("/api/deletion-candidates").json()["count"] == 1
 
     # 2) Physical delete of img1.jpg
-    r_add2 = client.post("/api/deletion-candidates", json={"asset_ids": [ids["img1.jpg"]]})
-    assert r_add2.status_code == 200
     r2 = client.post("/api/jobs/delete/start", json={"physical": True})
     assert r2.status_code == 200
     st2 = _wait_for_job(client, "delete")
@@ -443,25 +442,73 @@ def test_delete_job_runs_db_only_and_physical_modes(tmp_path: Path) -> None:
     conn.close()
 
 
-def test_deletion_queue_locked_while_delete_job_running(tmp_path: Path) -> None:
-    from takeout_rater.api.jobs import JobProgress
+def test_deletion_detached_fifo_batches_and_failure_requeue(tmp_path: Path) -> None:
+    import threading
 
-    photos, db_root, conn = _indexed_library(tmp_path, count=2)
+    photos, db_root, conn = _indexed_library(tmp_path, count=4)
     ids = _ids_by_name(conn)
     app = create_app(photos, conn, db_root=db_root)
+
+    batch1_started = threading.Event()
+    release_batch1 = threading.Event()
+    trashed: list[str] = []
+
+    def blocking_trash(path_str: str) -> None:
+        name = Path(path_str).name
+        if name == "img0.jpg":
+            batch1_started.set()
+            release_batch1.wait(timeout=5.0)
+        if name == "img2.jpg":
+            raise OSError("simulated lock error")
+        trashed.append(name)
+        Path(path_str).unlink()
+
+    app.state.delete_trash_fn = blocking_trash
     client = TestClient(app)
 
+    # Batch 1 (physical): img0.jpg — starts and pauses inside blocking_trash.
     client.post("/api/deletion-candidates", json={"asset_ids": [ids["img0.jpg"]]})
-    app.state.jobs["delete"] = JobProgress(job_type="delete", running=True, message="Running…")
+    r1 = client.post("/api/jobs/delete/start", json={"physical": True})
+    assert r1.status_code == 200
+    assert r1.json()["status"] == "started"
+    assert batch1_started.wait(timeout=5.0)
 
-    assert client.get("/api/library/status").json()["deletion_job_running"] is True
-    assert (
-        client.post("/api/deletion-candidates", json={"asset_ids": [ids["img1.jpg"]]}).status_code
-        == 409
-    )
-    assert client.delete(f"/api/deletion-candidates/{ids['img0.jpg']}").status_code == 409
-    assert client.delete("/api/deletion-candidates").status_code == 409
+    # Staging queue is immediately empty and open for new selections while Batch 1 runs!
+    assert client.get("/api/deletion-candidates").json()["count"] == 0
+    # In-flight photo still appears in ids_only so its red outline stays visible.
+    ids_only = client.get("/api/deletion-candidates?ids_only=1").json()
+    assert ids_only["count"] == 0
+    assert ids["img0.jpg"] in ids_only["asset_ids"]
+    # Dismissing while actively running is rejected.
     assert client.post("/api/jobs/delete/dismiss").status_code == 409
+
+    # Queue Batch 2 (physical: img1.jpg + img2.jpg where img2.jpg will fail) while Batch 1 runs.
+    r_stage2 = client.post(
+        "/api/deletion-candidates", json={"asset_ids": [ids["img1.jpg"], ids["img2.jpg"]]}
+    )
+    assert r_stage2.status_code == 200
+    assert r_stage2.json() == {"added": 2, "count": 2}
+    r2 = client.post("/api/jobs/delete/start", json={"physical": True})
+    assert r2.status_code == 200
+    assert r2.json()["status"] == "queued"
+    assert r2.json()["waiting_batches"] == 1
+    assert client.get("/api/deletion-candidates").json()["count"] == 0
+
+    # Release Batch 1; runner drains Batch 1 then Batch 2 in FIFO order.
+    release_batch1.set()
+    st = _wait_for_job(client, "delete")
+    assert st["done"] is True
+    assert st["error"] is None
+    assert "across 2 batches" in st["message"]
+    assert "1 failed" in st["message"]
+    assert trashed == ["img0.jpg", "img1.jpg"]
+
+    # Failed img2.jpg was automatically returned to the staging queue; img3.jpg untouched.
+    remaining = client.get("/api/deletion-candidates").json()
+    assert remaining["count"] == 1
+    assert [it["asset_id"] for it in remaining["items"]] == [ids["img2.jpg"]]
+    remaining_assets = {str(r[0]) for r in conn.execute("SELECT filename FROM assets").fetchall()}
+    assert remaining_assets == {"img2.jpg", "img3.jpg"}
     conn.close()
 
 
