@@ -475,10 +475,11 @@ def test_deletion_detached_fifo_batches_and_failure_requeue(tmp_path: Path) -> N
 
     # Staging queue is immediately empty and open for new selections while Batch 1 runs!
     assert client.get("/api/deletion-candidates").json()["count"] == 0
-    # In-flight photo still appears in ids_only so its red outline stays visible.
+    # In-flight photo appears in inflight_ids (dimmed dark red), not staging asset_ids.
     ids_only = client.get("/api/deletion-candidates?ids_only=1").json()
     assert ids_only["count"] == 0
-    assert ids["img0.jpg"] in ids_only["asset_ids"]
+    assert ids_only["asset_ids"] == []
+    assert ids["img0.jpg"] in ids_only["inflight_ids"]
     # Dismissing while actively running is rejected.
     assert client.post("/api/jobs/delete/dismiss").status_code == 409
 

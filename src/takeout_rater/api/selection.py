@@ -140,8 +140,14 @@ def api_list_deletion_candidates(
     """Return all currently queued deletion candidates (or only their IDs)."""
     if ids_only:
         staging_ids = list_deletion_candidate_ids(conn)
-        all_ids = sorted(set(staging_ids) | _inflight_delete_ids(request))
-        return JSONResponse({"count": len(staging_ids), "asset_ids": all_ids})
+        inflight_ids = sorted(_inflight_delete_ids(request))
+        return JSONResponse(
+            {
+                "count": len(staging_ids),
+                "asset_ids": staging_ids,
+                "inflight_ids": inflight_ids,
+            }
+        )
     items = list_deletion_candidates(conn)
     return JSONResponse({"count": len(items), "items": items})
 

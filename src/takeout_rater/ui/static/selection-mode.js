@@ -21,6 +21,7 @@
   var CARD_SELECTOR = '[data-lb-id], .mlt-card[href^="/assets/"]';
   var selectedIds = new Set();
   var queuedDeleteIds = new Set();
+  var inflightDeleteIds = new Set();
   var queuedDeleteLoadedCount = -1;
   var lastAnchorId = null;
   var lastAnchorPos = null;
@@ -73,9 +74,11 @@
   function syncCardVisual(card) {
     var aid = assetIdForCard(card);
     if (aid === null) return;
-    var isSel = selectedIds.has(aid);
+    var isDeleting = inflightDeleteIds.has(aid);
+    var isSel = !isDeleting && selectedIds.has(aid);
+    card.classList.toggle('sel-deleting', isDeleting);
     card.classList.toggle('sel-selected', isSel);
-    card.classList.toggle('sel-queued-delete', queuedDeleteIds.has(aid));
+    card.classList.toggle('sel-queued-delete', !isDeleting && queuedDeleteIds.has(aid));
     var btn = card.querySelector(':scope > .sel-check');
     if (btn) {
       btn.setAttribute('aria-pressed', isSel ? 'true' : 'false');
@@ -87,11 +90,14 @@
     var n = parseInt(expectedCount, 10) || 0;
     if (n <= 0 && !hasInflight) {
       queuedDeleteIds.clear();
+      inflightDeleteIds.clear();
       queuedDeleteLoadedCount = 0;
       syncAllVisuals();
       return;
     }
-    if (!hasInflight && n === queuedDeleteLoadedCount && queuedDeleteIds.size === n) return;
+    if (!hasInflight && n === queuedDeleteLoadedCount && queuedDeleteIds.size === n && inflightDeleteIds.size === 0) {
+      return;
+    }
     fetch('/api/deletion-candidates?ids_only=1')
       .then(function (r) {
         if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -99,11 +105,19 @@
       })
       .then(function (data) {
         queuedDeleteIds.clear();
+        inflightDeleteIds.clear();
         (data.asset_ids || []).forEach(function (id) {
           var num = parseInt(id, 10);
           if (Number.isFinite(num) && num > 0) queuedDeleteIds.add(num);
         });
-        queuedDeleteLoadedCount = hasInflight ? -1 : queuedDeleteIds.size;
+        (data.inflight_ids || []).forEach(function (id) {
+          var num = parseInt(id, 10);
+          if (Number.isFinite(num) && num > 0) {
+            inflightDeleteIds.add(num);
+            selectedIds.delete(num);
+          }
+        });
+        queuedDeleteLoadedCount = (hasInflight || inflightDeleteIds.size > 0) ? -1 : queuedDeleteIds.size;
         syncAllVisuals();
       })
       .catch(function () { /* ignore */ });
@@ -193,7 +207,9 @@
         if (gen !== selectionGeneration) return;
         (data.asset_ids || []).forEach(function (id) {
           var num = parseInt(id, 10);
-          if (Number.isFinite(num) && num > 0) selectedIds.add(num);
+          if (Number.isFinite(num) && num > 0 && !inflightDeleteIds.has(num)) {
+            selectedIds.add(num);
+          }
         });
       })
       .catch(function (err) {
@@ -212,6 +228,7 @@
   function handleCheckboxClick(e, card, aid) {
     e.preventDefault();
     e.stopPropagation();
+    if (inflightDeleteIds.has(aid)) return;
 
     var targetPos = virtualPosForCard(card);
 
@@ -236,7 +253,7 @@
       if (needsServerRange) {
         var loIdx = Math.min(lastAnchorPos.globalIndex, targetPos.globalIndex);
         var hiIdx = Math.max(lastAnchorPos.globalIndex, targetPos.globalIndex);
-        selectedIds.add(lastAnchorId);
+        if (!inflightDeleteIds.has(lastAnchorId)) selectedIds.add(lastAnchorId);
         selectedIds.add(aid);
         lastAnchorId = aid;
         lastAnchorPos = targetPos;
@@ -249,7 +266,7 @@
         var hi = Math.max(idxAnchor, idxTarget);
         for (var j = lo; j <= hi; j++) {
           var rid = assetIdForCard(cards[j]);
-          if (rid !== null) selectedIds.add(rid);
+          if (rid !== null && !inflightDeleteIds.has(rid)) selectedIds.add(rid);
         }
         lastAnchorId = aid;
         lastAnchorPos = targetPos;

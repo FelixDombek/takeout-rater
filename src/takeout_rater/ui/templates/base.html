@@ -94,6 +94,11 @@
         window._deletionResultKey = null;
       }
       window.renderJobsNavBadge();
+      if (!wasRunning && isRunning) {
+        if (window.SelectionMode && typeof window.SelectionMode.onDeletionQueueCount === 'function') {
+          window.SelectionMode.onDeletionQueueCount(window._deletionCandidatesCount || 0, true);
+        }
+      }
       if (wasRunning && !isRunning) {
         fetch('/api/library/status')
           .then(function (r) { return r.json(); })
