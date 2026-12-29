@@ -378,53 +378,42 @@ def test_wait_for_server_returns_false_when_process_already_dead() -> None:
 
 
 def test_main_prints_debug_lines_for_every_launch_step(tmp_path: Path, capsys: object) -> None:
-    """main() emits concise single-line debug output for every step before blocking work."""
+    """main() emits concise single-line debug output without spawning a torch subprocess."""
     mock_proc = MagicMock()
     mock_proc.pid = 12345
     mock_proc.poll.return_value = None
     mock_proc.returncode = 0
     mock_proc.wait.return_value = 0
 
-    diag_result = MagicMock()
-    diag_result.returncode = 0
-    diag_result.stdout = "GPU: none -- running on CPU\n"
-    diag_result.stderr = ""
-
-    captured_before_gpu: list[str] = []
-
-    def _fake_subprocess_run(*args: object, **kwargs: object) -> MagicMock:
-        captured_before_gpu.append(capsys.readouterr().out)  # type: ignore[attr-defined]
-        return diag_result
-
     with (
         patch.object(launcher, "ROOT", tmp_path),
         patch.object(launcher, "_python_ok", return_value=True),
         patch.object(launcher, "_check_install_status", return_value=(False, "up to date.")),
         patch.object(launcher, "_venv_python", return_value=tmp_path / "python"),
+        patch.object(launcher, "_read_installed_torch_cuda", return_value=None),
+        patch.object(launcher, "_detect_gpu", return_value=None),
         patch.object(launcher, "_wait_for_server", return_value=True),
-        patch("subprocess.run", side_effect=_fake_subprocess_run),
+        patch("subprocess.run") as mock_run,
         patch("subprocess.Popen", return_value=mock_proc) as mock_popen,
         patch("webbrowser.open"),
         patch("signal.signal"),
     ):
         launcher.main()
 
-    out_before_gpu = "".join(captured_before_gpu)
-    out_after = capsys.readouterr().out  # type: ignore[attr-defined]
-    full_out = out_before_gpu + out_after
+    full_out = capsys.readouterr().out  # type: ignore[attr-defined]
 
-    # Output must appear BEFORE the potentially slow GPU diagnostics subprocess runs,
-    # with no "+Xs" timestamps and no "Step x/y:" prefixes.
+    # GPU diagnostics must not spawn a slow torch-importing subprocess.
+    mock_run.assert_not_called()
+
+    # Output has no "+Xs" timestamps and no "Step x/y:" prefixes.
     assert "[launcher +" not in full_out
     assert "Step " not in full_out
-    assert "[launcher] Launcher started" in out_before_gpu
-    assert "Checking Python version" in out_before_gpu
-    assert "... OK (" in out_before_gpu
-    assert "Checking virtual environment and dependencies" in out_before_gpu
-    assert "... up to date." in out_before_gpu
-    assert "Checking PyTorch GPU/CUDA availability" in out_before_gpu
-
-    # Remaining steps must also be logged cleanly inline.
+    assert "[launcher] Launcher started" in full_out
+    assert "Checking Python version" in full_out
+    assert "... OK (" in full_out
+    assert "Checking virtual environment and dependencies" in full_out
+    assert "... up to date." in full_out
+    assert "Checking PyTorch GPU/CUDA availability" in full_out
     assert "GPU: none -- running on CPU" in full_out
     assert "Checking TensorRT library folder" in full_out
     assert "... not found." in full_out
@@ -438,13 +427,37 @@ def test_main_prints_debug_lines_for_every_launch_step(tmp_path: Path, capsys: o
     assert "-u" in spawned_cmd
 
 
-def test_print_gpu_diagnostics_logs_timeout(capsys: object) -> None:
-    """Timeout in GPU diagnostics is reported instead of silently swallowed."""
-    import subprocess
+def test_read_installed_torch_cuda_parses_version_py(tmp_path: Path) -> None:
+    """_read_installed_torch_cuda reads cuda version from torch/version.py via AST."""
+    version_py = tmp_path / "Lib" / "site-packages" / "torch" / "version.py"
+    version_py.parent.mkdir(parents=True)
+    version_py.write_text(
+        "from typing import Optional\n__version__ = '2.11.0+cu130'\ncuda: Optional[str] = '13.0'\n",
+        encoding="utf-8",
+    )
+    with patch.object(launcher, "VENV", tmp_path):
+        assert launcher._read_installed_torch_cuda() == "13.0"
 
-    with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("python", 30)):
+    version_py.write_text("cuda = None\n", encoding="utf-8")
+    with patch.object(launcher, "VENV", tmp_path):
+        assert launcher._read_installed_torch_cuda() is None
+
+
+def test_print_gpu_diagnostics_reports_gpu_and_cpu_states(capsys: object) -> None:
+    """_print_gpu_diagnostics formats CUDA GPU, CPU-only torch, and no-GPU cleanly."""
+    with (
+        patch.object(launcher, "_read_installed_torch_cuda", return_value="13.0"),
+        patch.object(launcher, "_detect_gpu", return_value=("NVIDIA GeForce RTX 2080", (13, 5))),
+    ):
         launcher._print_gpu_diagnostics()
-
     out = capsys.readouterr().out  # type: ignore[attr-defined]
-    assert "Checking PyTorch GPU/CUDA availability" in out
-    assert "timed out" in out
+    assert "GPU: NVIDIA GeForce RTX 2080 (PyTorch CUDA 13.0, driver CUDA 13.5)" in out
+
+    with (
+        patch.object(launcher, "_read_installed_torch_cuda", return_value=None),
+        patch.object(launcher, "_detect_gpu", return_value=("NVIDIA GeForce RTX 2080", (13, 5))),
+    ):
+        launcher._print_gpu_diagnostics()
+    out_cpu = capsys.readouterr().out  # type: ignore[attr-defined]
+    assert "running on CPU" in out_cpu
+    assert "CPU-only PyTorch" in out_cpu

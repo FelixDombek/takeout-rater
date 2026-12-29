@@ -45,26 +45,41 @@
     -webkit-user-drag: none;
   }
   #img-overlay-img.grabbing { cursor: grabbing; }
-  #img-overlay-close {
+  #img-overlay-close,
+  #img-overlay-fav,
+  #img-overlay-del {
     position: fixed;
     top: 0.75rem;
-    right: 0.75rem;
     background: rgba(0,0,0,0.6);
     color: #fff;
     border: none;
     border-radius: 50%;
     width: 2.5rem;
     height: 2.5rem;
-    font-size: 1.2rem;
     line-height: 1;
     display: flex;
     align-items: center;
     justify-content: center;
     cursor: pointer;
     z-index: 1001;
-    transition: background 0.12s;
+    transition: background 0.12s, color 0.12s;
   }
-  #img-overlay-close:hover { background: rgba(0,0,0,0.88); }
+  #img-overlay-close { right: 0.75rem; font-size: 1.2rem; }
+  #img-overlay-fav { right: 3.75rem; font-size: 1.35rem; color: rgba(255,255,255,0.85); }
+  #img-overlay-fav.is-favorited { color: #facc15; }
+  #img-overlay-del { right: 6.75rem; font-size: 1.1rem; color: rgba(255,255,255,0.85); }
+  #img-overlay-del.is-queued-delete { background: rgba(220, 38, 38, 0.85); color: #fff; }
+  #img-overlay-del.is-queued-delete:hover { background: rgba(185, 28, 28, 0.95); }
+  #img-overlay-del.is-inflight-delete {
+    background: rgba(127, 29, 29, 0.75);
+    color: rgba(254, 202, 202, 0.85);
+    cursor: not-allowed;
+  }
+  #img-overlay-close:hover,
+  #img-overlay-fav:hover,
+  #img-overlay-del:hover { background: rgba(0,0,0,0.88); }
+  #img-overlay-fav:disabled,
+  #img-overlay-del:disabled:not(.is-inflight-delete) { opacity: 0.55; cursor: wait; }
   #img-overlay-hint {
     position: fixed;
     bottom: 0.75rem;
@@ -76,11 +91,50 @@
     white-space: nowrap;
   }
   .detail-meta { font-size: 0.9rem; }
-  .detail-meta h1 { font-size: 1.25rem; margin-bottom: 0.75rem; overflow-wrap: break-word; }
+  .detail-title-row {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    margin-bottom: 0.75rem;
+  }
+  .detail-meta h1 { font-size: 1.25rem; margin: 0; overflow-wrap: break-word; }
   .detail-meta table { border-collapse: collapse; width: 100%; }
   .detail-meta td { padding: 0.3rem 0.5rem; vertical-align: top; }
   .detail-meta td:first-child { color: #666; white-space: nowrap; padding-right: 1rem; }
   .detail-meta tr:nth-child(even) td { background: #f9f9f9; }
+  .fav-star-btn,
+  .del-icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 2rem;
+    height: 2rem;
+    flex-shrink: 0;
+    border-radius: 50%;
+    border: none;
+    background: transparent;
+    color: #888;
+    font-size: 1.35rem;
+    line-height: 1;
+    cursor: pointer;
+    padding: 0;
+    transition: background 0.12s, color 0.12s;
+  }
+  .del-icon-btn { font-size: 1.05rem; }
+  .fav-star-btn:hover,
+  .del-icon-btn:hover { background: #f3f4f6; color: #333; }
+  .fav-star-btn.is-favorited { color: #eab308; }
+  .fav-star-btn.is-favorited:hover { background: #fef9c3; color: #ca8a04; }
+  .del-icon-btn.is-queued-delete { background: #fee2e2; color: #dc2626; }
+  .del-icon-btn.is-queued-delete:hover { background: #fecaca; color: #b91c1c; }
+  .del-icon-btn.is-inflight-delete {
+    background: #fef2f2;
+    color: #991b1b;
+    opacity: 0.7;
+    cursor: not-allowed;
+  }
+  .fav-star-btn:disabled,
+  .del-icon-btn:disabled:not(.is-inflight-delete) { opacity: 0.55; cursor: wait; }
   /* ── Detail page top navigation row ──────────────────────────────── */
   .back-link { display: inline-block; }
   .detail-nav-row {
@@ -185,6 +239,53 @@
     color: #333;
   }
   .info-tabs .lb-exif-pre {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .info-tabs .lb-pnginfo-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    margin-bottom: 0.25rem;
+  }
+  .info-tabs .lb-pnginfo-key {
+    font-size: 0.78rem;
+    font-weight: 600;
+    opacity: 0.85;
+  }
+  .info-tabs .lb-pnginfo-raw-toggle {
+    border: 1px solid #d1d5db;
+    background: #fff;
+    color: #555;
+    border-radius: 4px;
+    padding: 0.1rem 0.45rem;
+    font-size: 0.72rem;
+    cursor: pointer;
+  }
+  .info-tabs .lb-pnginfo-raw-toggle:hover { background: #f3f4f6; color: #222; }
+  .info-tabs .lb-pnginfo-table td:first-child:not([colspan]) {
+    color: #666;
+    white-space: nowrap;
+    width: 1%;
+    padding-right: 1rem;
+  }
+  .info-tabs .lb-pnginfo-table td:last-child:not([colspan]) {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .info-tabs .lb-pnginfo-prompt-row td {
+    white-space: normal;
+    width: auto;
+    color: inherit;
+  }
+  .info-tabs .lb-pnginfo-prompt-label {
+    font-size: 0.74rem;
+    font-weight: 600;
+    color: #666;
+    margin-bottom: 0.15rem;
+  }
+  .info-tabs .lb-pnginfo-prompt-val {
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
@@ -343,14 +444,32 @@
   </div>
 
   <div class="detail-meta">
-    <h1 id="detail-title">{{ asset.title or asset.filename }}</h1>
+    <div class="detail-title-row">
+      <h1 id="detail-title">{{ asset.title or asset.filename }}</h1>
+      <button type="button"
+              id="detail-del-btn"
+              class="del-icon-btn{% if is_inflight_delete %} is-inflight-delete{% elif is_queued_delete %} is-queued-delete{% endif %}"
+              data-delete-asset-id="{{ asset.id }}"
+              aria-pressed="{{ 'true' if is_queued_delete else 'false' }}"
+              aria-label="{{ 'Queued in active deletion batch' if is_inflight_delete else ('Remove from deletion queue' if is_queued_delete else 'Add to deletion queue') }}"
+              title="{{ 'Queued in active deletion batch' if is_inflight_delete else ('In deletion queue — click to remove' if is_queued_delete else 'Add to deletion queue') }}"{% if is_inflight_delete %} disabled{% endif %}>🗑</button>
+      <button type="button"
+              id="detail-fav-btn"
+              class="fav-star-btn{% if asset.favorited %} is-favorited{% endif %}"
+              data-favorite-asset-id="{{ asset.id }}"
+              aria-pressed="{{ 'true' if asset.favorited else 'false' }}"
+              aria-label="{{ 'Remove from favorites' if asset.favorited else 'Add to favorites' }}"
+              title="{{ 'Remove from favorites' if asset.favorited else 'Add to favorites' }}">{{ '★' if asset.favorited else '☆' }}</button>
+    </div>
     {% if asset.description %}
       <p style="margin-bottom:0.75rem; color:#555">{{ asset.description }}</p>
     {% endif %}
 
     <div id="detail-meta-library">
     <table>
+      {% if asset.title and asset.title != asset.filename %}
       <tr><td>Filename</td><td>{{ asset.filename }}</td></tr>
+      {% endif %}
       <tr><td>Type</td><td>{{ asset.mime or asset.ext }}</td></tr>
       {% if asset.taken_at %}
       <tr><td>Taken</td><td>{{ asset.taken_at | timestamp_fmt }}</td></tr>
@@ -374,9 +493,6 @@
         <td><a href="/assets?{{ {"country": place.country_code, "region": place.admin1 or "", "city": place.city or ""} | urlencode }}"
                title="Browse photos from this place">{{ [place.city, place.admin1, place.country] | select | unique | join(", ") }}</a></td>
       </tr>
-      {% endif %}
-      {% if asset.favorited %}
-      <tr><td>Favorited</td><td>⭐ Yes</td></tr>
       {% endif %}
       {% if asset.origin_type %}
       <tr><td>Origin</td><td>{{ asset.origin_type }}{% if asset.origin_device_type %} ({{ asset.origin_device_type }}){% endif %}</td></tr>
@@ -432,6 +548,20 @@
 
 {# ── Full-screen zoom overlay ──────────────────────────────────────────── #}
 <div id="img-overlay" role="dialog" aria-modal="true" aria-label="Image viewer">
+  <button type="button"
+          id="img-overlay-del"
+          class="{% if is_inflight_delete %}is-inflight-delete{% elif is_queued_delete %}is-queued-delete{% endif %}"
+          data-delete-asset-id="{{ asset.id }}"
+          aria-pressed="{{ 'true' if is_queued_delete else 'false' }}"
+          aria-label="{{ 'Queued in active deletion batch' if is_inflight_delete else ('Remove from deletion queue' if is_queued_delete else 'Add to deletion queue') }}"
+          title="{{ 'Queued in active deletion batch' if is_inflight_delete else ('In deletion queue — click to remove' if is_queued_delete else 'Add to deletion queue') }}"{% if is_inflight_delete %} disabled{% endif %}>🗑</button>
+  <button type="button"
+          id="img-overlay-fav"
+          class="{% if asset.favorited %}is-favorited{% endif %}"
+          data-favorite-asset-id="{{ asset.id }}"
+          aria-pressed="{{ 'true' if asset.favorited else 'false' }}"
+          aria-label="{{ 'Remove from favorites' if asset.favorited else 'Add to favorites' }}"
+          title="{{ 'Remove from favorites' if asset.favorited else 'Add to favorites' }}">{{ '★' if asset.favorited else '☆' }}</button>
   <button id="img-overlay-close" onclick="closeImgOverlay()" aria-label="Close">✕</button>
   <img id="img-overlay-img" src="" alt="">
   <div id="img-overlay-hint">Scroll to zoom · drag to pan · Esc to close</div>
@@ -439,7 +569,7 @@
 
 {# ── Info tabs (shared macro) ────────────────────────────────────────── #}
 <div class="info-tabs">
-  {{ info_tabs(scores, sidecar_json, exif_data, asset.id, ocr=ocr, faces=faces, faces_json=faces_json, pnginfo_entries=pnginfo_entries) }}
+  {{ info_tabs(scores, sidecar_json, exif_data, asset.id, ocr=ocr, faces=faces, faces_json=faces_json, pnginfo_entries=pnginfo_entries, exif_parsed_params=exif_parsed_params) }}
 </div>
 
 {# ── More like this panel ──────────────────────────────────────────────────── #}
@@ -850,6 +980,37 @@ var _mltPanel = SimilarityPanel.init({ assetId: {{ asset.id }} });
     if (wasActive) setTabActive('scores');
   }
 
+  function buildParsedParamsTable(rows) {
+    var tbl = document.createElement('table');
+    tbl.className = 'lb-detail-table lb-pnginfo-table';
+    (rows || []).forEach(function (row) {
+      var tr = document.createElement('tr');
+      if (row.key === 'Prompt' || row.key === 'Negative prompt') {
+        tr.className = 'lb-pnginfo-prompt-row';
+        var td = document.createElement('td');
+        td.colSpan = 2;
+        var lbl = document.createElement('div');
+        lbl.className = 'lb-pnginfo-prompt-label';
+        lbl.textContent = row.key;
+        var val = document.createElement('div');
+        val.className = 'lb-pnginfo-prompt-val';
+        val.textContent = row.value;
+        td.appendChild(lbl);
+        td.appendChild(val);
+        tr.appendChild(td);
+      } else {
+        var tdK = document.createElement('td');
+        tdK.textContent = row.key;
+        var tdV = document.createElement('td');
+        tdV.textContent = row.value;
+        tr.appendChild(tdK);
+        tr.appendChild(tdV);
+      }
+      tbl.appendChild(tr);
+    });
+    return tbl;
+  }
+
   // ── Render: called once both the data URL and analyze response are ready ──
 
   function renderExternalImage(dataUrl, file, data) {
@@ -860,9 +1021,17 @@ var _mltPanel = SimilarityPanel.init({ assetId: {{ asset.id }} });
     detailImg.alt = file.name;
     detailImg.style.background = '';
 
-    // Hide Faces tab & clear bounding-box overlay for external uploads
+    // Hide Faces tab, favorite/delete buttons & clear bounding-box overlay for external uploads
     if (_detailFaceOverlay) _detailFaceOverlay.clear();
     hideOptionalTab('faces');
+    var detailFavBtn = document.getElementById('detail-fav-btn');
+    if (detailFavBtn) detailFavBtn.style.display = 'none';
+    var detailDelBtn = document.getElementById('detail-del-btn');
+    if (detailDelBtn) detailDelBtn.style.display = 'none';
+    var overlayFavBtn = document.getElementById('img-overlay-fav');
+    if (overlayFavBtn) overlayFavBtn.style.display = 'none';
+    var overlayDelBtn = document.getElementById('img-overlay-del');
+    if (overlayDelBtn) overlayDelBtn.style.display = 'none';
 
     // Meta table
     metaLibrary.style.display = 'none';
@@ -888,6 +1057,24 @@ var _mltPanel = SimilarityPanel.init({ assetId: {{ asset.id }} });
       exifPanel.innerHTML = '';
       exifPanel.appendChild(pre);
       highlightJson(pre);
+      var hasExifParams = !!(data.exif_parsed_params && data.exif_parsed_params.length);
+      exifPanel.classList.toggle('has-parsed-params', hasExifParams);
+      if (hasExifParams) {
+        data.exif_parsed_params.forEach(function (entry) {
+          var wrap = document.createElement('div');
+          wrap.className = 'lb-pnginfo-entry';
+          wrap.style.marginTop = '0.65rem';
+          var head = document.createElement('div');
+          head.className = 'lb-pnginfo-head';
+          var keyEl = document.createElement('div');
+          keyEl.className = 'lb-pnginfo-key';
+          keyEl.textContent = entry.source;
+          head.appendChild(keyEl);
+          wrap.appendChild(head);
+          wrap.appendChild(buildParsedParamsTable(entry.rows));
+          exifPanel.appendChild(wrap);
+        });
+      }
     } else {
       hideOptionalTab('exif');
     }
@@ -900,20 +1087,37 @@ var _mltPanel = SimilarityPanel.init({ assetId: {{ asset.id }} });
         var wrap = document.createElement('div');
         wrap.className = 'lb-pnginfo-entry';
         if (idx > 0) wrap.style.marginTop = '0.65rem';
+        var head = document.createElement('div');
+        head.className = 'lb-pnginfo-head';
         var keyEl = document.createElement('div');
         keyEl.className = 'lb-pnginfo-key';
-        keyEl.style.fontSize = '0.78rem';
-        keyEl.style.fontWeight = '600';
-        keyEl.style.opacity = '0.85';
-        keyEl.style.marginBottom = '0.2rem';
         keyEl.textContent = entry.key;
-        var pPre = document.createElement('pre');
-        pPre.className = 'lb-sidecar-pre lb-exif-pre' + (entry.is_json ? ' json-highlight' : '');
-        pPre.textContent = entry.value;
-        wrap.appendChild(keyEl);
-        wrap.appendChild(pPre);
+        head.appendChild(keyEl);
+        if (entry.parsed_params && entry.parsed_params.length) {
+          var rawBtn = document.createElement('button');
+          rawBtn.type = 'button';
+          rawBtn.className = 'lb-pnginfo-raw-toggle';
+          rawBtn.setAttribute('data-pnginfo-raw-toggle', '');
+          rawBtn.setAttribute('aria-expanded', 'false');
+          rawBtn.textContent = 'Raw';
+          head.appendChild(rawBtn);
+          wrap.appendChild(head);
+          wrap.appendChild(buildParsedParamsTable(entry.parsed_params));
+
+          var rawPre = document.createElement('pre');
+          rawPre.className = 'lb-sidecar-pre lb-exif-pre lb-pnginfo-raw';
+          rawPre.hidden = true;
+          rawPre.textContent = entry.value;
+          wrap.appendChild(rawPre);
+        } else {
+          wrap.appendChild(head);
+          var pPre = document.createElement('pre');
+          pPre.className = 'lb-sidecar-pre lb-exif-pre' + (entry.is_json ? ' json-highlight' : '');
+          pPre.textContent = entry.value;
+          wrap.appendChild(pPre);
+          if (entry.is_json) highlightJson(pPre);
+        }
         pngPanel.appendChild(wrap);
-        if (entry.is_json) highlightJson(pPre);
       });
     } else {
       hideOptionalTab('pnginfo');

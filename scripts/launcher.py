@@ -14,8 +14,8 @@ What this script does
    has changed (detected via a SHA-256 hash stored in ``.venv/.deps_hash``).
    3a. Before installing the rest of the package, installs the correct
        CUDA-enabled torch wheel when an NVIDIA GPU is detected.
-4. Prints GPU/CPU diagnostics so the user knows which device will be used,
-   and adds TensorRT libraries to the PATH, if found.
+4. Prints GPU/CUDA diagnostics (via CUDA driver API + torch version metadata,
+   without importing torch) and adds TensorRT libraries to the PATH, if found.
 5. Starts the ``takeout-rater serve`` server in a subprocess.
 6. Waits for the server to become ready (polls ``/health``).
 7. Opens the default browser to the UI.
@@ -28,6 +28,7 @@ a browser-based setup page when the library path has not been set yet.
 
 from __future__ import annotations
 
+import ast
 import ctypes
 import hashlib
 import json
@@ -192,12 +193,13 @@ _PYTORCH_WHL_BASE = "https://download.pytorch.org/whl"
 _MIN_SUPPORTED_CUDA = (12, 1)
 
 
-def _detect_cuda_version_from_driver() -> tuple[int, int] | None:
-    """Query the installed NVIDIA CUDA driver directly via the CUDA Driver C API.
+def _detect_gpu_from_driver() -> tuple[str | None, tuple[int, int]] | None:
+    """Query GPU name and CUDA driver version directly via the CUDA Driver C API.
 
     Uses ``nvcuda.dll`` on Windows or ``libcuda.so.1`` on Linux to call
-    ``cuInit``, ``cuDeviceGetCount``, and ``cuDriverGetVersion``.  Returns
-    ``None`` if no driver library or CUDA-capable GPU is present.
+    ``cuInit``, ``cuDeviceGetCount``, ``cuDriverGetVersion``, and
+    ``cuDeviceGet`` / ``cuDeviceGetName``.  Returns ``None`` if no driver
+    library or CUDA-capable GPU is present.
     """
     try:
         if sys.platform == "win32":
@@ -222,11 +224,28 @@ def _detect_cuda_version_from_driver() -> tuple[int, int] | None:
     except (AttributeError, OSError):
         return None
 
-    return driver_version.value // 1000, (driver_version.value % 1000) // 10
+    gpu_name: str | None = None
+    try:
+        dev = ctypes.c_int(0)
+        buf = ctypes.create_string_buffer(256)
+        if lib.cuDeviceGet(ctypes.byref(dev), 0) == 0 and lib.cuDeviceGetName(buf, 256, dev) == 0:
+            decoded = buf.value.decode("utf-8", errors="replace").strip()
+            if decoded:
+                gpu_name = decoded
+    except (AttributeError, OSError):
+        pass
+
+    return gpu_name, (driver_version.value // 1000, (driver_version.value % 1000) // 10)
 
 
-def _detect_cuda_version_from_nvidia_smi() -> tuple[int, int] | None:
-    """Fallback: query ``nvidia-smi -q -x`` and read ``<cuda_version>`` from XML."""
+def _detect_cuda_version_from_driver() -> tuple[int, int] | None:
+    """Return ``(major, minor)`` CUDA version via the CUDA Driver C API, or ``None``."""
+    info = _detect_gpu_from_driver()
+    return info[1] if info is not None else None
+
+
+def _detect_gpu_from_nvidia_smi() -> tuple[str | None, tuple[int, int]] | None:
+    """Fallback: query ``nvidia-smi -q -x`` and read GPU name and ``<cuda_version>``."""
     try:
         result = subprocess.run(
             ["nvidia-smi", "-q", "-x"],
@@ -256,9 +275,26 @@ def _detect_cuda_version_from_nvidia_smi() -> tuple[int, int] | None:
     if len(parts) < 2:
         return None
     try:
-        return int(parts[0]), int(parts[1])
+        cuda_ver = (int(parts[0]), int(parts[1]))
     except ValueError:
         return None
+
+    gpu_name = (root.findtext(".//gpu/product_name") or "").strip() or None
+    return gpu_name, cuda_ver
+
+
+def _detect_cuda_version_from_nvidia_smi() -> tuple[int, int] | None:
+    """Fallback: query ``nvidia-smi -q -x`` and read ``<cuda_version>`` from XML."""
+    info = _detect_gpu_from_nvidia_smi()
+    return info[1] if info is not None else None
+
+
+def _detect_gpu() -> tuple[str | None, tuple[int, int]] | None:
+    """Return ``(gpu_name, (major, minor))`` for the primary NVIDIA GPU, or ``None``."""
+    info = _detect_gpu_from_driver()
+    if info is not None:
+        return info
+    return _detect_gpu_from_nvidia_smi()
 
 
 def _detect_cuda_version() -> tuple[int, int] | None:
@@ -272,6 +308,43 @@ def _detect_cuda_version() -> tuple[int, int] | None:
     if version is not None:
         return version
     return _detect_cuda_version_from_nvidia_smi()
+
+
+def _read_installed_torch_cuda() -> str | None:
+    """Read ``torch.version.cuda`` from ``.venv``'s ``torch/version.py`` without importing torch.
+
+    Returns the CUDA version string (e.g. ``"13.0"``), or ``None`` if torch is
+    not installed or is a CPU-only build.
+    """
+    candidates: list[Path] = []
+    if sys.platform == "win32":
+        candidates.append(VENV / "Lib" / "site-packages" / "torch" / "version.py")
+    else:
+        candidates.extend(sorted(VENV.glob("lib/python*/site-packages/torch/version.py")))
+        candidates.append(VENV / "Lib" / "site-packages" / "torch" / "version.py")
+
+    for version_file in candidates:
+        if not version_file.is_file():
+            continue
+        try:
+            tree = ast.parse(version_file.read_text(encoding="utf-8"))
+        except (OSError, SyntaxError):
+            continue
+        for node in tree.body:
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                if node.target.id == "cuda" and isinstance(node.value, ast.Constant):
+                    val = node.value.value
+                    return str(val) if isinstance(val, str) and val else None
+            elif isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if (
+                        isinstance(target, ast.Name)
+                        and target.id == "cuda"
+                        and isinstance(node.value, ast.Constant)
+                    ):
+                        val = node.value.value
+                        return str(val) if isinstance(val, str) and val else None
+    return None
 
 
 def _cuda_to_whl_url(cuda_ver: tuple[int, int]) -> str | None:
@@ -321,27 +394,16 @@ def _install_torch() -> None:
     # Check whether the currently installed torch already matches.
     venv_py = str(_venv_python())
     _log("Checking currently installed PyTorch CUDA version in .venv ...", end="")
-    try:
-        result = subprocess.run(
-            [venv_py, "-c", "import torch; print(torch.version.cuda)"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        installed_cuda = result.stdout.strip()
-    except Exception as exc:
-        _log_done(f"failed ({exc}).")
-        installed_cuda = ""
+    installed_cuda = _read_installed_torch_cuda() or ""
+    expected_suffix = whl_url.rsplit("/", 1)[-1]  # e.g. "cu121"
+    if installed_cuda:
+        normalised = "cu" + installed_cuda.replace(".", "")
+        if normalised == expected_suffix:
+            _log_done(f"already matches {expected_suffix}.")
+            return  # already correct CUDA build
+        _log_done(f"found {installed_cuda} (want {expected_suffix}).")
     else:
-        expected_suffix = whl_url.rsplit("/", 1)[-1]  # e.g. "cu121"
-        if installed_cuda and installed_cuda != "None":
-            normalised = "cu" + installed_cuda.replace(".", "")
-            if normalised == expected_suffix:
-                _log_done(f"already matches {expected_suffix}.")
-                return  # already correct CUDA build
-            _log_done(f"found {installed_cuda} (want {expected_suffix}).")
-        else:
-            _log_done("not installed.")
+        _log_done("not installed.")
 
     _log(f"Installing PyTorch with CUDA {cuda_str} support ({whl_url}) ...")
     _run(
@@ -360,38 +422,26 @@ def _install_torch() -> None:
 
 
 def _print_gpu_diagnostics() -> None:
-    """Print a one-line summary of the torch device that will be used."""
-    venv_py = str(_venv_python())
-    _log("Checking PyTorch GPU/CUDA availability (importing torch in .venv) ...", end="")
-    try:
-        result = subprocess.run(
-            [
-                venv_py,
-                "-c",
-                (
-                    "import torch; "
-                    "cuda = torch.cuda.is_available(); "
-                    "name = torch.cuda.get_device_name(0) if cuda else ''; "
-                    "cv = torch.version.cuda or ''; "
-                    "print(f'GPU: {name} (CUDA {cv})' if cuda else 'GPU: none -- running on CPU')"
-                ),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        line = result.stdout.strip()
-        if result.returncode == 0 and line:
-            _log_done(line)
-        elif result.returncode != 0:
-            err = result.stderr.strip()
-            _log_done(f"failed (exit {result.returncode}): {err or 'no stderr'}")
-        else:
-            _log_done("no output.")
-    except subprocess.TimeoutExpired:
-        _log_done("timed out after 30s.")
-    except Exception as exc:
-        _log_done(f"failed: {exc}")
+    """Print a one-line summary of GPU/CUDA availability without importing torch.
+
+    Reads the CUDA driver C API (``nvcuda.dll`` / ``libcuda.so.1``) and
+    ``.venv``'s ``torch/version.py`` directly (~30 ms) instead of spawning a
+    throwaway subprocess to ``import torch`` (~3–5 s of DLL loading).
+    """
+    _log("Checking PyTorch GPU/CUDA availability ...", end="")
+    torch_cuda = _read_installed_torch_cuda()
+    gpu = _detect_gpu()
+    if torch_cuda and gpu is not None:
+        gpu_name, driver_ver = gpu
+        label = gpu_name or "CUDA GPU"
+        driver_str = f"{driver_ver[0]}.{driver_ver[1]}"
+        _log_done(f"GPU: {label} (PyTorch CUDA {torch_cuda}, driver CUDA {driver_str})")
+    elif gpu is not None:
+        gpu_name, _ = gpu
+        label = gpu_name or "NVIDIA GPU"
+        _log_done(f"GPU: none -- running on CPU ({label} detected, CPU-only PyTorch installed)")
+    else:
+        _log_done("GPU: none -- running on CPU")
 
 
 def _get_db_path() -> Path | None:

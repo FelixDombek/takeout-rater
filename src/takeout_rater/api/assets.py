@@ -43,11 +43,14 @@ from takeout_rater.db.queries import (
     list_available_score_metrics_with_variants,
     list_clip_user_tags,
     list_excluded_folders,
+    list_folder_tree,
     list_place_facets,
     list_view_presets,
 )
 from takeout_rater.indexing.metadata import (
     deserialize_pnginfo,
+    enrich_pnginfo_entries,
+    extract_sd_params_from_exif,
     read_image_metadata_from_path,
     read_sidecar_json_text,
 )
@@ -356,12 +359,73 @@ def _clean_name_regex(name: str | None) -> tuple[str | None, str | None]:
     return name, None
 
 
+def _normalize_folder(raw: str | None) -> str | None:
+    """Normalize a relative folder path (forward slashes, no leading/trailing '/')."""
+    if raw is None:
+        return None
+    cleaned = raw.replace("\\", "/").strip("/")
+    return cleaned
+
+
 def _file_filter(
-    name_regex: str | None, name_not: str | None, excluded_folders: list[str]
+    name_regex: str | None,
+    name_not: str | None,
+    excluded_folders: list[str],
+    *,
+    folder: str | None = None,
+    folder_recursive: bool = True,
 ) -> FileFilter | None:
     """Build the :class:`FileFilter` for the browse queries (``None`` when unset)."""
-    ff = FileFilter(name_regex, name_not == "1", exclude_folders=bool(excluded_folders))
+    ff = FileFilter(
+        name_regex,
+        name_not == "1",
+        exclude_folders=bool(excluded_folders),
+        folder=_normalize_folder(folder),
+        folder_recursive=folder_recursive,
+    )
     return None if ff.is_empty() else ff
+
+
+def _folder_tree_cache_key(
+    request: Request,
+    conn: sqlite3.Connection,
+    photos_root: Path | None,
+) -> tuple[object, ...]:
+    """Cheap index-only fingerprint that invalidates the cached folder tree on mutations."""
+    a_cnt, a_max_id = conn.execute("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM assets").fetchone()
+    p_cnt, p_max_id = conn.execute(
+        "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM asset_paths"
+    ).fetchone()
+    excluded = tuple(list_excluded_folders(conn))
+    db_id = str(getattr(request.app.state, "db_path", None) or id(conn))
+    return (
+        db_id,
+        str(photos_root or ""),
+        int(a_cnt),
+        int(a_max_id),
+        int(p_cnt),
+        int(p_max_id),
+        excluded,
+    )
+
+
+@router.get("/api/assets/folders")
+def api_assets_folders(
+    request: Request,
+    conn: sqlite3.Connection = Depends(_get_conn),  # noqa: B008
+    photos_root: Path | None = Depends(_get_photos_root),  # noqa: B008
+) -> JSONResponse:
+    """Return the nested folder tree for Filesystem Mode on ``/assets``."""
+    cache_key = _folder_tree_cache_key(request, conn, photos_root)
+    cached = getattr(request.app.state, "folder_tree_cache", None)
+    if cached is not None and cached[0] == cache_key:
+        return JSONResponse(cached[1])
+
+    tree = list_folder_tree(conn, exclude_folders=True)
+    root_label = photos_root.name if photos_root is not None and photos_root.name else "Library"
+    payload = {"root_label": root_label, **tree}
+    request.app.state.folder_tree_cache = (cache_key, payload)
+    return JSONResponse(payload)
 
 
 @router.get("/assets", response_class=HTMLResponse)
@@ -391,6 +455,9 @@ def browse_assets(
     city: str | None = None,
     name: str | None = None,
     name_not: str | None = None,
+    view: str = "grid",
+    folder: str | None = None,
+    subfolders: str = "1",
     partial: str = "0",
     cursor_dir: str | None = None,
     cursor_key: str | None = None,
@@ -398,6 +465,7 @@ def browse_assets(
     range_start: int | None = None,
     range_end: int | None = None,
     conn: sqlite3.Connection = Depends(_get_conn),  # noqa: B008
+    photos_root: Path | None = Depends(_get_photos_root),  # noqa: B008
 ) -> Response:
     """Render the browse page with paginated asset thumbnails.
 
@@ -438,7 +506,23 @@ def browse_assets(
     place = _parse_place(country, region, city)
     name_regex, name_error = _clean_name_regex(name)
     excluded_folders = list_excluded_folders(conn)
-    files = _file_filter(name_regex, name_not, excluded_folders)
+    view_mode = "fs" if view == "fs" else "grid"
+    selected_folder = (
+        _normalize_folder(folder) if (view_mode == "fs" or folder is not None) else None
+    )
+    include_subfolders = subfolders != "0"
+    effective_folder = (
+        (selected_folder if selected_folder is not None else "")
+        if view_mode == "fs"
+        else selected_folder
+    )
+    files = _file_filter(
+        name_regex,
+        name_not,
+        excluded_folders,
+        folder=effective_folder,
+        folder_recursive=include_subfolders,
+    )
     page = max(1, page)
     is_range = range_start is not None and range_end is not None
     is_partial = partial == "1" and not is_range
@@ -699,6 +783,12 @@ def browse_assets(
             "place_facets": place_facets,
             "places_total": places_total,
             "has_geotagged": has_geotagged,
+            "view_mode": view_mode,
+            "selected_folder": selected_folder or "",
+            "include_subfolders": include_subfolders,
+            "fs_root_label": (
+                photos_root.name if photos_root is not None and photos_root.name else "Library"
+            ),
         },
     )
 
@@ -737,6 +827,8 @@ def asset_detail(
     else:
         sidecar_json = _read_sidecar_json(photos_root, asset)
         exif_data, pnginfo_entries = _read_image_metadata(photos_root, asset)
+    pnginfo_entries = enrich_pnginfo_entries(pnginfo_entries)
+    exif_parsed_params = extract_sd_params_from_exif(exif_data)
 
     # Load pHash for the asset (used in both partial and full views).
     phash_row = get_phash(conn, asset_id)
@@ -748,6 +840,26 @@ def asset_detail(
     thumbs_dir = getattr(request.app.state, "thumbs_dir", None)
     faces, faces_json = _prepare_asset_faces(conn, asset, thumbs_dir)
 
+    try:
+        is_queued_delete = (
+            conn.execute(
+                "SELECT 1 FROM deletion_candidates WHERE asset_id = ?", (asset_id,)
+            ).fetchone()
+            is not None
+        )
+    except sqlite3.OperationalError:
+        is_queued_delete = False
+
+    lock = getattr(request.app.state, "delete_runner_lock", None)
+    inflight_set = getattr(request.app.state, "delete_inflight_ids", None)
+    if inflight_set is None:
+        is_inflight_delete = False
+    elif lock is not None:
+        with lock:
+            is_inflight_delete = asset_id in inflight_set
+    else:
+        is_inflight_delete = asset_id in inflight_set
+
     templates = request.app.state.templates
     ctx = {
         "place": place,
@@ -757,6 +869,7 @@ def asset_detail(
         "alias_paths": alias_paths,
         "sidecar_json": sidecar_json,
         "exif_data": exif_data,
+        "exif_parsed_params": exif_parsed_params,
         "pnginfo_entries": pnginfo_entries,
         "phash_hex": phash_hex,
         "phash_lines": phash_lines,
@@ -764,6 +877,8 @@ def asset_detail(
         "faces_json": faces_json,
         "ocr": ocr_row,
         "excluded_folders": list_excluded_folders(conn),
+        "is_queued_delete": is_queued_delete,
+        "is_inflight_delete": is_inflight_delete,
     }
     if partial == "1":
         return templates.TemplateResponse("detail_partial.html", ctx)
@@ -1327,8 +1442,10 @@ async def analyze_uploaded_image(
         result["phash"] = None
 
     # ── EXIF & PNGInfo ─────────────────────────────────────────────────────
-    result["exif"] = _extract_exif_from_image(img)
-    result["pnginfo"] = _extract_pnginfo_from_image(img)
+    exif_json = _extract_exif_from_image(img)
+    result["exif"] = exif_json
+    result["exif_parsed_params"] = extract_sd_params_from_exif(exif_json)
+    result["pnginfo"] = enrich_pnginfo_entries(_extract_pnginfo_from_image(img))
 
     # ── CLIP embedding + words ─────────────────────────────────────────────
     try:
@@ -1509,6 +1626,9 @@ def timeline_seek(
     city: str | None = None,
     name: str | None = None,
     name_not: str | None = None,
+    view: str = "grid",
+    folder: str | None = None,
+    subfolders: str = "1",
     conn: sqlite3.Connection = Depends(_get_conn),  # noqa: B008
 ) -> JSONResponse:
     """Return the 1-based page number for the given Unix timestamp.
@@ -1522,19 +1642,27 @@ def timeline_seek(
     - ``dedupe``: ``"0"`` to include duplicate files; defaults to ``"1"``.
     - ``country`` / ``region`` / ``city``: place filters, as on ``/assets``.
     - ``name`` / ``name_not``: filename filter, as on ``/assets``.
+    - ``view`` / ``folder`` / ``subfolders``: filesystem folder filter, as on ``/assets``.
 
     Returns ``{"page": N}`` where *N* is the 1-based page that contains photos
     taken around the requested time.
     """
     fav_filter: bool | None = True if favorited == "1" else None
     dedup_enabled = dedupe != "0"
+    effective_folder = (folder if folder is not None else "") if view == "fs" else folder
 
     count = count_assets_newer_than(
         conn,
         timestamp,
         favorited=fav_filter,
         place=_parse_place(country, region, city),
-        files=_file_filter(_clean_name_regex(name)[0], name_not, list_excluded_folders(conn)),
+        files=_file_filter(
+            _clean_name_regex(name)[0],
+            name_not,
+            list_excluded_folders(conn),
+            folder=effective_folder,
+            folder_recursive=(subfolders != "0"),
+        ),
         deduped=dedup_enabled,
     )
     page = max(1, count // _PAGE_SIZE + 1)

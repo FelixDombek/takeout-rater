@@ -115,10 +115,45 @@
       }
     };
 
+    window._ASSETS_STATE_KEY = 'takeout-rater-assets-query';
+    window._ASSETS_ROOT_KEY = 'takeout-rater-assets-root';
+
+    window.saveAssetsBrowseState = function (search) {
+      try {
+        sessionStorage.setItem(window._ASSETS_STATE_KEY, search || '');
+      } catch (e) { /* ignore */ }
+    };
+
+    window.applySavedAssetsLinks = function () {
+      if (window.location.pathname === '/assets') return;
+      var saved = '';
+      try {
+        saved = sessionStorage.getItem(window._ASSETS_STATE_KEY) || '';
+      } catch (e) { /* ignore */ }
+      var target = saved && saved.charAt(0) === '?' ? ('/assets' + saved) : '/assets';
+      var brand = document.querySelector('header a.nav-brand');
+      if (brand) brand.setAttribute('href', target);
+    };
+    window.applySavedAssetsLinks();
+
     (function () {
       fetch('/api/library/status')
         .then(function (r) { return r.json(); })
         .then(function (d) {
+          // If the user switched to a different library, clear per-library browse/tree state.
+          try {
+            var curRoot = d.photos_root || '';
+            var prevRoot = sessionStorage.getItem(window._ASSETS_ROOT_KEY);
+            if (prevRoot !== null && prevRoot !== curRoot) {
+              sessionStorage.removeItem(window._ASSETS_STATE_KEY);
+              sessionStorage.removeItem('takeout-rater-fs-tree-cache');
+              sessionStorage.removeItem('takeout-rater-fs-expanded');
+              sessionStorage.removeItem('takeout-rater-fs-scroll');
+              sessionStorage.removeItem('takeout-rater-fs-filter');
+              window.applySavedAssetsLinks();
+            }
+            sessionStorage.setItem(window._ASSETS_ROOT_KEY, curRoot);
+          } catch (e) { /* ignore */ }
           window._deletionJobRunning = !!d.deletion_job_running;
           window._deletionResultKey = d.deletion_result_key || null;
           if (typeof d.deletion_candidates_count === 'number') {
