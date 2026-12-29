@@ -144,6 +144,34 @@
     margin-top: 0.22rem;
     flex-shrink: 0;
   }
+  .delete-result-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.65rem 0.9rem;
+    margin-bottom: 1.25rem;
+    border-radius: 6px;
+    border: 1px solid #d1d5db;
+    background: #f9fafb;
+    color: #374151;
+    font-size: 0.875rem;
+  }
+  .delete-result-banner.ok {
+    background: #f0fdf4;
+    border-color: #86efac;
+    color: #166534;
+  }
+  .delete-result-banner.error {
+    background: #fef2f2;
+    border-color: #fca5a5;
+    color: #991b1b;
+  }
+  .delete-result-dismiss {
+    flex-shrink: 0;
+    padding: 0.15rem 0.5rem;
+    font-size: 0.8rem;
+  }
 </style>
 {% endblock %}
 
@@ -154,6 +182,12 @@
     Trigger background operations on your library. Each job runs in the background — you can
     navigate away and return to check progress.
   </p>
+
+  <!-- ── Deletion Queue completion banner (shown when queue is empty) ─── -->
+  <div class="delete-result-banner" id="delete-result-banner" role="status" style="display:none;">
+    <span id="delete-result-text"></span>
+    <button type="button" class="btn delete-result-dismiss" onclick="dismissDeleteBanner()" aria-label="Dismiss">✕</button>
+  </div>
 
   <!-- ── Deletion Queue ────────────────────────────────────────────────── -->
   <div class="job-card" id="card-delete" style="display:none;">
@@ -285,7 +319,25 @@
   var _deleteQueueItems = [];
   var _deleteJobRunning = false;
   var _wasDeleteRunning = false;
-  var _deleteJustFinished = false;
+  var _lastDeleteResult = null;
+  var _DELETE_BANNER_STORAGE_KEY = 'takeout-rater-dismissed-delete-key';
+
+  function isDeleteBannerDismissed(key) {
+    try {
+      return sessionStorage.getItem(_DELETE_BANNER_STORAGE_KEY) === key;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  window.dismissDeleteBanner = function () {
+    if (_lastDeleteResult && _lastDeleteResult.key) {
+      try {
+        sessionStorage.setItem(_DELETE_BANNER_STORAGE_KEY, _lastDeleteResult.key);
+      } catch (e) { /* ignore */ }
+    }
+    syncDeleteControls();
+  };
 
   function formatBytes(n) {
     if (n == null || !isFinite(n)) return '';
@@ -306,11 +358,27 @@
   function syncDeleteControls() {
     var count = _deleteQueueItems.length;
     var cardEl = document.getElementById('card-delete');
+    var bannerEl = document.getElementById('delete-result-banner');
+    var bannerTextEl = document.getElementById('delete-result-text');
     var countEl = document.getElementById('delete-queue-count');
     var clearBtn = document.getElementById('btn-clear-delete-queue');
     var runBtn = document.getElementById('btn-delete');
     if (cardEl) {
-      cardEl.style.display = (count > 0 || _deleteJobRunning || _deleteJustFinished) ? '' : 'none';
+      cardEl.style.display = (count > 0 || _deleteJobRunning) ? '' : 'none';
+    }
+    if (bannerEl && bannerTextEl) {
+      var showBanner =
+        count === 0 &&
+        !_deleteJobRunning &&
+        _lastDeleteResult !== null &&
+        !isDeleteBannerDismissed(_lastDeleteResult.key);
+      if (showBanner) {
+        bannerEl.className = 'delete-result-banner' + (_lastDeleteResult.cls ? ' ' + _lastDeleteResult.cls : '');
+        bannerTextEl.textContent = _lastDeleteResult.text;
+        bannerEl.style.display = '';
+      } else {
+        bannerEl.style.display = 'none';
+      }
     }
     if (countEl) {
       countEl.textContent = count > 0 ? '(' + count + ')' : '';
@@ -743,8 +811,17 @@
       var finishedNow = _wasDeleteRunning && !data.running;
       _deleteJobRunning = !!data.running;
       _wasDeleteRunning = !!data.running;
-      if (finishedNow) {
-        _deleteJustFinished = true;
+      if (!data.running && (data.error || data.done)) {
+        var resultText = data.error
+          ? '\u2717 ' + data.error
+          : (data.cancelled
+              ? (data.message || 'Deletion cancelled.')
+              : '\u2713 ' + (data.message || 'Deletion complete.'));
+        var resultCls = data.error ? 'error' : (data.cancelled ? '' : 'ok');
+        var resultKey = String(data.started_at || '') + ':' + resultText;
+        _lastDeleteResult = { key: resultKey, text: resultText, cls: resultCls };
+      } else if (data.running) {
+        _lastDeleteResult = null;
       }
       syncDeleteControls();
       if (finishedNow) {
