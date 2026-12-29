@@ -132,12 +132,32 @@ def api_list_deletion_candidates(
     return JSONResponse({"count": len(items), "items": items})
 
 
+def _require_deletion_queue_open(
+    request: Request, conn: sqlite3.Connection, *, allow_after_finish: bool = False
+) -> None:
+    """Raise 409 if the deletion queue is locked (running, or banner undismissed)."""
+    jobs = getattr(request.app.state, "jobs", None) or {}
+    delete_job = jobs.get("delete")
+    if delete_job is None:
+        return
+    if delete_job.running:
+        raise HTTPException(status_code=409, detail="Deletion queue is currently being processed.")
+    if (
+        not allow_after_finish
+        and (delete_job.done or delete_job.error)
+        and count_deletion_candidates(conn) == 0
+    ):
+        raise HTTPException(status_code=409, detail="Deletion queue is currently being processed.")
+
+
 @router.post("/api/deletion-candidates")
 def api_add_deletion_candidates(
     body: _AssetIdsBody,
+    request: Request,
     conn: sqlite3.Connection = Depends(_get_conn),  # noqa: B008
 ) -> JSONResponse:
     """Add selected assets to the deletion candidate queue."""
+    _require_deletion_queue_open(request, conn)
     if not body.asset_ids:
         raise HTTPException(status_code=400, detail="No assets selected.")
     added = add_deletion_candidates(conn, body.asset_ids)
@@ -147,9 +167,11 @@ def api_add_deletion_candidates(
 
 @router.delete("/api/deletion-candidates")
 def api_clear_deletion_candidates(
+    request: Request,
     conn: sqlite3.Connection = Depends(_get_conn),  # noqa: B008
 ) -> JSONResponse:
     """Remove all assets from the deletion candidate queue."""
+    _require_deletion_queue_open(request, conn, allow_after_finish=True)
     removed = clear_deletion_candidates(conn)
     return JSONResponse({"removed": removed, "count": 0})
 
@@ -157,9 +179,11 @@ def api_clear_deletion_candidates(
 @router.delete("/api/deletion-candidates/{asset_id}")
 def api_remove_deletion_candidate(
     asset_id: int,
+    request: Request,
     conn: sqlite3.Connection = Depends(_get_conn),  # noqa: B008
 ) -> JSONResponse:
     """Remove a single asset from the deletion candidate queue."""
+    _require_deletion_queue_open(request, conn, allow_after_finish=True)
     removed = remove_deletion_candidates(conn, [asset_id])
     total = count_deletion_candidates(conn)
     return JSONResponse({"removed": removed, "count": total})

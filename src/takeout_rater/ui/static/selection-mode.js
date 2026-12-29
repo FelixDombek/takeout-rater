@@ -28,6 +28,9 @@
   var pendingRangeFetches = 0;
   var toolbarEl = null;
   var countEl = null;
+  var delBtnEl = null;
+  var delWrapEl = null;
+  var toolbarBusy = false;
   var modalEl = null;
   var toastEl = null;
   var toastTimer = null;
@@ -302,11 +305,26 @@
     root.querySelectorAll(CARD_SELECTOR).forEach(enhanceCard);
   }
 
+  function syncDeleteButton() {
+    if (!delBtnEl) return;
+    var locked =
+      typeof global.isDeletionQueueLocked === 'function' && global.isDeletionQueueLocked();
+    delBtnEl.disabled = toolbarBusy || locked;
+    delBtnEl.classList.toggle('sel-btn-locked', locked);
+    var tip = locked
+      ? 'Deletion queue is currently being processed'
+      : 'Queue selected photos for deletion';
+    delBtnEl.title = tip;
+    if (delWrapEl) delWrapEl.title = tip;
+  }
+
   function setToolbarBusy(busy) {
+    toolbarBusy = !!busy;
     if (!toolbarEl) return;
     toolbarEl.querySelectorAll('button:not(.sel-btn-ghost)').forEach(function (b) {
-      b.disabled = busy;
+      b.disabled = toolbarBusy;
     });
+    syncDeleteButton();
   }
 
   function updateCardFavBadges(ids, favorited) {
@@ -549,11 +567,15 @@
     btnUnfav.textContent = '\u2606 Unfavorite';
     btnUnfav.addEventListener('click', function () { runFavorite(false); });
 
-    var btnDel = document.createElement('button');
-    btnDel.type = 'button';
-    btnDel.className = 'sel-btn sel-btn-danger';
-    btnDel.textContent = '\ud83d\uddd1 Delete';
-    btnDel.addEventListener('click', runQueueDelete);
+    delWrapEl = document.createElement('span');
+    delWrapEl.className = 'sel-del-wrap';
+    delBtnEl = document.createElement('button');
+    delBtnEl.type = 'button';
+    delBtnEl.className = 'sel-btn sel-btn-danger';
+    delBtnEl.textContent = '\ud83d\uddd1 Delete';
+    delBtnEl.addEventListener('click', runQueueDelete);
+    delWrapEl.appendChild(delBtnEl);
+    syncDeleteButton();
 
     var btnClear = document.createElement('button');
     btnClear.type = 'button';
@@ -566,7 +588,7 @@
     toolbarEl.appendChild(btnAlbum);
     toolbarEl.appendChild(btnFav);
     toolbarEl.appendChild(btnUnfav);
-    toolbarEl.appendChild(btnDel);
+    toolbarEl.appendChild(delWrapEl);
     toolbarEl.appendChild(btnClear);
     document.body.appendChild(toolbarEl);
   }
@@ -605,6 +627,7 @@
     clear: clearSelection,
     getSelectedIds: function () { return Array.from(selectedIds); },
     onDeletionQueueCount: refreshQueuedDeleteIds,
+    syncDeleteButton: syncDeleteButton,
   };
 
   if (document.readyState === 'loading') {

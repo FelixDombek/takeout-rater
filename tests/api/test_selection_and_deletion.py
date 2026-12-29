@@ -415,10 +415,22 @@ def test_delete_job_runs_db_only_and_physical_modes(tmp_path: Path) -> None:
     assert client.get("/api/deletion-candidates").json()["count"] == 0
     lib_status = client.get("/api/library/status").json()
     assert lib_status["deletion_candidates_count"] == 0
+    assert lib_status["deletion_job_running"] is False
     assert lib_status["deletion_result_key"] is not None
 
+    # Queue is locked for new submissions until the completion banner is dismissed.
+    r_locked = client.post("/api/deletion-candidates", json={"asset_ids": [ids["img1.jpg"]]})
+    assert r_locked.status_code == 409
+    assert "being processed" in r_locked.json()["detail"].lower()
+
+    # Dismissing the banner unlocks the queue and clears deletion_result_key.
+    r_dismiss = client.post("/api/jobs/delete/dismiss")
+    assert r_dismiss.status_code == 200
+    assert client.get("/api/library/status").json()["deletion_result_key"] is None
+
     # 2) Physical delete of img1.jpg
-    client.post("/api/deletion-candidates", json={"asset_ids": [ids["img1.jpg"]]})
+    r_add2 = client.post("/api/deletion-candidates", json={"asset_ids": [ids["img1.jpg"]]})
+    assert r_add2.status_code == 200
     r2 = client.post("/api/jobs/delete/start", json={"physical": True})
     assert r2.status_code == 200
     st2 = _wait_for_job(client, "delete")
@@ -428,6 +440,28 @@ def test_delete_job_runs_db_only_and_physical_modes(tmp_path: Path) -> None:
     assert trashed == ["img1.jpg"]
     assert not (photos / "AlbumA" / "img1.jpg").exists()
     assert client.get("/api/deletion-candidates").json()["count"] == 0
+    conn.close()
+
+
+def test_deletion_queue_locked_while_delete_job_running(tmp_path: Path) -> None:
+    from takeout_rater.api.jobs import JobProgress
+
+    photos, db_root, conn = _indexed_library(tmp_path, count=2)
+    ids = _ids_by_name(conn)
+    app = create_app(photos, conn, db_root=db_root)
+    client = TestClient(app)
+
+    client.post("/api/deletion-candidates", json={"asset_ids": [ids["img0.jpg"]]})
+    app.state.jobs["delete"] = JobProgress(job_type="delete", running=True, message="Running…")
+
+    assert client.get("/api/library/status").json()["deletion_job_running"] is True
+    assert (
+        client.post("/api/deletion-candidates", json={"asset_ids": [ids["img1.jpg"]]}).status_code
+        == 409
+    )
+    assert client.delete(f"/api/deletion-candidates/{ids['img0.jpg']}").status_code == 409
+    assert client.delete("/api/deletion-candidates").status_code == 409
+    assert client.post("/api/jobs/delete/dismiss").status_code == 409
     conn.close()
 
 

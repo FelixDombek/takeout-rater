@@ -320,23 +320,25 @@
   var _deleteJobRunning = false;
   var _wasDeleteRunning = false;
   var _lastDeleteResult = null;
-  var _DELETE_BANNER_STORAGE_KEY = window._DELETE_BANNER_STORAGE_KEY || 'takeout-rater-dismissed-delete-key';
-
-  function isDeleteBannerDismissed(key) {
-    try {
-      return sessionStorage.getItem(_DELETE_BANNER_STORAGE_KEY) === key;
-    } catch (e) {
-      return false;
-    }
-  }
 
   window.dismissDeleteBanner = function () {
-    if (_lastDeleteResult && _lastDeleteResult.key) {
-      try {
-        sessionStorage.setItem(_DELETE_BANNER_STORAGE_KEY, _lastDeleteResult.key);
-      } catch (e) { /* ignore */ }
-    }
-    syncDeleteControls();
+    fetch('/api/jobs/delete/dismiss', { method: 'POST' })
+      .then(function (r) {
+        if (!r.ok) {
+          return r.json().then(function (d) {
+            throw new Error(d.detail || r.statusText);
+          });
+        }
+        return r.json();
+      })
+      .then(function () {
+        _lastDeleteResult = null;
+        window._deletionResultKey = null;
+        syncDeleteControls();
+      })
+      .catch(function (err) {
+        showError('Failed to dismiss banner: ' + err.message);
+      });
   };
 
   function formatBytes(n) {
@@ -370,8 +372,7 @@
       var showBanner =
         count === 0 &&
         !_deleteJobRunning &&
-        _lastDeleteResult !== null &&
-        !isDeleteBannerDismissed(_lastDeleteResult.key);
+        _lastDeleteResult !== null;
       if (showBanner) {
         bannerEl.className = 'delete-result-banner' + (_lastDeleteResult.cls ? ' ' + _lastDeleteResult.cls : '');
         bannerTextEl.textContent = _lastDeleteResult.text;
@@ -820,9 +821,15 @@
         var resultCls = data.error ? 'error' : (data.cancelled ? '' : 'ok');
         var resultKey = String(Math.round(Number(data.started_at || 0) * 1000));
         _lastDeleteResult = { key: resultKey, text: resultText, cls: resultCls };
+        window._deletionJobRunning = false;
         window._deletionResultKey = resultKey;
       } else if (data.running) {
         _lastDeleteResult = null;
+        window._deletionJobRunning = true;
+        window._deletionResultKey = null;
+      } else {
+        _lastDeleteResult = null;
+        window._deletionJobRunning = false;
         window._deletionResultKey = null;
       }
       syncDeleteControls();

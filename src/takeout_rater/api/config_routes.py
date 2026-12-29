@@ -137,10 +137,13 @@ def library_status(request: Request) -> JSONResponse:
         except sqlite3.OperationalError:
             deletion_candidates_count = 0
     deletion_result_key: str | None = None
+    deletion_job_running = False
     jobs = getattr(request.app.state, "jobs", None) or {}
     delete_job = jobs.get("delete")
-    if delete_job is not None and not delete_job.running and (delete_job.done or delete_job.error):
-        deletion_result_key = str(round(float(delete_job.started_at) * 1000))
+    if delete_job is not None:
+        deletion_job_running = bool(delete_job.running)
+        if not delete_job.running and (delete_job.done or delete_job.error):
+            deletion_result_key = str(round(float(delete_job.started_at) * 1000))
 
     return JSONResponse(
         {
@@ -148,6 +151,7 @@ def library_status(request: Request) -> JSONResponse:
             "db_schema_version": db_schema_version,
             "db_scan_version": CURRENT_INDEXER_VERSION,
             "deletion_candidates_count": deletion_candidates_count,
+            "deletion_job_running": deletion_job_running,
             "deletion_result_key": deletion_result_key,
         }
     )

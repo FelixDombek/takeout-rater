@@ -48,32 +48,34 @@
     <a href="/setup" class="nav-setup" title="Change Takeout folder">📁 Setup</a>
   </header>
   <script>
-    window._DELETE_BANNER_STORAGE_KEY = 'takeout-rater-dismissed-delete-key';
     window._deletionCandidatesCount = 0;
+    window._deletionJobRunning = false;
     window._deletionResultKey = null;
+
+    window.isDeletionQueueLocked = function () {
+      return !!window._deletionJobRunning ||
+        ((window._deletionCandidatesCount || 0) === 0 && !!window._deletionResultKey);
+    };
 
     window.renderJobsNavBadge = function () {
       var n = window._deletionCandidatesCount || 0;
-      var resultKey = window._deletionResultKey;
-      var dismissed = false;
-      if (resultKey) {
-        try {
-          dismissed = sessionStorage.getItem(window._DELETE_BANNER_STORAGE_KEY) === resultKey;
-        } catch (e) { /* ignore */ }
-      }
-      var hasBanner = n === 0 && !!resultKey && !dismissed;
+      var hasBanner = n === 0 && !!window._deletionResultKey && !window._deletionJobRunning;
       var total = n + (hasBanner ? 1 : 0);
       var pill = document.getElementById('nav-delete-pill');
-      if (!pill) return;
-      if (total > 0) {
-        pill.textContent = String(total);
-        pill.title = n > 0
-          ? n + ' photo' + (n === 1 ? '' : 's') + ' queued for deletion'
-          : 'Deletion job summary ready to view';
-        pill.style.display = '';
-      } else {
-        pill.textContent = '';
-        pill.style.display = 'none';
+      if (pill) {
+        if (total > 0) {
+          pill.textContent = String(total);
+          pill.title = n > 0
+            ? n + ' photo' + (n === 1 ? '' : 's') + ' queued for deletion'
+            : 'Deletion job summary ready to view';
+          pill.style.display = '';
+        } else {
+          pill.textContent = '';
+          pill.style.display = 'none';
+        }
+      }
+      if (window.SelectionMode && typeof window.SelectionMode.syncDeleteButton === 'function') {
+        window.SelectionMode.syncDeleteButton();
       }
     };
 
@@ -85,10 +87,38 @@
         window.SelectionMode.onDeletionQueueCount(n);
       }
     };
+
+    window.onDeleteJobStatus = function (job) {
+      var wasRunning = !!window._deletionJobRunning;
+      var isRunning = !!(job && job.running);
+      window._deletionJobRunning = isRunning;
+      if (job && !isRunning && (job.done || job.error)) {
+        window._deletionResultKey = String(Math.round(Number(job.started_at || 0) * 1000));
+      } else if (!job || (!isRunning && !job.done && !job.error)) {
+        window._deletionResultKey = null;
+      }
+      window.renderJobsNavBadge();
+      if (wasRunning && !isRunning) {
+        fetch('/api/library/status')
+          .then(function (r) { return r.json(); })
+          .then(function (d) {
+            window._deletionJobRunning = !!d.deletion_job_running;
+            window._deletionResultKey = d.deletion_result_key || null;
+            if (typeof d.deletion_candidates_count === 'number') {
+              window.updateDeletionCandidatesBadge(d.deletion_candidates_count);
+            } else {
+              window.renderJobsNavBadge();
+            }
+          })
+          .catch(function () { /* ignore */ });
+      }
+    };
+
     (function () {
       fetch('/api/library/status')
         .then(function (r) { return r.json(); })
         .then(function (d) {
+          window._deletionJobRunning = !!d.deletion_job_running;
           window._deletionResultKey = d.deletion_result_key || null;
           if (typeof d.deletion_candidates_count === 'number') {
             window.updateDeletionCandidatesBadge(d.deletion_candidates_count);

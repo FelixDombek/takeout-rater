@@ -3407,3 +3407,17 @@ def cancel_delete_job(request: Request) -> JSONResponse:
         raise HTTPException(status_code=404, detail="No deletion job is running.")
     p.cancel_event.set()
     return JSONResponse({"status": "cancelling"})
+
+
+@router.post("/api/jobs/delete/dismiss")
+def dismiss_delete_job(request: Request) -> JSONResponse:
+    """Dismiss the completed deletion job summary banner and re-open the queue."""
+    jobs = _get_jobs(request.app)
+    p = jobs.get("delete")
+    if p is not None and p.running:
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot dismiss while the deletion job is still running.",
+        )
+    jobs.pop("delete", None)
+    return JSONResponse({"status": "dismissed"})
