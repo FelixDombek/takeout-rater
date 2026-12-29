@@ -483,6 +483,9 @@ def browse_assets(
     view: str = "grid",
     folder: str | None = None,
     subfolders: str = "1",
+    similar_to: int | None = None,
+    similar_method: str = "clip",
+    similar_threshold: str | None = None,
     partial: str = "0",
     cursor_dir: str | None = None,
     cursor_key: str | None = None,
@@ -527,7 +530,17 @@ def browse_assets(
 
     search_query = effective_q.strip()
     search_active = bool(search_query)
-    ranked_search_active = search_active and effective_mode == "visual"
+    similar_ref_asset: AssetRow | None = (
+        get_asset_by_id(conn, similar_to)
+        if (similar_to is not None and not search_active)
+        else None
+    )
+    similar_active = similar_ref_asset is not None
+    eff_similar_method = (
+        similar_method if similar_method in ("clip", "siglip2", "phash") else "clip"
+    )
+    eff_similar_threshold = _parse_score(similar_threshold) if similar_active else None
+    ranked_search_active = (search_active and effective_mode == "visual") or similar_active
 
     eff_min_sim = _parse_score(min_sim) if effective_mode == "visual" else None
     eff_top_k = 200
@@ -594,6 +607,7 @@ def browse_assets(
     # snippet_map: FTS5 match snippet HTML.
     score_map: dict[int, float] = {}
     sim_map: dict[int, float] = {}
+    sim_bits_map: dict[int, int] = {}
     snippet_map: dict[int, object] = {}
     search_error: str | None = None
     search_notice: dict[str, str] | None = None
@@ -641,7 +655,72 @@ def browse_assets(
     # Determine whether we are in multi-sort mode.
     use_multi_sort = sort_parsed is not None and len(extra_criteria) > 0
 
-    if ranked_search_active and effective_mode == "visual":
+    if similar_active:
+        assert similar_ref_asset is not None
+        from takeout_rater.clustering.similarity import find_similar_by_asset
+
+        sim_rows = find_similar_by_asset(
+            conn,
+            similar_ref_asset.id,
+            method=eff_similar_method,
+            metric="cosine",
+            threshold=eff_similar_threshold,
+        )
+        has_sql_filter = bool(
+            fav_filter is not None or place is not None or files is not None or all_score_criteria
+        )
+        if has_sql_filter and sim_rows:
+            allowed = list_matching_asset_ids(
+                conn,
+                favorited=fav_filter,
+                place=place,
+                files=files,
+                score_criteria=all_score_criteria or None,
+            )
+            sim_rows = [r for r in sim_rows if int(r["asset_id"]) in allowed]
+
+        if not sim_rows:
+            assets = []
+            count_total = lambda: 0  # noqa: E731
+        elif sort_by_date or all_score_criteria:
+            cand_id_list = [int(r["asset_id"]) for r in sim_rows]
+            assets, sim_total, score_map = list_assets_from_ids(
+                conn,
+                cand_id_list,
+                sort_by_date=sort_by_date,
+                sort_desc=eff_desc,
+                score_criteria=all_score_criteria or None,
+                limit=fetch_limit,
+                offset=offset,
+            )
+            score_by_id = {int(r["asset_id"]): r["score"] for r in sim_rows}
+            if eff_similar_method == "phash":
+                sim_bits_map = {a.id: int(score_by_id[a.id]) for a in assets if a.id in score_by_id}
+            else:
+                sim_map = {
+                    a.id: round(float(score_by_id[a.id]), 3) for a in assets if a.id in score_by_id
+                }
+            count_total = lambda _t=sim_total: _t  # noqa: E731
+        else:
+            page_rows = sim_rows[offset : offset + fetch_limit]
+            ordered_ids = [int(r["asset_id"]) for r in page_rows]
+            by_id = get_assets_by_ids(conn, ordered_ids)
+            assets = [by_id[aid] for aid in ordered_ids if aid in by_id]
+            if eff_similar_method == "phash":
+                sim_bits_map = {
+                    int(r["asset_id"]): int(r["score"])
+                    for r in page_rows
+                    if int(r["asset_id"]) in by_id
+                }
+            else:
+                sim_map = {
+                    int(r["asset_id"]): round(float(r["score"]), 3)
+                    for r in page_rows
+                    if int(r["asset_id"]) in by_id
+                }
+            n_sim = len(sim_rows)
+            count_total = lambda _t=n_sim: _t  # noqa: E731
+    elif ranked_search_active and effective_mode == "visual":
         import numpy as np
 
         from takeout_rater.api.search import _get_search_index, _resolve_model
@@ -943,6 +1022,7 @@ def browse_assets(
                 "has_more": has_more,
                 "score_map": score_map,
                 "sim_map": sim_map,
+                "sim_bits_map": sim_bits_map,
                 "snippet_map": snippet_map,
                 "thumb_v": thumb_v,
             },
@@ -1021,6 +1101,7 @@ def browse_assets(
             "sort_options": sort_options,
             "score_map": score_map,
             "sim_map": sim_map,
+            "sim_bits_map": sim_bits_map,
             "snippet_map": snippet_map,
             "thumb_v": thumb_v,
             "min_score": eff_min,
@@ -1053,7 +1134,11 @@ def browse_assets(
             "name_not": invert_active,
             "name_error": name_error,
             "excluded_folders": excluded_folders,
-            "filters_active": bool(files or place or fav_filter or search_active),
+            "filters_active": bool(files or place or fav_filter or search_active or similar_active),
+            "similar_active": similar_active,
+            "similar_ref_asset": similar_ref_asset,
+            "similar_method": eff_similar_method,
+            "similar_threshold": eff_similar_threshold,
             "place": place,
             "place_facets": place_facets,
             "places_total": places_total,

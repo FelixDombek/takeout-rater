@@ -257,6 +257,114 @@
     color: #64748b;
     line-height: 1.35;
   }
+  .img-search-drop {
+    width: 100%;
+    border: 2px dashed #cbd5e1;
+    border-radius: 6px;
+    padding: 1rem 0.75rem;
+    text-align: center;
+    color: #475569;
+    font-size: 0.82rem;
+    background: #fff;
+    cursor: pointer;
+    position: relative;
+    transition: background 0.15s, border-color 0.15s, color 0.15s;
+  }
+  .img-search-drop:hover,
+  .img-search-drop.dragover {
+    background: #eff6ff;
+    border-color: #1a5cdb;
+    color: #1a5cdb;
+  }
+  .img-search-drop input[type="file"] {
+    position: absolute;
+    inset: 0;
+    opacity: 0;
+    width: 100%;
+    height: 100%;
+    cursor: pointer;
+  }
+  .img-search-preview {
+    display: none;
+    width: 100%;
+    align-items: center;
+    gap: 0.6rem;
+    padding: 0.45rem 0.55rem;
+    background: #fff;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+  }
+  .img-search-preview.visible { display: flex; }
+  .img-search-preview img {
+    width: 44px;
+    height: 44px;
+    object-fit: cover;
+    border-radius: 4px;
+    border: 1px solid #e2e8f0;
+    flex-shrink: 0;
+  }
+  .img-search-preview-info {
+    flex: 1;
+    min-width: 0;
+    font-size: 0.8rem;
+  }
+  .img-search-preview-name {
+    font-weight: 600;
+    color: #1e293b;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .img-search-preview-meta {
+    font-size: 0.72rem;
+    color: #64748b;
+  }
+  .img-search-row {
+    width: 100%;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.45rem 0.7rem;
+  }
+  .similar-banner {
+    display: flex;
+    align-items: center;
+    gap: 0.7rem;
+    flex-wrap: wrap;
+    padding: 0.55rem 0.75rem;
+    margin-bottom: 0.85rem;
+    background: #fff;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+    font-size: 0.84rem;
+  }
+  .similar-banner-thumb {
+    width: 42px;
+    height: 42px;
+    object-fit: cover;
+    border-radius: 4px;
+    border: 1px solid #e2e8f0;
+    flex-shrink: 0;
+  }
+  .similar-banner-info {
+    flex: 1;
+    min-width: 160px;
+  }
+  .similar-banner-title {
+    font-weight: 600;
+    color: #1e293b;
+  }
+  .similar-banner-sub {
+    font-size: 0.76rem;
+    color: #64748b;
+  }
+  .similar-banner-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    flex-wrap: wrap;
+  }
   .sim-badge {
     display: inline-block;
     background: #0f766e;
@@ -836,6 +944,7 @@
           {% endif %}
         {% endif %}
       {% endif %}
+      {% if similar_active and similar_ref_asset %}<br>similar to “{{ similar_ref_asset.title or similar_ref_asset.filename }}” ({{ similar_method | upper }}){% endif %}
       {% if favorited == "1" %}<br>(favorites only){% endif %}
       {% if place %}<br>in {{ [place.city, place.admin1, (place_facets.countries | selectattr("code", "equalto", place.country_code) | map(attribute="name") | first) if place.country_code else none] | select | unique | join(", ") }}{% endif %}
       {% if excluded_folders %}<br>{{ excluded_folders | length }} folder{{ "s" if excluded_folders | length != 1 else "" }} excluded{% endif %}
@@ -1105,6 +1214,35 @@
     </nav>
 {% endif %}
 
+{% if similar_active and similar_ref_asset %}
+<div class="similar-banner" id="similar-to-banner">
+  <img class="similar-banner-thumb" src="/thumbs/{{ similar_ref_asset.id }}" alt="{{ similar_ref_asset.title or similar_ref_asset.filename }}">
+  <div class="similar-banner-info">
+    <div class="similar-banner-title">Similar to {{ similar_ref_asset.title or similar_ref_asset.filename }}</div>
+    <div class="similar-banner-sub">
+      Method: {{ similar_method | upper }}{% if similar_threshold is not none %} · Threshold: {{ similar_threshold }}{% endif %} · {{ total }} match{{ 'es' if total != 1 else '' }}
+    </div>
+  </div>
+  <div class="similar-banner-actions">
+    <a class="btn" href="/assets/{{ similar_ref_asset.id }}">Open reference</a>
+    <button type="button" class="btn" onclick="clearSimilarToFilter()">✕ Clear</button>
+  </div>
+</div>
+{% endif %}
+
+<div class="similar-banner" id="img-search-banner" style="display:none">
+  <img class="similar-banner-thumb" id="img-search-banner-thumb" src="" alt="Reference image">
+  <div class="similar-banner-info">
+    <div class="similar-banner-title" id="img-search-banner-title">Search by image</div>
+    <div class="similar-banner-sub" id="img-search-banner-sub"></div>
+  </div>
+  <div class="similar-banner-actions">
+    <button type="button" class="btn" id="img-search-inspect-btn">🔍 Inspect image</button>
+    <button type="button" class="btn" id="img-search-adjust-btn">⚙ Adjust</button>
+    <button type="button" class="btn" id="img-search-clear-banner-btn">✕ Clear</button>
+  </div>
+</div>
+
 {% if assets %}
   <div id="photo-grid" class="grid" data-page-size="{{ page_size }}">
   <div class="page-block" data-page-anchor="{{ page }}">
@@ -1128,6 +1266,8 @@
           {% if asset.favorited %}<span class="fav-badge">⭐</span>{% endif %}
           {% if sim_map and asset.id in sim_map %}
           <span class="sim-badge" title="Visual similarity">{{ "%.2f"|format(sim_map[asset.id]) }}</span>
+          {% elif sim_bits_map and asset.id in sim_bits_map %}
+          <span class="sim-badge" title="pHash Hamming distance">{{ sim_bits_map[asset.id] }} bits</span>
           {% endif %}
           {% if score_map and asset.id in score_map %}
           <span class="score-badge">{{ "%.1f"|format(score_map[asset.id]) }}</span>
@@ -1175,7 +1315,7 @@
 {# ── Expanding Search Overlay (anchored to sidebar search input) ─────────── #}
 <div id="search-overlay" class="search-overlay" role="dialog" aria-label="Search options" aria-hidden="true">
   <form id="search-overlay-form" autocomplete="off" onsubmit="submitUnifiedSearch(); return false;">
-    <div class="search-overlay-top">
+    <div class="search-overlay-top" id="search-overlay-top">
       <input type="text" id="search-overlay-input" value="{{ search_query }}" maxlength="500"
              spellcheck="false" placeholder="Search photos…">
       <button type="submit" class="btn btn-primary" id="search-overlay-go">Go</button>
@@ -1188,6 +1328,9 @@
         <button type="button" class="seg-tab{% if search_mode == 'text' %} active{% endif %}"
                 role="tab" aria-selected="{{ 'true' if search_mode == 'text' else 'false' }}"
                 data-search-mode="text" id="search-mode-text">Text</button>
+        <button type="button" class="seg-tab"
+                role="tab" aria-selected="false"
+                data-search-mode="image" id="search-mode-image">Image</button>
       </div>
     </div>
 
@@ -1231,7 +1374,44 @@
       </div>
     </div>
 
-    <div class="search-overlay-global">
+    <div class="search-overlay-options" id="search-opts-image" style="display:none">
+      <div class="img-search-drop" id="img-search-drop" title="Drop, click, or paste an image">
+        <input type="file" id="img-search-file" accept="image/*">
+        <div>🖼 Drop an image here, click to pick, or press <strong>Ctrl+V</strong> to paste</div>
+      </div>
+      <div class="img-search-preview" id="img-search-preview">
+        <img id="img-search-preview-img" src="" alt="">
+        <div class="img-search-preview-info">
+          <div class="img-search-preview-name" id="img-search-preview-name"></div>
+          <div class="img-search-preview-meta" id="img-search-preview-meta"></div>
+        </div>
+        <button type="button" class="btn btn-primary" id="img-search-run-btn">Search</button>
+        <button type="button" class="btn" id="img-search-clear-btn" title="Clear image">✕</button>
+      </div>
+      <div class="img-search-row">
+        <div class="seg-tabs" role="group" aria-label="Image similarity method">
+          <button type="button" class="seg-tab active" data-img-method="clip">🫟 CLIP</button>
+          <button type="button" class="seg-tab" data-img-method="siglip2">✨ SigLIP 2</button>
+          <button type="button" class="seg-tab" data-img-method="phash">🔑 pHash</button>
+        </div>
+      </div>
+      <div class="img-search-row" id="img-search-emb-opts">
+        <label title="Minimum cosine similarity (0–1)">Min sim
+          <input type="number" id="img-search-cos" value="0.85" min="0" max="1" step="0.01">
+        </label>
+        <span style="color:#94a3b8;">↔</span>
+        <label title="Maximum angular distance in radians (0–π)">Angle
+          <input type="number" id="img-search-ang" value="0.555" min="0" max="3.142" step="0.01">
+        </label>
+      </div>
+      <div class="img-search-row" id="img-search-phash-opts" style="display:none">
+        <label title="Maximum Hamming distance (bits out of 256)">Max bits
+          <input type="number" id="img-search-bits" value="20" min="1" max="128" step="1">
+        </label>
+      </div>
+    </div>
+
+    <div class="search-overlay-global" id="search-overlay-global">
       <label class="filter-check">
         <input type="checkbox" id="filter-name-not"{% if search_invert %} checked{% endif %}>
         Invert (hide matches)
@@ -1242,25 +1422,9 @@
   </form>
 </div>
 
-{# ── Lightbox overlay ────────────────────────────────────────────────────── #}
-<div id="lightbox" role="dialog" aria-modal="true" aria-label="Image viewer" aria-hidden="true">
-  <div class="lb-container">
-    <div class="lb-img-col">
-      <button id="lb-close" class="lb-close" aria-label="Close viewer">✕</button>
-      <button id="lb-prev" class="lb-prev" aria-label="Previous image">‹</button>
-      <button id="lb-next" class="lb-next" aria-label="Next image">›</button>
-      <img id="lb-img" src="" alt="" tabindex="0">
-      <div class="lb-footer">
-        <span id="lb-title"></span>
-        <span id="lb-counter"></span>
-        <a id="lb-link" href="" class="btn lb-detail-btn">Open page →</a>
-      </div>
-    </div>
-    <div class="lb-details-col" id="lb-details">
-      <div class="lb-details-loading">Loading…</div>
-    </div>
-  </div>
-</div>
+{# ── Unified Lightbox overlay ────────────────────────────────────────────── #}
+{% include "_lightbox.html" %}
+<script src="{{ static_url('lightbox.js') }}"></script>
 
 <script>
 /**
@@ -1382,6 +1546,7 @@ const PLACE_PARAMS = ["country", "region", "city"];
 const FILTER_PARAMS = [
   "favorited", "q", "search_mode", "search_fields", "search_invert",
   "search_model", "min_sim", "top_k", "name_not", "view", "folder", "subfolders",
+  "similar_to", "similar_method", "similar_threshold",
 ].concat(PLACE_PARAMS);
 
 const _ALL_TEXT_FIELDS = ["ocr", "captions", "metadata", "filename"];
@@ -1406,7 +1571,16 @@ const _SEARCH_MODE_META = {
     placeholder: "text or regex, e.g. sunset|beach, ^IMG_2019…",
     hint: "Case-insensitive regex matched across the selected text sources (OCR, Captions, Metadata, Filename). Invert hides photos matching any selected source.",
   },
+  image: {
+    placeholder: "Drop, pick, or paste an image…",
+    hint: "Find library photos visually similar to any external image. The file stays transient and is never saved to your library.",
+  },
 };
+let _imgSearchFile = null;
+let _imgSearchDataUrl = null;
+let _imgSearchMethod = "clip";
+let _imgSearchActive = false;
+let _savedGridHtml = null;
 
 function getSelectedTextFields() {
   const checked = [];
@@ -1470,7 +1644,11 @@ function renderSearchSummary() {
   const inv = document.getElementById("filter-name-not");
   const isInv = !!(inv && inv.checked);
   const parts = [];
-  if (_activeSearchMode === "visual") {
+  if (_activeSearchMode === "image") {
+    parts.push("Image");
+    parts.push(_imgSearchMethod.toUpperCase());
+    if (_imgSearchFile) parts.push(_imgSearchFile.name);
+  } else if (_activeSearchMode === "visual") {
     parts.push("Visual");
     parts.push(_currentSearchModelShort());
     const minSim = document.getElementById("search-min-sim");
@@ -1486,7 +1664,7 @@ function renderSearchSummary() {
     }
     parts.push("regex");
   }
-  if (isInv) parts.push("inverted");
+  if (isInv && _activeSearchMode !== "image") parts.push("inverted");
   el.textContent = parts.join(" \u00b7 ");
   el.title = parts.join(" \u00b7 ");
 }
@@ -1589,17 +1767,21 @@ function _loadCaptionCoverageOnce() {
 }
 
 function setSearchMode(mode) {
-  if (mode !== "visual" && mode !== "text") mode = "visual";
+  if (mode !== "visual" && mode !== "text" && mode !== "image") mode = "visual";
   _activeSearchMode = mode;
   document.querySelectorAll("#search-overlay .seg-tab[data-search-mode]").forEach(function (btn) {
     const active = btn.dataset.searchMode === mode;
     btn.classList.toggle("active", active);
     btn.setAttribute("aria-selected", active ? "true" : "false");
   });
-  ["visual", "text"].forEach(function (m) {
+  ["visual", "text", "image"].forEach(function (m) {
     const box = document.getElementById("search-opts-" + m);
     if (box) box.style.display = m === mode ? "" : "none";
   });
+  const topRow = document.getElementById("search-overlay-top");
+  const globRow = document.getElementById("search-overlay-global");
+  if (topRow) topRow.style.display = mode === "image" ? "none" : "";
+  if (globRow) globRow.style.display = mode === "image" ? "none" : "";
   const meta = _SEARCH_MODE_META[mode];
   const ovInput = document.getElementById("search-overlay-input");
   const sbInput = document.getElementById("search-sidebar-input");
@@ -1610,6 +1792,229 @@ function setSearchMode(mode) {
   if (mode === "visual") _loadSearchBackbonesOnce();
   if (mode === "text") syncTextFieldPills();
   renderSearchSummary();
+}
+
+function clearSimilarToFilter() {
+  const params = new URLSearchParams(window.location.search);
+  params.set("page", "1");
+  ["similar_to", "similar_method", "similar_threshold"].forEach(function (k) {
+    params.delete(k);
+  });
+  const qs = params.toString();
+  navigateBrowse(qs ? ("/assets?" + qs) : "/assets", "Loading photos\u2026", "");
+}
+
+function _imgSearchThreshold() {
+  if (_imgSearchMethod === "phash") {
+    const el = document.getElementById("img-search-bits");
+    return el ? (parseInt(el.value, 10) || 20) : 20;
+  }
+  const el = document.getElementById("img-search-cos");
+  const fallback = _imgSearchMethod === "siglip2" ? 0.90 : 0.85;
+  const v = el ? parseFloat(el.value) : NaN;
+  return Number.isFinite(v) ? v : fallback;
+}
+
+function setImageSearchMethod(method) {
+  if (method !== "clip" && method !== "siglip2" && method !== "phash") method = "clip";
+  _imgSearchMethod = method;
+  document.querySelectorAll("#search-opts-image [data-img-method]").forEach(function (b) {
+    b.classList.toggle("active", b.dataset.imgMethod === method);
+  });
+  const embOpts = document.getElementById("img-search-emb-opts");
+  const phOpts = document.getElementById("img-search-phash-opts");
+  if (embOpts) embOpts.style.display = method === "phash" ? "none" : "";
+  if (phOpts) phOpts.style.display = method === "phash" ? "" : "none";
+  if (method !== "phash") {
+    const defCos = method === "siglip2" ? 0.90 : 0.85;
+    const cosEl = document.getElementById("img-search-cos");
+    const angEl = document.getElementById("img-search-ang");
+    if (cosEl) cosEl.value = defCos.toFixed(2);
+    if (angEl) angEl.value = Math.acos(defCos).toFixed(3);
+  }
+  renderSearchSummary();
+}
+
+function clearImageSearch(restoreGrid) {
+  _imgSearchFile = null;
+  _imgSearchDataUrl = null;
+  _imgSearchActive = false;
+  const fileInp = document.getElementById("img-search-file");
+  if (fileInp) fileInp.value = "";
+  const preview = document.getElementById("img-search-preview");
+  if (preview) preview.classList.remove("visible");
+  const drop = document.getElementById("img-search-drop");
+  if (drop) drop.style.display = "";
+  const banner = document.getElementById("img-search-banner");
+  if (banner) banner.style.display = "none";
+  if (restoreGrid) {
+    if (_savedGridHtml !== null) {
+      window.location.reload();
+    } else {
+      const loader = document.getElementById("browse-loading-state");
+      if (loader) loader.style.display = "none";
+      const gridEl = document.getElementById("photo-grid");
+      if (gridEl) gridEl.style.display = "";
+    }
+  }
+  renderSearchSummary();
+}
+
+function runImageSearch(file) {
+  if (!file || !file.type.startsWith("image/")) {
+    showError("Please choose or drop a valid image file.");
+    return;
+  }
+  _imgSearchFile = file;
+  setSearchMode("image");
+
+  const reader = new FileReader();
+  reader.onload = function (ev) {
+    _imgSearchDataUrl = ev.target.result;
+    const prevImg = document.getElementById("img-search-preview-img");
+    const prevName = document.getElementById("img-search-preview-name");
+    const prevMeta = document.getElementById("img-search-preview-meta");
+    const preview = document.getElementById("img-search-preview");
+    const drop = document.getElementById("img-search-drop");
+    if (prevImg) prevImg.src = _imgSearchDataUrl;
+    if (prevName) prevName.textContent = file.name || "Pasted image";
+    if (prevMeta) prevMeta.textContent = (file.type || "image") + " \u00b7 " + Math.max(1, Math.round(file.size / 1024)) + " KB";
+    if (preview) preview.classList.add("visible");
+    if (drop) drop.style.display = "none";
+    executeImageSearch();
+  };
+  reader.readAsDataURL(file);
+}
+
+function executeImageSearch() {
+  if (!_imgSearchFile) return;
+  closeSearchOverlay();
+  const method = _imgSearchMethod;
+  const thr = _imgSearchThreshold();
+  showBrowseLoading(
+    "Searching by image (" + method.toUpperCase() + ")\u2026",
+    "Matching \u201c" + (_imgSearchFile.name || "uploaded image") + "\u201d against your library."
+  );
+
+  const fd = new FormData();
+  fd.append("file", _imgSearchFile);
+  const qs = "?method=" + encodeURIComponent(method)
+    + "&metric=cosine"
+    + "&threshold=" + encodeURIComponent(thr);
+
+  fetch("/api/search-by-image" + qs, { method: "POST", body: fd })
+    .then(function (r) {
+      if (!r.ok) {
+        return r.json().catch(function () { return {}; }).then(function (d) {
+          throw new Error(d.detail || ("HTTP " + r.status));
+        });
+      }
+      return r.json();
+    })
+    .then(function (data) {
+      _imgSearchActive = true;
+      const loader = document.getElementById("browse-loading-state");
+      if (loader) loader.style.display = "none";
+
+      const container =
+        document.querySelector(".fs-content-pane") || document.querySelector(".browse-main");
+      let gridEl = document.getElementById("photo-grid");
+      if (!gridEl && container) {
+        gridEl = document.createElement("div");
+        gridEl.id = "photo-grid";
+        gridEl.className = "grid";
+        container.appendChild(gridEl);
+      }
+      if (gridEl && _savedGridHtml === null) {
+        _savedGridHtml = gridEl.innerHTML;
+      }
+      if (container) {
+        container.querySelectorAll(".empty-state").forEach(function (el) { el.style.display = "none"; });
+      }
+      const simBanner = document.getElementById("similar-to-banner");
+      if (simBanner) simBanner.style.display = "none";
+
+      const results = data.results || [];
+      const banner = document.getElementById("img-search-banner");
+      const bThumb = document.getElementById("img-search-banner-thumb");
+      const bTitle = document.getElementById("img-search-banner-title");
+      const bSub = document.getElementById("img-search-banner-sub");
+      if (bThumb && _imgSearchDataUrl) bThumb.src = _imgSearchDataUrl;
+      if (bTitle) bTitle.textContent = "Similar to " + (_imgSearchFile.name || "uploaded image");
+      if (bSub) {
+        const thrLabel = method === "phash" ? ("max " + thr + " bits") : ("min sim " + thr);
+        bSub.textContent = method.toUpperCase() + " (" + thrLabel + ") \u00b7 "
+          + results.length.toLocaleString() + " match" + (results.length === 1 ? "" : "es");
+      }
+      if (banner) banner.style.display = "flex";
+
+      const tlBar = document.getElementById("timeline-bar");
+      if (tlBar) tlBar.style.display = "none";
+      document.body.classList.remove("has-timeline");
+
+      if (!gridEl) return;
+      gridEl.style.display = "";
+      gridEl.innerHTML = "";
+      if (!results.length) {
+        const empty = document.createElement("div");
+        empty.className = "empty-state";
+        empty.style.gridColumn = "1 / -1";
+        empty.innerHTML = "<h2>No similar photos found</h2><p>Try lowering the similarity threshold or switching methods via <strong>⚙ Adjust</strong>.</p>";
+        gridEl.appendChild(empty);
+        return;
+      }
+
+      const frag = document.createDocumentFragment();
+      results.forEach(function (item) {
+        const card = document.createElement("div");
+        card.className = "card";
+        card.dataset.lbId = String(item.asset_id);
+        card.dataset.lbSrc = "/image/" + item.asset_id;
+        card.dataset.lbTitle = item.filename || ("Asset #" + item.asset_id);
+        card.dataset.ts = item.taken_at != null ? String(item.taken_at) : "";
+        card.dataset.page = "1";
+
+        const a = document.createElement("a");
+        a.href = "/assets/" + item.asset_id;
+        a.setAttribute("aria-label", card.dataset.lbTitle);
+
+        const img = document.createElement("img");
+        img.className = "card-thumb";
+        img.src = "/thumbs/" + item.asset_id;
+        img.alt = card.dataset.lbTitle;
+        img.loading = "lazy";
+        img.decoding = "async";
+
+        const ph = document.createElement("div");
+        ph.className = "card-thumb-placeholder";
+        ph.style.display = "none";
+        ph.textContent = "\ud83d\uddbc";
+        img.onerror = function () { img.style.display = "none"; ph.style.display = "flex"; };
+
+        const body = document.createElement("div");
+        body.className = "card-body";
+        const badge = document.createElement("span");
+        badge.className = "sim-badge";
+        badge.textContent = method === "phash" ? (item.score + " bits") : Number(item.score).toFixed(2);
+        badge.title = method === "phash" ? "pHash Hamming distance" : "Visual similarity";
+        body.appendChild(badge);
+        body.appendChild(document.createTextNode(item.filename || ""));
+
+        a.appendChild(img);
+        a.appendChild(ph);
+        a.appendChild(body);
+        card.appendChild(a);
+        frag.appendChild(card);
+      });
+      gridEl.appendChild(frag);
+    })
+    .catch(function (err) {
+      const loader = document.getElementById("browse-loading-state");
+      if (loader) loader.style.display = "none";
+      const gridEl = document.getElementById("photo-grid");
+      if (gridEl) gridEl.style.display = "";
+      showError("Image search failed: " + err.message);
+    });
 }
 
 function openSearchOverlay() {
@@ -1678,6 +2083,10 @@ function navigateBrowse(targetUrl, title, subtitle) {
 }
 
 function submitUnifiedSearch() {
+  if (_activeSearchMode === "image") {
+    if (_imgSearchFile) executeImageSearch();
+    return;
+  }
   const ovInput = document.getElementById("search-overlay-input");
   const sbInput = document.getElementById("search-sidebar-input");
   const overlay = document.getElementById("search-overlay");
@@ -1691,8 +2100,11 @@ function submitUnifiedSearch() {
   }
   const params = new URLSearchParams(window.location.search);
   params.set("page", "1");
-  // Drop legacy name= parameter once unified search submits.
+  // Drop legacy name= and similar_to= parameters once unified search submits.
   params.delete("name");
+  params.delete("similar_to");
+  params.delete("similar_method");
+  params.delete("similar_threshold");
   readFilterInputs(params);
   // If switching away from ranked visual search, clear explicit sort_by=date.
   const qVal = (params.get("q") || "").trim();
@@ -1755,8 +2167,87 @@ function clearUnifiedSearch() {
   overlay.querySelectorAll(".seg-tab[data-search-mode]").forEach(function (btn) {
     btn.addEventListener("click", function () {
       setSearchMode(btn.dataset.searchMode);
-      ovInput.focus();
+      if (btn.dataset.searchMode !== "image") ovInput.focus();
     });
+  });
+
+  // Image search tab controls (drop, pick, paste, method, synced cosine↔angle)
+  const imgDrop = document.getElementById("img-search-drop");
+  const imgFileInp = document.getElementById("img-search-file");
+  const imgRunBtn = document.getElementById("img-search-run-btn");
+  const imgClearBtn = document.getElementById("img-search-clear-btn");
+  const imgCosEl = document.getElementById("img-search-cos");
+  const imgAngEl = document.getElementById("img-search-ang");
+  const imgInspectBtn = document.getElementById("img-search-inspect-btn");
+  const imgAdjustBtn = document.getElementById("img-search-adjust-btn");
+  const imgClearBannerBtn = document.getElementById("img-search-clear-banner-btn");
+
+  if (imgFileInp) {
+    imgFileInp.addEventListener("change", function () {
+      if (imgFileInp.files && imgFileInp.files[0]) runImageSearch(imgFileInp.files[0]);
+    });
+  }
+  if (imgDrop) {
+    imgDrop.addEventListener("dragover", function (e) {
+      e.preventDefault();
+      imgDrop.classList.add("dragover");
+    });
+    imgDrop.addEventListener("dragleave", function () {
+      imgDrop.classList.remove("dragover");
+    });
+    imgDrop.addEventListener("drop", function (e) {
+      e.preventDefault();
+      imgDrop.classList.remove("dragover");
+      const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+      if (f) runImageSearch(f);
+    });
+  }
+  if (imgRunBtn) imgRunBtn.addEventListener("click", executeImageSearch);
+  if (imgClearBtn) imgClearBtn.addEventListener("click", function () { clearImageSearch(false); });
+  if (imgClearBannerBtn) imgClearBannerBtn.addEventListener("click", function () { clearImageSearch(true); });
+  if (imgAdjustBtn) {
+    imgAdjustBtn.addEventListener("click", function () {
+      setSearchMode("image");
+      openSearchOverlay();
+    });
+  }
+  if (imgInspectBtn) {
+    imgInspectBtn.addEventListener("click", function () {
+      if (_imgSearchFile && _imgSearchDataUrl && window._browseLightbox) {
+        window._browseLightbox.openExternal(_imgSearchFile, _imgSearchDataUrl);
+      }
+    });
+  }
+  overlay.querySelectorAll("#search-opts-image [data-img-method]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      setImageSearchMethod(btn.dataset.imgMethod);
+    });
+  });
+  if (imgCosEl && imgAngEl) {
+    imgCosEl.addEventListener("input", function () {
+      const v = parseFloat(imgCosEl.value);
+      if (Number.isFinite(v)) imgAngEl.value = Math.acos(Math.max(-1, Math.min(1, v))).toFixed(3);
+    });
+    imgAngEl.addEventListener("input", function () {
+      const v = parseFloat(imgAngEl.value);
+      if (Number.isFinite(v)) imgCosEl.value = Math.cos(Math.max(0, Math.min(Math.PI, v))).toFixed(3);
+    });
+  }
+
+  // Paste an image anywhere on /assets to trigger Search by image
+  document.addEventListener("paste", function (e) {
+    const items = e.clipboardData && e.clipboardData.items;
+    if (!items) return;
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].kind === "file" && items[i].type.startsWith("image/")) {
+        const f = items[i].getAsFile();
+        if (f) {
+          e.preventDefault();
+          runImageSearch(f);
+          break;
+        }
+      }
+    }
   });
 
   overlay.querySelectorAll(".search-field-cb").forEach(function (cb) {
@@ -2985,24 +3476,14 @@ function savePreset() {
   setTimeout(maintainBuffer, 150);
 })();
 
-// ── Lightbox ───────────────────────────────────────────────────────────────
+// ── Unified Lightbox ───────────────────────────────────────────────────────
 (function () {
   'use strict';
 
-  const grid     = document.getElementById('photo-grid');
-  const lightbox = document.getElementById('lightbox');
-  const lbImg    = document.getElementById('lb-img');
-  const lbTitle  = document.getElementById('lb-title');
-  const lbLink   = document.getElementById('lb-link');
-  const lbCounter = document.getElementById('lb-counter');
-  const lbDetails = document.getElementById('lb-details');
+  const browseMain = document.querySelector('.browse-main');
   const LB_TOTAL = {{ total or 0 }};
-  let lbCard = null;   // the card shown in the lightbox (indices shift as pages unload)
-  let lbDetailAbort = null;
-  let lbActiveTab = 'scores';
-  const lbFaceOverlay = window.FaceOverlay ? window.FaceOverlay.attach(lbImg) : null;
+  let foldersChanged = false;
 
-  // Scroll a card into view even while the body scroll is locked by the lightbox.
   function scrollCardIntoView(card) {
     const wasLocked = document.body.style.overflow === 'hidden';
     if (wasLocked) document.body.style.overflow = '';
@@ -3010,211 +3491,51 @@ function savePreset() {
     if (wasLocked) document.body.style.overflow = 'hidden';
   }
 
-  function highlightJson(pre) {
-    const text = pre.textContent;
-    let html = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    html = html.replace(
-      /("(?:\\.|[^"\\])*")(\s*:)|("(?:\\.|[^"\\])*")|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)|(\btrue\b|\bfalse\b)|(\bnull\b)/g,
-      function (m, key, colon, str, num, bool, nil) {
-        if (key && colon) return '<span class="json-key">' + key + '</span>' + colon;
-        if (str)  return '<span class="json-string">' + str + '</span>';
-        if (num)  return '<span class="json-number">' + num + '</span>';
-        if (bool) return '<span class="json-bool">' + bool + '</span>';
-        if (nil)  return '<span class="json-null">' + nil + '</span>';
-        return m;
-      }
-    );
-    pre.innerHTML = html;
-  }
-
-  function getCards() {
-    return Array.from(document.querySelectorAll('.card[data-lb-id]'));
-  }
-
-  function loadDetails(assetId) {
-    if (lbDetailAbort) lbDetailAbort.abort();
-    if (lbFaceOverlay) lbFaceOverlay.clear();
-    lbDetailAbort = new AbortController();
-    lbDetails.innerHTML = '<div class="lb-details-loading">Loading…</div>';
-    fetch('/assets/' + assetId + '?partial=1', { signal: lbDetailAbort.signal })
-      .then(function (r) {
-        if (!r.ok) throw new Error('HTTP ' + r.status);
-        return r.text();
-      })
-      .then(function (html) {
-        lbDetails.innerHTML = html;
-        lbDetails.querySelectorAll('.json-highlight').forEach(highlightJson);
-
-        // Draw pHash canvas if present (inline scripts don't run in innerHTML).
-        lbDetails.querySelectorAll('.lb-phash-canvas[data-phash]').forEach(function (canvas) {
-          if (window.FaceOverlay) {
-            window.FaceOverlay.drawPhashCanvas(canvas);
-          }
-        });
-
-        // Fetch and draw CLIP embedding grid (32×24 grayscale).
-        if (window.FaceOverlay) {
-          window.FaceOverlay.loadEmbedCanvas(lbDetails, lbDetailAbort ? lbDetailAbort.signal : null);
-        }
-
-        // Bind Faces overlay (hidden until Faces tab is activated).
-        if (lbFaceOverlay) {
-          lbFaceOverlay.bindPanel(lbDetails.querySelector('[data-panel="faces"]'));
-        }
-
-        // Inline scripts injected via innerHTML don't execute; wire tabs here.
-        function activateTab(tabName) {
-          if (!lbDetails.querySelector('.lb-tab-btn[data-tab="' + tabName + '"]')) {
-            tabName = 'scores';
-          }
-          lbActiveTab = tabName;
-          lbDetails.querySelectorAll('.lb-tab-btn').forEach(function (b) {
-            var active = b.dataset.tab === tabName;
-            b.classList.toggle('active', active);
-            b.setAttribute('aria-selected', active ? 'true' : 'false');
-          });
-          lbDetails.querySelectorAll('.lb-tab-panel').forEach(function (p) {
-            p.classList.toggle('active', p.dataset.panel === tabName);
-          });
-          if (lbFaceOverlay) {
-            lbFaceOverlay.setVisible(tabName === 'faces');
-          }
-          // Lazily load CLIP words on first tab activation.
-          if (tabName === 'clip') {
-            var panel = lbDetails.querySelector('[data-panel="clip"]');
-            if (panel && !panel.dataset.loaded && !panel.dataset.loading) {
-              lbLoadClipWords(panel);
-            }
-          }
-        }
-
-        lbDetails.querySelectorAll('.lb-tab-btn').forEach(function (btn) {
-          btn.addEventListener('click', function () {
-            activateTab(btn.dataset.tab);
-          });
-        });
-
-        // Restore whichever tab was open on the previous image.
-        activateTab(lbActiveTab);
-      })
-      .catch(function (err) {
-        if (err.name !== 'AbortError') {
-          lbDetails.innerHTML = '<div class="lb-details-loading">Could not load details.</div>';
-        }
-      });
-  }
-
-  function lbLoadClipWords(panel) {
-    if (window.FaceOverlay && window.FaceOverlay.loadTagClouds) {
-      window.FaceOverlay.loadTagClouds(panel, lbDetailAbort ? lbDetailAbort.signal : null);
-    }
-  }
-
-  // Position of a card in the whole result list ("1234 / 56789"), derived
-  // from its page number and its index within that page.
   function cardPosition(card) {
+    const grid = document.getElementById('photo-grid');
+    if (!grid) return 1;
     const page = parseInt(card.dataset.page, 10) || 1;
     const pageCards = Array.from(grid.querySelectorAll('.card[data-lb-id][data-page="' + page + '"]'));
     const pageSize = window._vs ? window._vs.pageSize : pageCards.length;
     return (page - 1) * pageSize + pageCards.indexOf(card) + 1;
   }
 
-  function openLightbox(card) {
-    if (!card) return;
-    lbCard = card;
-
-    // Update active-card highlight.
-    const prev = document.querySelector('.card--active');
-    if (prev) prev.classList.remove('card--active');
-    card.classList.add('card--active');
-
-    lbImg.src = card.dataset.lbSrc;
-    lbImg.alt = card.dataset.lbTitle;
-    lbTitle.textContent = card.dataset.lbTitle;
-    lbLink.href = '/assets/' + card.dataset.lbId;
-    lbCounter.textContent = cardPosition(card).toLocaleString() + ' / ' + LB_TOTAL.toLocaleString();
-    lightbox.style.display = 'flex';
-    lightbox.setAttribute('aria-hidden', 'false');
-    document.body.style.overflow = 'hidden';
-    // Keep the highlighted card visible in the grid behind the lightbox so
-    // the virtual-scroll buffer stays centred on the right area.
-    scrollCardIntoView(card);
-    lbImg.focus();
-    loadDetails(card.dataset.lbId);
-  }
-
-  function lbClose() {
-    if (lbDetailAbort) { lbDetailAbort.abort(); lbDetailAbort = null; }
-    if (lbFaceOverlay) lbFaceOverlay.clear();
-    const active = document.querySelector('.card--active');
-    if (active) active.classList.remove('card--active');
-    lbCard = null;
-    lightbox.style.display = 'none';
-    lightbox.setAttribute('aria-hidden', 'true');
-    document.body.style.overflow = '';
-    lbImg.src = '';
-    lbDetails.innerHTML = '<div class="lb-details-loading">Loading…</div>';
-    if (foldersChanged) reloadBrowse();
-  }
+  window._browseLightbox = window.SharedLightbox.init({
+    gridEl: browseMain || document,
+    cardSelector: '#photo-grid .card[data-lb-id]',
+    formatCounter: function (card, idx, count) {
+      if (_imgSearchActive) {
+        return (idx + 1).toLocaleString() + ' / ' + count.toLocaleString();
+      }
+      return cardPosition(card).toLocaleString() + ' / ' + LB_TOTAL.toLocaleString();
+    },
+    onOpen: function (card) {
+      scrollCardIntoView(card);
+    },
+    onClose: function () {
+      if (foldersChanged) reloadBrowse();
+    },
+    stepCard: function (fromCard, dir, openCardFn) {
+      const cards = Array.from(document.querySelectorAll('#photo-grid .card[data-lb-id]'));
+      const i = cards.indexOf(fromCard);
+      const target = cards[i + dir];
+      if (i >= 0 && target) { openCardFn(target); return; }
+      if (_imgSearchActive || !window._vs) return;
+      const page = (parseInt(fromCard.dataset.page, 10) || 1) + dir;
+      window._vs.ensurePage(page, function () {
+        if (!window._browseLightbox || !window._browseLightbox.isOpen()) return;
+        const now = Array.from(document.querySelectorAll('#photo-grid .card[data-lb-id]'));
+        const j = now.indexOf(fromCard);
+        if (j >= 0 && now[j + dir]) openCardFn(now[j + dir]);
+      });
+    },
+  });
 
   // Folders excluded from within the viewer take effect once it is closed;
   // changes made in the sidebar apply right away.
-  let foldersChanged = false;
   document.addEventListener('excluded-folders-changed', function () {
     foldersChanged = true;
-    if (!lbCard) reloadBrowse();
-  });
-
-  // Step to the neighbouring card in DOM order; at the edge of the loaded
-  // range, load the adjacent page first.
-  function lbStep(dir) {
-    if (!lbCard) return;
-    const cards = getCards();
-    const i = cards.indexOf(lbCard);
-    const target = cards[i + dir];
-    if (i >= 0 && target) { openLightbox(target); return; }
-    if (!window._vs) return;
-    const from = lbCard;
-    const page = (parseInt(from.dataset.page, 10) || 1) + dir;
-    window._vs.ensurePage(page, function () {
-      if (lbCard !== from) return;  // user moved on or closed meanwhile
-      const now = getCards();
-      const j = now.indexOf(from);
-      if (j >= 0 && now[j + dir]) openLightbox(now[j + dir]);
-    });
-  }
-
-  function lbPrev() { lbStep(-1); }
-  function lbNext() { lbStep(1); }
-
-  // Attach button listeners (avoids inline onclick attributes)
-  document.getElementById('lb-close').addEventListener('click', lbClose);
-  document.getElementById('lb-prev').addEventListener('click', lbPrev);
-  document.getElementById('lb-next').addEventListener('click', lbNext);
-
-  // Event delegation: open lightbox when a card is clicked.
-  // Using delegation means dynamically loaded cards (added by infinite scroll)
-  // are automatically covered without re-attaching listeners.
-  if (grid) {
-    grid.addEventListener('click', function (e) {
-      const card = e.target.closest('.card[data-lb-id]');
-      if (!card) return;
-      e.preventDefault();
-      openLightbox(card);
-    });
-  }
-
-  // Close lightbox when clicking the dark backdrop (outside the panel)
-  lightbox.addEventListener('click', function (e) {
-    if (e.target === lightbox) lbClose();
-  });
-
-  // Keyboard navigation
-  document.addEventListener('keydown', function (e) {
-    if (lightbox.style.display !== 'flex') return;
-    if (e.key === 'Escape')      { e.preventDefault(); e.stopImmediatePropagation(); lbClose(); }
-    if (e.key === 'ArrowLeft')   { e.preventDefault(); lbPrev(); }
-    if (e.key === 'ArrowRight')  { e.preventDefault(); lbNext(); }
+    if (!window._browseLightbox || !window._browseLightbox.isOpen()) reloadBrowse();
   });
 })();
 
@@ -3253,9 +3574,9 @@ function savePreset() {
   if (favParam)               apiParams.set('favorited', favParam);
   if (dedupeParam !== '1')    apiParams.set('dedupe', dedupeParam);
 
-  // The timeline is only meaningful when browsing by date without an active search
-  // or score sort; /api/timeline/seek does not apply unified search filters.
-  const searchActive = {{ 'true' if search_active else 'false' }};
+  // The timeline is only meaningful when browsing by date without an active search,
+  // similarity view, or score sort; /api/timeline/seek does not apply those filters.
+  const searchActive = {{ 'true' if (search_active or similar_active) else 'false' }};
   if (sortByParam || searchActive) return;
 
   fetch('/api/timeline?' + apiParams.toString())

@@ -173,11 +173,18 @@ def test_browse_full_page_has_lightbox_data_attrs(client_with_assets: TestClient
 
 
 def test_browse_full_page_has_lightbox_markup(client_with_assets: TestClient) -> None:
-    """Full browse page must include the lightbox overlay element."""
+    """Full browse page must include the unified lightbox overlay and Image search tab."""
     resp = client_with_assets.get("/assets")
     assert 'id="lightbox"' in resp.text
     assert 'id="lb-img"' in resp.text
-    assert 'id="lb-link"' in resp.text
+    assert 'id="lb-stack-bar"' in resp.text
+    assert 'id="lb-zoom"' not in resp.text
+    assert 'id="lb-title"' not in resp.text
+    assert 'id="mlt-panel"' in resp.text
+    assert 'id="lb-hero-spacer"' in resp.text
+    assert 'id="lb-link"' not in resp.text
+    assert 'id="search-mode-image"' in resp.text
+    assert 'id="img-search-drop"' in resp.text
 
 
 def test_browse_full_page_no_pagination_nav(client_with_assets: TestClient) -> None:
@@ -1540,12 +1547,47 @@ def test_similar_assets_threshold_filters_results(tmp_path: Path) -> None:
 
 
 def test_asset_detail_has_more_like_this_panel(client_with_assets: TestClient) -> None:
-    """The asset detail page must include the 'More like this' panel."""
+    """The asset detail page must render the unified standalone viewer with More like this."""
     resp = client_with_assets.get("/assets/1")
     assert resp.status_code == 200
+    assert "lb-standalone" in resp.text
     assert "mlt-panel" in resp.text
     assert "mlt-method" in resp.text
     assert "More like this" in resp.text
+    assert 'id="lb-stack-bar"' in resp.text
+    assert 'id="lb-zoom"' not in resp.text
+    assert 'id="lb-title"' not in resp.text
+    assert 'id="lb-hero-spacer"' in resp.text
+
+
+def test_browse_similar_to_query_filters_and_renders_banner(tmp_path: Path) -> None:
+    """GET /assets?similar_to=<id> shows similar photos and reference banner."""
+    import struct
+
+    conn = _make_db()
+    id1 = _add_asset(conn, "Photos/ref.jpg")
+    id2 = _add_asset(conn, "Photos/near.jpg")
+    id3 = _add_asset(conn, "Photos/far.jpg")
+
+    vec_ref = [1.0] + [0.0] * 767
+    vec_near = [0.98, 0.199] + [0.0] * 766
+    vec_far = [0.0, 1.0] + [0.0] * 766
+    for aid, vec in ((id1, vec_ref), (id2, vec_near), (id3, vec_far)):
+        conn.execute(
+            "INSERT INTO clip_embeddings (asset_id, embedding, computed_at) VALUES (?, ?, ?)",
+            (aid, struct.pack("768f", *vec), int(time.time())),
+        )
+    conn.commit()
+
+    app = create_app(tmp_path, conn, db_root=tmp_path)
+    client = TestClient(app, follow_redirects=True)
+    resp = client.get(f"/assets?similar_to={id1}&similar_method=clip&similar_threshold=0.90")
+    assert resp.status_code == 200
+    assert "similar-to-banner" in resp.text
+    assert "Similar to ref" in resp.text
+    assert f'data-lb-id="{id2}"' in resp.text
+    assert f'data-lb-id="{id3}"' not in resp.text
+    assert f'data-lb-id="{id1}"' not in resp.text
 
 
 def test_browse_partial_reports_has_more(tmp_path: Path) -> None:

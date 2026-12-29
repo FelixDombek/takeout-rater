@@ -145,9 +145,9 @@ _CLIP_METRIC_DEFAULTS: dict[str, float] = {
 }
 
 _SIGLIP2_METRIC_DEFAULTS: dict[str, float] = {
-    "cosine": 0.80,
-    "euclidean": 0.63,
-    "combined": 0.64,
+    "cosine": 0.90,
+    "euclidean": 0.45,
+    "combined": 0.45,
 }
 
 
