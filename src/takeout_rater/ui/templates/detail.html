@@ -46,7 +46,8 @@
   }
   #img-overlay-img.grabbing { cursor: grabbing; }
   #img-overlay-close,
-  #img-overlay-fav {
+  #img-overlay-fav,
+  #img-overlay-del {
     position: fixed;
     top: 0.75rem;
     background: rgba(0,0,0,0.6);
@@ -66,9 +67,19 @@
   #img-overlay-close { right: 0.75rem; font-size: 1.2rem; }
   #img-overlay-fav { right: 3.75rem; font-size: 1.35rem; color: rgba(255,255,255,0.85); }
   #img-overlay-fav.is-favorited { color: #facc15; }
+  #img-overlay-del { right: 6.75rem; font-size: 1.1rem; color: rgba(255,255,255,0.85); }
+  #img-overlay-del.is-queued-delete { background: rgba(220, 38, 38, 0.85); color: #fff; }
+  #img-overlay-del.is-queued-delete:hover { background: rgba(185, 28, 28, 0.95); }
+  #img-overlay-del.is-inflight-delete {
+    background: rgba(127, 29, 29, 0.75);
+    color: rgba(254, 202, 202, 0.85);
+    cursor: not-allowed;
+  }
   #img-overlay-close:hover,
-  #img-overlay-fav:hover { background: rgba(0,0,0,0.88); }
-  #img-overlay-fav:disabled { opacity: 0.55; cursor: wait; }
+  #img-overlay-fav:hover,
+  #img-overlay-del:hover { background: rgba(0,0,0,0.88); }
+  #img-overlay-fav:disabled,
+  #img-overlay-del:disabled:not(.is-inflight-delete) { opacity: 0.55; cursor: wait; }
   #img-overlay-hint {
     position: fixed;
     bottom: 0.75rem;
@@ -91,7 +102,8 @@
   .detail-meta td { padding: 0.3rem 0.5rem; vertical-align: top; }
   .detail-meta td:first-child { color: #666; white-space: nowrap; padding-right: 1rem; }
   .detail-meta tr:nth-child(even) td { background: #f9f9f9; }
-  .fav-star-btn {
+  .fav-star-btn,
+  .del-icon-btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -108,10 +120,21 @@
     padding: 0;
     transition: background 0.12s, color 0.12s;
   }
-  .fav-star-btn:hover { background: #f3f4f6; color: #333; }
+  .del-icon-btn { font-size: 1.05rem; }
+  .fav-star-btn:hover,
+  .del-icon-btn:hover { background: #f3f4f6; color: #333; }
   .fav-star-btn.is-favorited { color: #eab308; }
   .fav-star-btn.is-favorited:hover { background: #fef9c3; color: #ca8a04; }
-  .fav-star-btn:disabled { opacity: 0.55; cursor: wait; }
+  .del-icon-btn.is-queued-delete { background: #fee2e2; color: #dc2626; }
+  .del-icon-btn.is-queued-delete:hover { background: #fecaca; color: #b91c1c; }
+  .del-icon-btn.is-inflight-delete {
+    background: #fef2f2;
+    color: #991b1b;
+    opacity: 0.7;
+    cursor: not-allowed;
+  }
+  .fav-star-btn:disabled,
+  .del-icon-btn:disabled:not(.is-inflight-delete) { opacity: 0.55; cursor: wait; }
   /* ── Detail page top navigation row ──────────────────────────────── */
   .back-link { display: inline-block; }
   .detail-nav-row {
@@ -424,6 +447,13 @@
     <div class="detail-title-row">
       <h1 id="detail-title">{{ asset.title or asset.filename }}</h1>
       <button type="button"
+              id="detail-del-btn"
+              class="del-icon-btn{% if is_inflight_delete %} is-inflight-delete{% elif is_queued_delete %} is-queued-delete{% endif %}"
+              data-delete-asset-id="{{ asset.id }}"
+              aria-pressed="{{ 'true' if is_queued_delete else 'false' }}"
+              aria-label="{{ 'Queued in active deletion batch' if is_inflight_delete else ('Remove from deletion queue' if is_queued_delete else 'Add to deletion queue') }}"
+              title="{{ 'Queued in active deletion batch' if is_inflight_delete else ('In deletion queue — click to remove' if is_queued_delete else 'Add to deletion queue') }}"{% if is_inflight_delete %} disabled{% endif %}>🗑</button>
+      <button type="button"
               id="detail-fav-btn"
               class="fav-star-btn{% if asset.favorited %} is-favorited{% endif %}"
               data-favorite-asset-id="{{ asset.id }}"
@@ -518,6 +548,13 @@
 
 {# ── Full-screen zoom overlay ──────────────────────────────────────────── #}
 <div id="img-overlay" role="dialog" aria-modal="true" aria-label="Image viewer">
+  <button type="button"
+          id="img-overlay-del"
+          class="{% if is_inflight_delete %}is-inflight-delete{% elif is_queued_delete %}is-queued-delete{% endif %}"
+          data-delete-asset-id="{{ asset.id }}"
+          aria-pressed="{{ 'true' if is_queued_delete else 'false' }}"
+          aria-label="{{ 'Queued in active deletion batch' if is_inflight_delete else ('Remove from deletion queue' if is_queued_delete else 'Add to deletion queue') }}"
+          title="{{ 'Queued in active deletion batch' if is_inflight_delete else ('In deletion queue — click to remove' if is_queued_delete else 'Add to deletion queue') }}"{% if is_inflight_delete %} disabled{% endif %}>🗑</button>
   <button type="button"
           id="img-overlay-fav"
           class="{% if asset.favorited %}is-favorited{% endif %}"
@@ -984,13 +1021,17 @@ var _mltPanel = SimilarityPanel.init({ assetId: {{ asset.id }} });
     detailImg.alt = file.name;
     detailImg.style.background = '';
 
-    // Hide Faces tab, favorite star buttons & clear bounding-box overlay for external uploads
+    // Hide Faces tab, favorite/delete buttons & clear bounding-box overlay for external uploads
     if (_detailFaceOverlay) _detailFaceOverlay.clear();
     hideOptionalTab('faces');
     var detailFavBtn = document.getElementById('detail-fav-btn');
     if (detailFavBtn) detailFavBtn.style.display = 'none';
+    var detailDelBtn = document.getElementById('detail-del-btn');
+    if (detailDelBtn) detailDelBtn.style.display = 'none';
     var overlayFavBtn = document.getElementById('img-overlay-fav');
     if (overlayFavBtn) overlayFavBtn.style.display = 'none';
+    var overlayDelBtn = document.getElementById('img-overlay-del');
+    if (overlayDelBtn) overlayDelBtn.style.display = 'none';
 
     // Meta table
     metaLibrary.style.display = 'none';

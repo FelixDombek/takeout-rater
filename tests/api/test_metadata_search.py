@@ -381,15 +381,18 @@ def test_detail_view_parsed_pnginfo_table_and_favorite_toggle(tmp_path: Path) ->
         assert '<div class="lb-pnginfo-prompt-label">Negative prompt</div>' in r.text
         assert "<td>Steps</td>" in r.text
         assert "<td>cyberrealisticXL_v31</td>" in r.text
-        # Favorite state: star button on detail.html, data attributes on detail_partial.html.
+        # Favorite & delete state: buttons on detail.html, data attributes on detail_partial.html.
         assert "<td>Favorited</td>" not in r.text
         if "partial=1" in url:
             assert f'data-asset-id="{aid}"' in r.text
             assert 'data-favorited="0"' in r.text
+            assert 'data-queued-delete="0"' in r.text
         else:
             assert f'data-favorite-asset-id="{aid}"' in r.text
+            assert f'data-delete-asset-id="{aid}"' in r.text
             assert 'aria-pressed="false"' in r.text
             assert 'id="img-overlay-fav"' in r.text
+            assert 'id="img-overlay-del"' in r.text
         # Filename row is hidden when no distinct title is set.
         assert "<tr><td>Filename</td><td>sdnext.png</td></tr>" not in r.text
 
@@ -410,9 +413,11 @@ def test_detail_view_parsed_pnginfo_table_and_favorite_toggle(tmp_path: Path) ->
         assert r_same.status_code == 200
         assert "<tr><td>Filename</td><td>sdnext.png</td></tr>" not in r_same.text
 
-    # Toggle favorite via API and verify both detail views reflect the favorited state.
+    # Toggle favorite & deletion queue via API and verify both detail views reflect the state.
     r_fav = client.post("/api/selection/favorite", json={"asset_ids": [aid], "favorited": True})
     assert r_fav.status_code == 200
+    r_del = client.post("/api/deletion-candidates", json={"asset_ids": [aid]})
+    assert r_del.status_code == 200
 
     for url in (f"/assets/{aid}", f"/assets/{aid}?partial=1"):
         r = client.get(url)
@@ -420,10 +425,13 @@ def test_detail_view_parsed_pnginfo_table_and_favorite_toggle(tmp_path: Path) ->
         if "partial=1" in url:
             assert f'data-asset-id="{aid}"' in r.text
             assert 'data-favorited="1"' in r.text
+            assert 'data-queued-delete="1"' in r.text
         else:
             assert f'data-favorite-asset-id="{aid}"' in r.text
+            assert f'data-delete-asset-id="{aid}"' in r.text
             assert 'aria-pressed="true"' in r.text
             assert "is-favorited" in r.text
+            assert "is-queued-delete" in r.text
     conn.close()
 
 

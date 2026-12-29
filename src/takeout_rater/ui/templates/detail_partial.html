@@ -1,6 +1,10 @@
 {% from "_info_tabs.html" import info_tabs %}
 {% from "_path_entry.html" import path_entry %}
-<div class="lb-detail-inner" data-asset-id="{{ asset.id }}" data-favorited="{{ '1' if asset.favorited else '0' }}">
+<div class="lb-detail-inner"
+     data-asset-id="{{ asset.id }}"
+     data-favorited="{{ '1' if asset.favorited else '0' }}"
+     data-queued-delete="{{ '1' if is_queued_delete else '0' }}"
+     data-inflight-delete="{{ '1' if is_inflight_delete else '0' }}">
   <h2 class="lb-detail-title">{{ asset.title or asset.filename }}</h2>
   {% if asset.description %}
   <p class="lb-detail-desc">{{ asset.description }}</p>

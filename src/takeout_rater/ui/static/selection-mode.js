@@ -23,6 +23,7 @@
   var queuedDeleteIds = new Set();
   var inflightDeleteIds = new Set();
   var queuedDeleteLoadedCount = -1;
+  var deleteStateSynced = false;
   var lastAnchorId = null;
   var lastAnchorPos = null;
   var selectionGeneration = 0;
@@ -92,6 +93,7 @@
       queuedDeleteIds.clear();
       inflightDeleteIds.clear();
       queuedDeleteLoadedCount = 0;
+      deleteStateSynced = true;
       syncAllVisuals();
       return;
     }
@@ -118,6 +120,7 @@
           }
         });
         queuedDeleteLoadedCount = (hasInflight || inflightDeleteIds.size > 0) ? -1 : queuedDeleteIds.size;
+        deleteStateSynced = true;
         syncAllVisuals();
       })
       .catch(function () { /* ignore */ });
@@ -127,6 +130,7 @@
     var active = selectedIds.size > 0;
     document.body.classList.toggle('sel-active', active);
     document.querySelectorAll('.sel-card').forEach(syncCardVisual);
+    if (deleteStateSynced) syncAllDeleteButtons();
     if (toolbarEl && countEl) {
       toolbarEl.classList.toggle('visible', active);
       countEl.textContent =
@@ -366,35 +370,87 @@
     });
   }
 
-  function ensureLightboxFavButton() {
+  function applyDeleteButtonState(btn, queued, inflight) {
+    var isInflight = !!inflight;
+    var isQueued = !isInflight && !!queued;
+    btn.setAttribute('aria-pressed', isQueued ? 'true' : 'false');
+    btn.classList.toggle('is-queued-delete', isQueued);
+    btn.classList.toggle('is-inflight-delete', isInflight);
+    btn.disabled = isInflight;
+    var title = isInflight
+      ? 'Queued in active deletion batch'
+      : (isQueued ? 'In deletion queue \u2014 click to remove' : 'Add to deletion queue');
+    var label = isInflight
+      ? 'Queued in active deletion batch'
+      : (isQueued ? 'Remove from deletion queue' : 'Add to deletion queue');
+    btn.title = title;
+    btn.setAttribute('aria-label', label);
+    btn.textContent = '\ud83d\uddd1';
+  }
+
+  function syncAllDeleteButtons() {
+    document.querySelectorAll('[data-delete-asset-id]').forEach(function (btn) {
+      var aid = parseInt(btn.dataset.deleteAssetId, 10);
+      if (!Number.isFinite(aid)) return;
+      applyDeleteButtonState(btn, queuedDeleteIds.has(aid), inflightDeleteIds.has(aid));
+    });
+  }
+
+  function ensureLightboxActionButtons() {
     var closeBtn = document.getElementById('lb-close');
     if (!closeBtn || !closeBtn.parentNode) return null;
-    var existing = document.getElementById('lb-fav');
-    if (existing) return existing;
-    var btn = document.createElement('button');
-    btn.type = 'button';
-    btn.id = 'lb-fav';
-    btn.className = 'lb-fav';
-    btn.style.display = 'none';
-    applyFavoriteButtonState(btn, false);
-    closeBtn.parentNode.insertBefore(btn, closeBtn);
-    return btn;
+    var delBtn = document.getElementById('lb-del');
+    if (!delBtn) {
+      delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.id = 'lb-del';
+      delBtn.className = 'lb-del';
+      delBtn.style.display = 'none';
+      applyDeleteButtonState(delBtn, false, false);
+      closeBtn.parentNode.insertBefore(delBtn, closeBtn);
+    }
+    var favBtn = document.getElementById('lb-fav');
+    if (!favBtn) {
+      favBtn = document.createElement('button');
+      favBtn.type = 'button';
+      favBtn.id = 'lb-fav';
+      favBtn.className = 'lb-fav';
+      favBtn.style.display = 'none';
+      applyFavoriteButtonState(favBtn, false);
+      closeBtn.parentNode.insertBefore(favBtn, closeBtn);
+    }
+    return { favBtn: favBtn, delBtn: delBtn };
   }
 
   function syncLightboxFavFromDom() {
     var lbDetails = document.getElementById('lb-details');
     if (!lbDetails) return;
-    var btn = ensureLightboxFavButton();
-    if (!btn) return;
+    var btns = ensureLightboxActionButtons();
+    if (!btns) return;
     var inner = lbDetails.querySelector('.lb-detail-inner[data-asset-id]');
     if (!inner) {
-      delete btn.dataset.favoriteAssetId;
-      btn.style.display = 'none';
+      delete btns.favBtn.dataset.favoriteAssetId;
+      btns.favBtn.style.display = 'none';
+      delete btns.delBtn.dataset.deleteAssetId;
+      btns.delBtn.style.display = 'none';
       return;
     }
-    btn.dataset.favoriteAssetId = inner.dataset.assetId;
-    applyFavoriteButtonState(btn, inner.dataset.favorited === '1');
-    btn.style.display = '';
+    var aid = parseInt(inner.dataset.assetId, 10);
+    btns.favBtn.dataset.favoriteAssetId = inner.dataset.assetId;
+    applyFavoriteButtonState(btns.favBtn, inner.dataset.favorited === '1');
+    btns.favBtn.style.display = '';
+
+    var isInflight = inner.dataset.inflightDelete === '1' || (Number.isFinite(aid) && inflightDeleteIds.has(aid));
+    var isQueued = !isInflight && (
+      inner.dataset.queuedDelete === '1' || (Number.isFinite(aid) && queuedDeleteIds.has(aid))
+    );
+    if (Number.isFinite(aid)) {
+      if (isInflight) inflightDeleteIds.add(aid);
+      if (isQueued) queuedDeleteIds.add(aid);
+    }
+    btns.delBtn.dataset.deleteAssetId = inner.dataset.assetId;
+    applyDeleteButtonState(btns.delBtn, isQueued, isInflight);
+    btns.delBtn.style.display = '';
   }
 
   function runFavorite(favorited) {
@@ -460,6 +516,51 @@
       })
       .finally(function () {
         btn.disabled = false;
+      });
+  }
+
+  function toggleSingleDelete(btn) {
+    var aid = parseInt(btn.dataset.deleteAssetId, 10);
+    if (!Number.isFinite(aid) || inflightDeleteIds.has(aid)) return;
+    var wasQueued = btn.getAttribute('aria-pressed') === 'true';
+    btn.disabled = true;
+    var req = wasQueued
+      ? fetch('/api/deletion-candidates/' + aid, { method: 'DELETE' })
+      : fetch('/api/deletion-candidates', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ asset_ids: [aid] }),
+      });
+    req
+      .then(function (r) {
+        if (!r.ok) {
+          return r.json().then(function (d) {
+            throw new Error(d.detail || r.statusText);
+          });
+        }
+        return r.json();
+      })
+      .then(function (data) {
+        var nowQueued = !wasQueued;
+        if (nowQueued) {
+          queuedDeleteIds.add(aid);
+        } else {
+          queuedDeleteIds.delete(aid);
+        }
+        deleteStateSynced = true;
+        queuedDeleteLoadedCount = typeof data.count === 'number' ? data.count : queuedDeleteIds.size;
+        if (typeof global.updateDeletionCandidatesBadge === 'function' && typeof data.count === 'number') {
+          global.updateDeletionCandidatesBadge(data.count);
+        }
+        var inner = document.querySelector('#lb-details .lb-detail-inner[data-asset-id="' + aid + '"]');
+        if (inner) inner.dataset.queuedDelete = nowQueued ? '1' : '0';
+        syncAllVisuals();
+      })
+      .catch(function (err) {
+        if (typeof global.showError === 'function') global.showError(err.message);
+      })
+      .finally(function () {
+        if (!inflightDeleteIds.has(aid)) btn.disabled = false;
       });
   }
 
@@ -700,6 +801,12 @@
       if (favBtn) {
         e.preventDefault();
         toggleSingleFavorite(favBtn);
+        return;
+      }
+      var delBtn = e.target && e.target.closest ? e.target.closest('[data-delete-asset-id]') : null;
+      if (delBtn) {
+        e.preventDefault();
+        toggleSingleDelete(delBtn);
       }
     });
 

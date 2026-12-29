@@ -51,7 +51,7 @@
   white-space: nowrap;
 }
 #lb-counter { color: #999; font-size: 0.8rem; }
-.lb-close, .lb-fav, .lb-prev, .lb-next {
+.lb-close, .lb-fav, .lb-del, .lb-prev, .lb-next {
   position: absolute;
   background: rgba(0, 0, 0, 0.55);
   color: #fff;
@@ -69,11 +69,23 @@
   padding: 0;
   transition: background 0.12s, color 0.12s;
 }
-.lb-close:hover, .lb-fav:hover, .lb-prev:hover, .lb-next:hover { background: rgba(0,0,0,0.85); }
+.lb-close:hover, .lb-fav:hover, .lb-del:hover, .lb-prev:hover, .lb-next:hover { background: rgba(0,0,0,0.85); }
 .lb-close { top: 0.6rem; right: 0.6rem; font-size: 1rem; }
 .lb-fav   { top: 0.6rem; right: 3.6rem; font-size: 1.35rem; color: rgba(255, 255, 255, 0.85); }
 .lb-fav.is-favorited { color: #facc15; }
 .lb-fav:disabled { opacity: 0.55; cursor: wait; }
+.lb-del   { top: 0.6rem; right: 6.6rem; font-size: 1.1rem; color: rgba(255, 255, 255, 0.85); }
+.lb-del.is-queued-delete {
+  background: rgba(220, 38, 38, 0.85);
+  color: #fff;
+}
+.lb-del.is-queued-delete:hover { background: rgba(185, 28, 28, 0.95); }
+.lb-del.is-inflight-delete {
+  background: rgba(127, 29, 29, 0.75);
+  color: rgba(254, 202, 202, 0.85);
+  cursor: not-allowed;
+}
+.lb-del:disabled:not(.is-inflight-delete) { opacity: 0.55; cursor: wait; }
 .lb-prev  { left: 0.5rem; top: 50%; transform: translateY(-50%); font-size: 1.8rem; }
 .lb-next  { right: 0.5rem; top: 50%; transform: translateY(-50%); font-size: 1.8rem; }
 

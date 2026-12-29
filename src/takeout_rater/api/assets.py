@@ -840,6 +840,26 @@ def asset_detail(
     thumbs_dir = getattr(request.app.state, "thumbs_dir", None)
     faces, faces_json = _prepare_asset_faces(conn, asset, thumbs_dir)
 
+    try:
+        is_queued_delete = (
+            conn.execute(
+                "SELECT 1 FROM deletion_candidates WHERE asset_id = ?", (asset_id,)
+            ).fetchone()
+            is not None
+        )
+    except sqlite3.OperationalError:
+        is_queued_delete = False
+
+    lock = getattr(request.app.state, "delete_runner_lock", None)
+    inflight_set = getattr(request.app.state, "delete_inflight_ids", None)
+    if inflight_set is None:
+        is_inflight_delete = False
+    elif lock is not None:
+        with lock:
+            is_inflight_delete = asset_id in inflight_set
+    else:
+        is_inflight_delete = asset_id in inflight_set
+
     templates = request.app.state.templates
     ctx = {
         "place": place,
@@ -857,6 +877,8 @@ def asset_detail(
         "faces_json": faces_json,
         "ocr": ocr_row,
         "excluded_folders": list_excluded_folders(conn),
+        "is_queued_delete": is_queued_delete,
+        "is_inflight_delete": is_inflight_delete,
     }
     if partial == "1":
         return templates.TemplateResponse("detail_partial.html", ctx)
