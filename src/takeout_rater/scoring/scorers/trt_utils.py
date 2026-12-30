@@ -25,7 +25,13 @@ _dlls_preloaded = False
 
 
 def preload_ort_dlls() -> None:
-    """Let ONNX Runtime find CUDA/cuDNN/TensorRT DLLs shipped by GPU packages."""
+    """Let ONNX Runtime find CUDA/cuDNN/TensorRT DLLs shipped by GPU packages.
+
+    Call this before creating any GPU session.  It imports torch first, so that
+    torch's CUDA and cuDNN DLLs are the ones in the process: ONNX Runtime's
+    directory can hold another cuDNN version under the same file names, and
+    once that is loaded ``import torch`` fails with ``WinError 127``.
+    """
     global _dlls_preloaded  # noqa: PLW0603
     if _dlls_preloaded:
         return
@@ -33,6 +39,12 @@ def preload_ort_dlls() -> None:
         import onnxruntime as ort
     except ImportError:
         return
+    # Also waits for an import that another thread has started but not finished;
+    # ort.preload_dlls() would take that one for done and skip its DLLs.
+    from takeout_rater.scoring.scorers.base import ml_import_lock
+
+    with contextlib.suppress(Exception), ml_import_lock():
+        import torch  # noqa: F401
     # On Windows, nvinfer_10.dll dynamically loads its builder resource DLLs
     # (e.g. nvinfer_builder_resource_sm75_10.dll) from onnxruntime/capi when
     # building a new engine.  If torch was already imported (e.g. during ONNX

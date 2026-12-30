@@ -137,18 +137,9 @@ class FaceDetector:
     @staticmethod
     def _preload_onnxruntime_cuda_dlls() -> None:
         """Let ONNX Runtime find CUDA/cuDNN DLLs shipped by GPU packages."""
-        try:
-            import onnxruntime as ort
-        except Exception:  # noqa: BLE001
-            return
+        from takeout_rater.scoring.scorers.trt_utils import preload_ort_dlls
 
-        preload_dlls = getattr(ort, "preload_dlls", None)
-        if preload_dlls is None:
-            return
-        try:
-            preload_dlls()
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("Could not preload ONNX Runtime CUDA DLLs: %s", exc)
+        preload_ort_dlls()
 
     def _ensure_loaded(self) -> Any:
         """Lazily initialise the InsightFace FaceAnalysis app."""

@@ -275,12 +275,9 @@ def get_clip_onnx_session(
     except ImportError:
         log.info("ONNX Runtime is not installed; using Torch CLIP")
         return None
-    preload_dlls = getattr(ort, "preload_dlls", None)
-    if preload_dlls is not None:
-        try:
-            preload_dlls()
-        except Exception:  # noqa: BLE001
-            log.debug("Could not preload ONNX Runtime CUDA DLLs", exc_info=True)
+    from takeout_rater.scoring.scorers.trt_utils import preload_ort_dlls
+
+    preload_ort_dlls()
     ort_log_severity = _ort_log_severity_from_env()
     if ort_log_severity is not None:
         try:

@@ -46,6 +46,8 @@ def test_get_clip_onnx_session_tensorrt_creates_cache_and_sets_profiles(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     captured: dict[str, object] = {}
+    # DLLs are preloaded once per process; make this test see that happen.
+    monkeypatch.setattr("takeout_rater.scoring.scorers.trt_utils._dlls_preloaded", False)
     _install_fake_ort(
         monkeypatch,
         ["TensorrtExecutionProvider", "CUDAExecutionProvider", "CPUExecutionProvider"],
