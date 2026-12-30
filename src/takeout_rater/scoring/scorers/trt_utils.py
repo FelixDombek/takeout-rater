@@ -33,6 +33,22 @@ def preload_ort_dlls() -> None:
         import onnxruntime as ort
     except ImportError:
         return
+    # On Windows, nvinfer_10.dll dynamically loads its builder resource DLLs
+    # (e.g. nvinfer_builder_resource_sm75_10.dll) from onnxruntime/capi when
+    # building a new engine.  If torch was already imported (e.g. during ONNX
+    # export), ort.preload_dlls() skips DLL setup, so register capi explicitly.
+    ort_file = getattr(ort, "__file__", None)
+    if os.name == "nt" and ort_file:
+        capi_dir = Path(ort_file).parent / "capi"
+        if capi_dir.is_dir():
+            capi_str = str(capi_dir)
+            add_dll_dir = getattr(os, "add_dll_directory", None)
+            if callable(add_dll_dir):
+                with contextlib.suppress(OSError):
+                    add_dll_dir(capi_str)
+            current_path = os.environ.get("PATH", "")
+            if capi_str.lower() not in current_path.lower().split(os.pathsep):
+                os.environ["PATH"] = f"{capi_str}{os.pathsep}{current_path}"
     preload_fn = getattr(ort, "preload_dlls", None)
     if preload_fn is not None:
         with contextlib.suppress(Exception):

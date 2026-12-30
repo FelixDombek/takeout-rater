@@ -170,8 +170,7 @@ def fit_taste_direction(
     if n_pos < MIN_POSITIVES:
         raise ScorerNotApplicableError(
             f"Personal taste needs at least {MIN_POSITIVES} favourite photos with "
-            f"embeddings; found {n_pos}. Mark favourites in Google Photos before "
-            "exporting your Takeout, then re-index."
+            f"embeddings; found {n_pos}."
         )
     if n_neg == 0:
         raise ScorerNotApplicableError("Personal taste needs some photos that are not favourites.")

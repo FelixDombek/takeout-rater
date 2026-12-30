@@ -237,7 +237,7 @@ def test_siglip2_trt_session_does_not_deadlock_when_singleton_uninitialized(
 
     onnx_dir = tmp_path / "onnxruntime-siglip2"
     onnx_dir.mkdir(parents=True, exist_ok=True)
-    (onnx_dir / "siglip2_so400m_256_image_encoder_opset18.onnx").write_bytes(b"fake-onnx")
+    (onnx_dir / siglip2_backbone.SIGLIP2_ONNX_FILENAME).write_bytes(b"fake-onnx")
     monkeypatch.setattr("takeout_rater.config.get_model_cache_dir", lambda _sub: onnx_dir)
 
     seen_fp16: list[bool | None] = []
@@ -256,11 +256,93 @@ def test_siglip2_trt_session_does_not_deadlock_when_singleton_uninitialized(
     res_fp16 = siglip2_backbone.get_siglip2_trt_session(max_batch_size=16)
     assert res_fp16 is not None
 
-    # Toggling FP16 off in Setup must create a separate FP32 session rather than
-    # returning the cached FP16 session.
+    # Toggling FP16 off in Setup must NOT reuse the FP16 session and must fall
+    # back to PyTorch (returning None) to avoid TensorRT 10.16's FP32 dynamic-batch
+    # cross-sample corruption on self-attention + AttentionPoolLatent graphs.
     monkeypatch.setattr(trt_utils, "use_fp16", lambda: False)
     res_fp32 = siglip2_backbone.get_siglip2_trt_session(max_batch_size=16)
-    assert res_fp32 is not None
-    assert res_fp32[0] is not res_fp16[0]
-    assert seen_fp16 == [True, False]
+    assert res_fp32 is None
+    assert seen_fp16 == [True]
     siglip2_backbone.clear_siglip2_trt_sessions()
+
+
+def test_siglip2_onnx_wrapper_matches_timm_and_avoids_5d_transpose(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    onnx = pytest.importorskip("onnx")
+    timm_pool = pytest.importorskip("timm.layers.attention_pool")
+    timm_vit = pytest.importorskip("timm.models.vision_transformer")
+
+    from takeout_rater.scoring.scorers import siglip2_backbone
+
+    torch.manual_seed(0)
+
+    class _MiniTrunk(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.patch_embed = torch.nn.Conv2d(3, 32, kernel_size=4, stride=4)
+            self.pos_embed = torch.nn.Parameter(torch.randn(1, 16, 32) * 0.02)
+            self.patch_drop = torch.nn.Identity()
+            self.norm_pre = torch.nn.Identity()
+            self.blocks = torch.nn.ModuleList(
+                [timm_vit.Block(dim=32, num_heads=4, mlp_ratio=2.0, qkv_bias=True)]
+            )
+            self.norm = torch.nn.LayerNorm(32)
+            self.attn_pool = timm_pool.AttentionPoolLatent(
+                in_features=32, num_heads=4, mlp_ratio=2.0, feat_size=None
+            )
+            self.fc_norm = torch.nn.Identity()
+            self.head = torch.nn.Identity()
+
+        def _pos_embed(self, x: Any) -> Any:
+            return x.flatten(2).transpose(1, 2) + self.pos_embed
+
+        def forward(self, x: Any) -> Any:
+            x = self._pos_embed(self.patch_embed(x))
+            x = self.norm_pre(self.patch_drop(x))
+            for blk in self.blocks:
+                x = blk(x)
+            x = self.attn_pool(self.norm(x))
+            return self.head(self.fc_norm(x))
+
+    class _MiniVisual(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.trunk = _MiniTrunk()
+            self.head = torch.nn.Sequential()
+
+        def forward(self, x: Any) -> Any:
+            return self.head(self.trunk(x))
+
+    class _MiniModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.visual = _MiniVisual()
+
+        def encode_image(self, x: Any) -> Any:
+            return self.visual(x)
+
+    mini = _MiniModel().eval()
+    wrapper = siglip2_backbone._build_siglip2_onnx_wrapper(mini).eval()
+
+    x = torch.randn(4, 3, 16, 16)
+    with torch.no_grad():
+        ref = mini.encode_image(x)
+        ref = ref / ref.norm(dim=-1, keepdim=True)
+        got = wrapper(x)
+    assert torch.allclose(got, ref, atol=1e-5)
+
+    onnx_path = tmp_path / "mini_siglip2.onnx"
+    trt_utils.export_onnx_cached(
+        wrapper,
+        torch.zeros(1, 3, 16, 16),
+        onnx_path,
+        input_name="image",
+        output_name="embedding",
+    )
+    model_proto = onnx.load(str(onnx_path))
+    # Regression guard: no 5D Transpose (e.g. perm=[2,0,3,1,4]) which TensorRT
+    # 10.x miscompiles on dynamic batch profiles.
+    for node in model_proto.graph.node:
+        if node.op_type == "Transpose":
+            perm = next((list(a.ints) for a in node.attribute if a.name == "perm"), [])
+            assert len(perm) <= 4, f"Unexpected {len(perm)}D Transpose {node.name}: perm={perm}"
