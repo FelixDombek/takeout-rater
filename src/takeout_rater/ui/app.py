@@ -258,14 +258,19 @@ def create_app(
         target = f"/assets?{urlencode(params)}" if params else "/assets"
         return RedirectResponse(url=target, status_code=307)
 
-    @app.get("/clip", response_class=HTMLResponse)
-    def clip_page(request: Request) -> HTMLResponse:
+    @app.get("/semantics", response_class=HTMLResponse)
+    def semantics_page(request: Request) -> HTMLResponse:
         if request.app.state.db_conn is None:
             from fastapi.responses import RedirectResponse as _RR
 
             return _RR(url="/setup")  # type: ignore[return-value]
         templates = request.app.state.templates
         return templates.TemplateResponse("clip.html", {"request": request})
+
+    @app.get("/clip")
+    def clip_page_redirect() -> RedirectResponse:
+        """Legacy redirect: the CLIP page was renamed to /semantics."""
+        return RedirectResponse(url="/semantics", status_code=307)
 
     @app.exception_handler(StarletteHTTPException)
     async def _http_exception_handler(

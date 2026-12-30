@@ -1367,6 +1367,28 @@ def test_album_detail_page2_returns_200(client_with_albums: TestClient) -> None:
     assert resp.status_code == 200
 
 
+def test_album_detail_infinite_scroll_partial(
+    client_with_albums: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("takeout_rater.api.albums._PAGE_SIZE", 1)
+    full = client_with_albums.get("/albums/1")
+    assert full.status_code == 200
+    assert 'id="infinite-sentinel"' in full.text
+    assert 'class="pagination"' not in full.text
+    assert full.text.count("data-lb-id=") == 1
+
+    p2 = client_with_albums.get("/albums/1?page=2&partial=1")
+    assert p2.status_code == 200
+    assert "<html" not in p2.text
+    assert 'data-has-more="0"' in p2.text
+    assert p2.text.count("data-lb-id=") == 1
+
+    p3 = client_with_albums.get("/albums/1?page=3&partial=1")
+    assert p3.status_code == 200
+    assert 'data-has-more="0"' in p3.text
+    assert p3.text.count("data-lb-id=") == 0
+
+
 # ── GET /api/assets/{id}/similar ─────────────────────────────────────────────
 
 

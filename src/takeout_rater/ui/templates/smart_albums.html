@@ -41,7 +41,9 @@
     font-size: 0.7rem; font-weight: 600; background: rgba(26,26,46,.78); color: #fff; }
 
   .param-row { display: grid; grid-template-columns: 1fr 70px; align-items: center; gap: 0.4rem; margin-bottom: 0.35rem; font-size: 0.78rem; color: #333; }
-  .param-row input { width: 100%; padding: 0.15rem 0.3rem; font-size: 0.8rem; border: 1px solid #ccc; border-radius: 3px; }
+  .param-row--select { grid-template-columns: 1fr; gap: 0.2rem; margin-bottom: 0.5rem; }
+  .param-row input,
+  .param-row select { width: 100%; padding: 0.2rem 0.35rem; font-size: 0.8rem; border: 1px solid #ccc; border-radius: 4px; background: #fff; }
 
   .empty-state { text-align: center; padding: 4rem 2rem; color: #666; }
   .empty-state h2 { font-size: 1.3rem; margin-bottom: 0.75rem; color: #333; }
@@ -53,11 +55,29 @@
 <aside class="app-sidebar">
   <div class="sidebar-section-title">Suggest albums</div>
   <p class="sidebar-note" style="margin-bottom:0.6rem">
-    Photos that look alike (by their CLIP embedding) are grouped, and each group
-    is named after the words from the CLIP vocabulary and your own
-    <a href="/clip">CLIP tags</a> that describe it best.
+    Photos that look alike (by their SigLIP 2 or CLIP embedding) are grouped, and each group
+    is named after the vocabulary words and your own
+    <a href="/semantics">custom tags</a> that describe it best.
   </p>
   <form id="suggest-form" onsubmit="runSuggest(event)">
+    <label class="param-row param-row--select">Embeddings
+      <select name="embedding_model" id="sa-embedding-model">
+        <option value="siglip2"{% if stats.n_siglip2_embedded > 0 %} selected{% else %} disabled{% endif %}>
+          ✨ SigLIP 2 ({{ "{:,}".format(stats.n_siglip2_embedded) }} photos)
+        </option>
+        <option value="clip"{% if stats.n_siglip2_embedded == 0 %} selected{% endif %}{% if stats.n_clip_embedded == 0 %} disabled{% endif %}>
+          🫟 CLIP ({{ "{:,}".format(stats.n_clip_embedded) }} photos)
+        </option>
+      </select>
+    </label>
+    <label class="param-row param-row--select">Naming vocabulary
+      <select name="vocab" id="sa-vocab">
+        <option value="small" selected>Small (~350 built-in)</option>
+        <option value="ram">RAM (~4,500 tags)</option>
+        <option value="openimages">OpenImages V7 (~9,600 classes)</option>
+        <option value="harvested">Library-harvested (captions &amp; prompts)</option>
+      </select>
+    </label>
     <label class="param-row">Number of groups to look for
       <input type="number" name="n_albums" min="2" max="300" value="{{ defaults.n_albums }}"></label>
     <label class="param-row">Min. photos per album
@@ -65,7 +85,7 @@
     <label class="param-row">Words per name
       <input type="number" name="terms_per_name" min="1" max="3" value="{{ defaults.terms_per_name }}"></label>
     <button type="submit" class="btn btn-primary sidebar-apply" id="suggest-btn"
-            {% if not stats.n_embedded %}disabled title="Compute CLIP embeddings first"{% endif %}>
+            {% if not stats.n_embedded %}disabled title="Compute SigLIP 2 or CLIP embeddings first"{% endif %}>
       {{ "Re-suggest" if stats.suggested_at else "Suggest" }} albums
     </button>
     <button type="button" class="btn sidebar-apply" id="cancel-btn" style="display:none"
@@ -137,8 +157,8 @@
 {% if not kept and not suggested %}
 <div class="empty-state">
   {% if not stats.n_embedded %}
-  <h2>No CLIP embeddings yet</h2>
-  <p>Smart albums are built from CLIP embeddings. Run <b>Embed</b> on the
+  <h2>No embeddings yet</h2>
+  <p>Smart albums are built from SigLIP 2 or CLIP embeddings. Run <b>Rescan</b> or <b>Embed</b> on the
      <a href="/jobs">Jobs</a> page first, then come back here.</p>
   {% elif stats.suggested_at %}
   <h2>No suggestions left</h2>
@@ -162,7 +182,15 @@ const cancelBtn = document.getElementById('cancel-btn');
 try {
   const saved = JSON.parse(localStorage.getItem(PARAMS_KEY) || '{}');
   for (const el of form.elements) {
-    if (el.name && saved[el.name] !== undefined) el.value = saved[el.name];
+    if (!el.name || saved[el.name] === undefined) continue;
+    if (el.tagName === 'SELECT') {
+      const match = Array.prototype.find.call(el.options, function (o) {
+        return o.value === String(saved[el.name]) && !o.disabled;
+      });
+      if (match) el.value = match.value;
+    } else {
+      el.value = saved[el.name];
+    }
   }
 } catch (e) { /* storage unavailable: keep defaults */ }
 
@@ -206,11 +234,13 @@ function runSuggest(ev) {
   if (ev) ev.preventDefault();
   const body = {};
   for (const el of form.elements) {
-    if (el.name && el.value !== '') body[el.name] = Number(el.value);
+    if (!el.name || el.value === '') continue;
+    body[el.name] = el.type === 'number' ? Number(el.value) : el.value;
   }
   try { localStorage.setItem(PARAMS_KEY, JSON.stringify(body)); } catch (e) { /* ignore */ }
   setRunning(true);
-  setStatus('info', 'Starting… (the first run loads the CLIP model)');
+  const modelLbl = body.embedding_model === 'siglip2' ? 'SigLIP 2' : 'CLIP';
+  setStatus('info', 'Starting… (the first run loads the ' + modelLbl + ' model)');
   fetch('/api/jobs/smart_albums/start', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},

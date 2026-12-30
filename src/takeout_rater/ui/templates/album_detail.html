@@ -76,22 +76,8 @@
     margin-right: 2px;
   }
 
-  /* ── Pagination ─────────────────────────────────────────────────────────── */
-  .pagination {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 0.5rem;
-    margin-top: 1.5rem;
-    flex-wrap: wrap;
-  }
-  .pagination .btn { min-width: 2.2rem; text-align: center; }
-  .pagination .btn.active {
-    background: #1a5cdb;
-    color: #fff;
-    border-color: #1a5cdb;
-  }
-  .pagination-info { font-size: 0.82rem; color: #666; }
+  /* ── Infinite scroll sentinel ──────────────────────────────────────────── */
+  .infinite-sentinel { text-align: center; padding: 1.25rem 0; font-size: 0.84rem; color: #666; }
 
   /* ── Empty state ────────────────────────────────────────────────────────── */
   .empty-state { text-align: center; padding: 4rem 2rem; color: #666; }
@@ -110,52 +96,12 @@
 
 {% if assets %}
 <div class="photo-grid" id="photo-grid">
-  {% for asset in assets %}
-  <div class="card"
-       data-lb-id="{{ asset.id }}"
-       data-lb-src="/image/{{ asset.id }}"
-       data-lb-title="{{ asset.title or asset.filename }}">
-    <a href="/assets/{{ asset.id }}" aria-label="{{ asset.title or asset.filename }}">
-      <img
-        class="card-thumb"
-        src="/thumbs/{{ asset.id }}"
-        alt="{{ asset.title or asset.filename }}"
-        loading="lazy"
-        onerror="this.style.display='none';this.nextElementSibling.style.display='flex'"
-      >
-      <div class="card-thumb-placeholder" style="display:none">🖼</div>
-      <div class="card-body">
-        {% if asset.favorited %}<span class="fav-badge">⭐</span>{% endif %}
-        {{ asset.filename }}
-      </div>
-    </a>
-  </div>
-  {% endfor %}
+  {% include "album_detail_partial.html" %}
 </div>
 
-{% if total_pages > 1 %}
-<div class="pagination">
-  {% if page > 1 %}
-  <a class="btn" href="/albums/{{ album.id }}?page={{ page - 1 }}">‹ Prev</a>
-  {% endif %}
-
-  {% for p in range(1, total_pages + 1) %}
-  {% if p == page %}
-  <span class="btn active">{{ p }}</span>
-  {% elif p == 1 or p == total_pages or (p >= page - 2 and p <= page + 2) %}
-  <a class="btn" href="/albums/{{ album.id }}?page={{ p }}">{{ p }}</a>
-  {% elif p == page - 3 or p == page + 3 %}
-  <span class="pagination-info">…</span>
-  {% endif %}
-  {% endfor %}
-
-  {% if page < total_pages %}
-  <a class="btn" href="/albums/{{ album.id }}?page={{ page + 1 }}">Next ›</a>
-  {% endif %}
-
-  <span class="pagination-info">Page {{ page }} of {{ total_pages }}</span>
+<div id="infinite-sentinel" class="infinite-sentinel"{% if not has_more %} style="display:none"{% endif %}>
+  Loading more photos…
 </div>
-{% endif %}
 
 {% else %}
 <div class="empty-state">
@@ -167,9 +113,15 @@
 {% include "_lightbox.html" %}
 
 <script src="{{ static_url('lightbox.js') }}"></script>
+<script src="{{ static_url('infinite-grid.js') }}"></script>
 <script>
-SharedLightbox.init({
+InfiniteGrid.init({
   gridEl: document.getElementById('photo-grid'),
+  sentinelEl: document.getElementById('infinite-sentinel'),
+  buildUrl: function (p) { return '/albums/{{ album.id }}?page=' + p + '&partial=1'; },
+  nextPage: {{ page + 1 }},
+  hasMore: {{ 'true' if has_more else 'false' }},
+  total: {{ total }},
   cardSelector: '.card[data-lb-id]',
 });
 </script>

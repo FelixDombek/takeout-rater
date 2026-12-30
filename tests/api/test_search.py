@@ -390,8 +390,8 @@ class TestClipEmbeddingsMigration:
 
 class TestJobsPageEmbedCard:
     def test_clip_page_mentions_automatic_embeddings(self, client_with_db: TestClient) -> None:
-        """CLIP page should mention that embeddings are computed automatically."""
-        resp = client_with_db.get("/clip")
+        """Semantics page should mention that embeddings are computed automatically."""
+        resp = client_with_db.get("/semantics")
         assert resp.status_code == 200
         assert b"automatically" in resp.content.lower()
         # Embed button should NOT be present anymore
@@ -403,16 +403,21 @@ class TestJobsPageEmbedCard:
         assert b"btn-embed" not in resp.content
 
     def test_nav_bar_unifies_search_into_assets(self, client_with_db: TestClient) -> None:
-        resp = client_with_db.get("/clip")
+        resp = client_with_db.get("/semantics")
         assert resp.status_code == 200
         assert b'href="/assets"' in resp.content
         assert b'href="/search"' not in resp.content
 
-    def test_nav_bar_contains_clip_link(self, client_with_db: TestClient) -> None:
+    def test_nav_bar_contains_semantics_link(self, client_with_db: TestClient) -> None:
         resp = client_with_db.get("/jobs")
         assert resp.status_code == 200
-        assert b"/clip" in resp.content
+        assert b'href="/semantics"' in resp.content
         assert b"Semantics" in resp.content
+
+    def test_legacy_clip_url_redirects_to_semantics(self, client_with_db: TestClient) -> None:
+        resp = client_with_db.get("/clip", follow_redirects=False)
+        assert resp.status_code == 307
+        assert resp.headers["location"] == "/semantics"
 
 
 # ---------------------------------------------------------------------------
@@ -462,13 +467,13 @@ class TestClipUserTagsApi:
         assert "misty morning" in tags
 
     def test_clip_page_loads(self, client_with_db: TestClient) -> None:
-        resp = client_with_db.get("/clip")
+        resp = client_with_db.get("/semantics")
         assert resp.status_code == 200
         assert b"CLIP" in resp.content
         assert b"Custom Tag Terms" in resp.content
 
     def test_clip_page_has_clustering_controls(self, client_with_db: TestClient) -> None:
-        resp = client_with_db.get("/clip")
+        resp = client_with_db.get("/semantics")
         assert resp.status_code == 200
         assert b'id="viz-method"' in resp.content
         assert b'value="kmeans"' in resp.content
@@ -477,5 +482,5 @@ class TestClipUserTagsApi:
         assert b"max_clusters" in resp.content
 
     def test_clip_page_redirects_without_db(self, client_no_db: TestClient) -> None:
-        resp = client_no_db.get("/clip")
+        resp = client_no_db.get("/semantics")
         assert resp.status_code in (302, 307)

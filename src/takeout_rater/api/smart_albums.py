@@ -20,6 +20,7 @@ The suggestion job itself is started via ``POST /api/jobs/smart_albums/start``
 from __future__ import annotations
 
 import sqlite3
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -40,6 +41,8 @@ class SmartAlbumsBody(BaseModel):
     n_albums: int = Field(default=DEFAULT_PARAMS.n_albums, ge=2, le=300)
     min_photos: int = Field(default=DEFAULT_PARAMS.min_photos, ge=1, le=10000)
     terms_per_name: int = Field(default=DEFAULT_PARAMS.terms_per_name, ge=1, le=3)
+    embedding_model: Literal["auto", "siglip2", "clip"] = "auto"
+    vocab: Literal["small", "ram", "openimages", "harvested"] = "small"
 
 
 @router.get("/smart-albums", response_class=HTMLResponse)
@@ -68,20 +71,39 @@ def smart_album_detail(
     request: Request,
     page: int = 1,
     sort: str = "typical",
+    partial: str = "0",
     conn: sqlite3.Connection = Depends(_get_conn),  # noqa: B008
 ) -> HTMLResponse:
-    """Render one smart album: header, matched terms and a paginated photo grid."""
+    """Render one smart album: header, matched terms and an infinite-scroll photo grid."""
     album = sq.get_smart_album(conn, album_id)
     if album is None:
         raise HTTPException(status_code=404, detail=f"Smart album {album_id} not found")
     sort = "date" if sort == "date" else "typical"
     total = album["n_assets"]
     total_pages = max(1, (total + _PAGE_SIZE - 1) // _PAGE_SIZE)
-    page = min(max(1, page), total_pages)
+    page = max(1, page)
+    templates = request.app.state.templates
+    if partial == "1":
+        assets = (
+            sq.get_smart_album_assets(
+                conn, album_id, sort=sort, limit=_PAGE_SIZE, offset=(page - 1) * _PAGE_SIZE
+            )
+            if page <= total_pages
+            else []
+        )
+        return templates.TemplateResponse(
+            "smart_album_detail_partial.html",
+            {
+                "request": request,
+                "album": album,
+                "assets": assets,
+                "has_more": page < total_pages,
+            },
+        )
+    page = min(page, total_pages)
     assets = sq.get_smart_album_assets(
         conn, album_id, sort=sort, limit=_PAGE_SIZE, offset=(page - 1) * _PAGE_SIZE
     )
-    templates = request.app.state.templates
     return templates.TemplateResponse(
         "smart_album_detail.html",
         {
@@ -90,6 +112,7 @@ def smart_album_detail(
             "assets": assets,
             "page": page,
             "total_pages": total_pages,
+            "has_more": page < total_pages,
             "total": total,
             "sort": sort,
         },

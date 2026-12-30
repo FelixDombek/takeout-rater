@@ -46,6 +46,10 @@ class SuggestParams:
     """Clusters with fewer photos are not suggested."""
     terms_per_name: int = 2
     """How many vocabulary terms make up an album name."""
+    embedding_model: str = "auto"
+    """Embedding backbone: ``"auto"``, ``"siglip2"``, or ``"clip"``."""
+    vocab: str = "small"
+    """Naming vocabulary: ``"small"``, ``"ram"``, ``"openimages"``, or ``"harvested"``."""
 
 
 DEFAULT_PARAMS = SuggestParams()
@@ -127,6 +131,7 @@ def rank_terms(
     *,
     max_terms: int = 3,
     lead_terms: set[str] | frozenset[str] | None = None,
+    duplicate_term_sim: float = _DUPLICATE_TERM_SIM,
 ) -> list[list[tuple[str, float]]]:
     """Pick the most distinctive vocabulary terms for each centroid.
 
@@ -137,6 +142,8 @@ def rank_terms(
         lead_terms: When given, the first term is taken from this set if a
             candidate in it is nearly as distinctive as the best term (subjects
             such as "beach" make better album names than styles such as "moody").
+        duplicate_term_sim: Text–text cosine above which a second term is
+            skipped as a near-synonym of an already-chosen term.
 
     Returns:
         For every centroid, up to *max_terms* ``(term, lift)`` pairs, best
@@ -147,7 +154,6 @@ def rank_terms(
         return [[] for _ in range(len(centroids))]
     sims = centroids @ vocab.T  # (k, V)
     lift = sims - sims.mean(axis=0, keepdims=True)
-    text_sims = vocab @ vocab.T
     n_cand = min(_CANDIDATES, len(terms))
     out: list[list[tuple[str, float]]] = []
     for row in range(len(centroids)):
@@ -164,7 +170,8 @@ def rank_terms(
                 ordered.insert(0, lead)
         chosen: list[int] = []
         for idx in ordered:
-            if any(text_sims[idx, c] >= _DUPLICATE_TERM_SIM for c in chosen):
+            # Pairwise dot product only against already-chosen terms (avoids V×V matrix on large vocabs).
+            if any(float(vocab[idx] @ vocab[c]) >= duplicate_term_sim for c in chosen):
                 continue
             chosen.append(int(idx))
             if len(chosen) == max_terms:
@@ -208,17 +215,19 @@ def suggest_albums(
     params: SuggestParams = DEFAULT_PARAMS,
     *,
     lead_terms: set[str] | frozenset[str] | None = None,
+    duplicate_term_sim: float = _DUPLICATE_TERM_SIM,
 ) -> list[Suggestion]:
     """Cluster *embeddings* and return named album suggestions, biggest first.
 
     Args:
         asset_ids: Asset id per embedding row.
-        embeddings: ``(n, d)`` CLIP image embeddings (normalised here).
-        vocab: ``(V, d)`` CLIP text embeddings of *terms* (normalised here).
+        embeddings: ``(n, d)`` image embeddings (normalised here).
+        vocab: ``(V, d)`` text embeddings of *terms* (normalised here).
         terms: Vocabulary terms.
         params: Run settings.
         lead_terms: Terms preferred as the first word of a name (see
             :func:`rank_terms`).
+        duplicate_term_sim: Near-synonym threshold passed to :func:`rank_terms`.
     """
     if len(asset_ids) == 0:
         return []
@@ -232,6 +241,7 @@ def suggest_albums(
         terms,
         max_terms=max(3, params.terms_per_name + 1),
         lead_terms=lead_terms,
+        duplicate_term_sim=duplicate_term_sim,
     )
 
     ids = np.asarray(asset_ids)

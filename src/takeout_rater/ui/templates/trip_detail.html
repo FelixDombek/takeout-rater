@@ -35,10 +35,7 @@
   .card-body { padding: 0.3rem 0.45rem; font-size: 0.72rem; color: #555; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: none; }
   .card.is-cover { box-shadow: 0 0 0 2px #f0a500; }
 
-  .pagination { display: flex; align-items: center; justify-content: center; gap: 0.5rem; margin-top: 1.5rem; flex-wrap: wrap; }
-  .pagination .btn { min-width: 2.2rem; text-align: center; }
-  .pagination .btn.active { background: #1a5cdb; color: #fff; border-color: #1a5cdb; }
-  .pagination-info { font-size: 0.82rem; color: #666; }
+  .infinite-sentinel { text-align: center; padding: 1.25rem 0; font-size: 0.84rem; color: #666; }
 
   .view-bar { display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; margin: 1.25rem 0 0.5rem; }
   .view-bar .section-title { margin: 0; }
@@ -207,38 +204,35 @@
 </div>
 {% else %}
 <div class="photo-grid" id="photo-grid">
-  {% for asset in assets %}
-  {{ photo_card(asset) }}
-  {% endfor %}
+  {% include "trip_detail_partial.html" %}
 </div>
 
-{% if total_pages > 1 %}
-<div class="pagination">
-  {% if page > 1 %}<a class="btn" href="/trips/{{ ev.id }}?view=grid&page={{ page - 1 }}">‹ Prev</a>{% endif %}
-  {% for p in range(1, total_pages + 1) %}
-  {% if p == page %}
-  <span class="btn active">{{ p }}</span>
-  {% elif p == 1 or p == total_pages or (p >= page - 2 and p <= page + 2) %}
-  <a class="btn" href="/trips/{{ ev.id }}?view=grid&page={{ p }}">{{ p }}</a>
-  {% elif p == page - 3 or p == page + 3 %}
-  <span class="pagination-info">…</span>
-  {% endif %}
-  {% endfor %}
-  {% if page < total_pages %}<a class="btn" href="/trips/{{ ev.id }}?view=grid&page={{ page + 1 }}">Next ›</a>{% endif %}
-  <span class="pagination-info">Page {{ page }} of {{ total_pages }}</span>
+<div id="infinite-sentinel" class="infinite-sentinel"{% if not has_more %} style="display:none"{% endif %}>
+  Loading more photos…
 </div>
-{% endif %}
-
 {% endif %}
 
 {% include "_lightbox.html" %}
 
 <script src="{{ static_url('lightbox.js') }}"></script>
+<script src="{{ static_url('infinite-grid.js') }}"></script>
 <script>
+{% if view == 'story' %}
 SharedLightbox.init({
   gridEl: document.getElementById('photo-grid'),
   cardSelector: '.card[data-lb-id]',
 });
+{% else %}
+InfiniteGrid.init({
+  gridEl: document.getElementById('photo-grid'),
+  sentinelEl: document.getElementById('infinite-sentinel'),
+  buildUrl: function (p) { return '/trips/{{ ev.id }}?view=grid&page=' + p + '&partial=1'; },
+  nextPage: {{ page + 1 }},
+  hasMore: {{ 'true' if has_more else 'false' }},
+  total: {{ total }},
+  cardSelector: '.card[data-lb-id]',
+});
+{% endif %}
 
 (function () {
   const eventId = {{ ev.id }};

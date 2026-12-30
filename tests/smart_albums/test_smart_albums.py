@@ -302,3 +302,168 @@ def test_smart_albums_page_flow(client: tuple[TestClient, sqlite3.Connection]) -
     assert c.get(f"/smart-albums/{dog['id']}").status_code == 404
     assert c.delete(f"/api/smart-albums/{dog['id']}").status_code == 404
     assert c.post("/api/smart-albums/9999/keep", json={"kept": True}).status_code == 404
+
+
+def test_smart_albums_siglip2_and_vocab_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Smart albums can cluster 1152-D SigLIP 2 embeddings and name with harvested/RAM vocabs."""
+    from takeout_rater import config
+    from takeout_rater.db.connection import open_library_db
+    from takeout_rater.db.queries import bulk_upsert_image_embeddings, upsert_asset_captions
+    from takeout_rater.embeddings.search_backbones import SIGLIP2_MODEL_KEY
+
+    monkeypatch.setattr(config, "_CONFIG_FILE", tmp_path / "config.json")
+
+    s2_dim = 1152
+    rng = np.random.default_rng(7)
+    s2_topics = {
+        "knight": rng.normal(size=s2_dim),
+        "castle": rng.normal(size=s2_dim),
+    }
+    s2_common = rng.normal(size=s2_dim)
+
+    conn = open_library_db(tmp_path)
+    for topic, count in (("knight", 12), ("castle", 10)):
+        for idx in range(count):
+            aid = upsert_asset(
+                conn,
+                {
+                    "relpath": f"AI/{topic}_{idx}.png",
+                    "filename": f"{topic}_{idx}.png",
+                    "ext": ".png",
+                    "mime": "image/png",
+                    "taken_at": 1_710_000_000 + idx * 60,
+                    "indexed_at": int(time.time()),
+                },
+            )
+            vec = _unit(s2_topics[topic] + 2.5 * s2_common + 0.25 * rng.normal(size=s2_dim))
+            bulk_upsert_image_embeddings(
+                conn, SIGLIP2_MODEL_KEY, [(aid, vec.astype(np.float32).tobytes())]
+            )
+            if topic == "knight":
+                upsert_asset_captions(
+                    conn,
+                    [
+                        (
+                            aid,
+                            "A knight in silver plate armor standing in a garden.",
+                            "<CAPTION>",
+                            "florence",
+                        )
+                    ],
+                )
+            else:
+                upsert_asset_captions(
+                    conn,
+                    [(aid, "An ancient stone castle on a rocky hill.", "<CAPTION>", "florence")],
+                )
+    conn.commit()
+
+    def _s2_encoder(terms: list[str]) -> np.ndarray:
+        r2 = np.random.default_rng(8)
+        vecs = []
+        for t in terms:
+            low = t.lower()
+            if "knight" in low or "armor" in low:
+                v = s2_topics["knight"] + s2_common
+            elif "castle" in low:
+                v = s2_topics["castle"] + s2_common
+            else:
+                v = r2.normal(size=s2_dim)
+            vecs.append(_unit(v))
+        return np.vstack(vecs).astype(np.float32)
+
+    # Stats expose both CLIP and SigLIP 2 embedding counts
+    stats = sq.smart_album_stats(conn)
+    assert stats["n_siglip2_embedded"] == 22
+    assert stats["n_clip_embedded"] == 0
+    assert stats["n_embedded"] == 22
+
+    # Missing explicit CLIP embeddings raises clear CLIP message
+    with pytest.raises(ValueError, match="No CLIP embeddings"):
+        run_suggestions(
+            conn,
+            SuggestParams(n_albums=2, min_photos=5, embedding_model="clip"),
+            encode_texts=_s2_encoder,
+        )
+
+    # Auto mode picks SigLIP 2 and harvested vocab names albums from captions
+    summary = run_suggestions(
+        conn,
+        SuggestParams(
+            n_albums=2,
+            min_photos=5,
+            terms_per_name=1,
+            embedding_model="auto",
+            vocab="harvested",
+        ),
+        encode_texts=_s2_encoder,
+    )
+    assert summary["embedding_model"] == "siglip2"
+    assert summary["vocab"] == "harvested"
+    assert summary["n_albums"] == 2
+    album_names = {a["name"].lower() for a in sq.list_smart_albums(conn)}
+    assert any("knight" in n or "armor" in n for n in album_names)
+    assert any("castle" in n for n in album_names)
+
+    # UI renders SigLIP 2 + naming vocabulary selectors and runs via API
+    app = create_app(tmp_path, conn, db_root=tmp_path)
+    app.state.smart_albums_text_encoder = _s2_encoder
+    c = TestClient(app, follow_redirects=True)
+    page = c.get("/smart-albums")
+    assert page.status_code == 200
+    assert 'id="sa-embedding-model"' in page.text
+    assert 'id="sa-vocab"' in page.text
+    assert "SigLIP 2 (22 photos)" in page.text
+    assert 'value="ram"' in page.text
+    assert 'value="openimages"' in page.text
+    assert 'value="harvested"' in page.text
+
+    status = _suggest(
+        c,
+        {
+            "n_albums": 2,
+            "min_photos": 5,
+            "terms_per_name": 1,
+            "embedding_model": "siglip2",
+            "vocab": "harvested",
+        },
+    )
+    assert status["error"] is None, status
+    assert status["diagnostics"]["embedding_model"] == "siglip2"
+    assert status["diagnostics"]["vocab"] == "harvested"
+    conn.close()
+
+
+def test_smart_album_detail_infinite_scroll_partial(
+    client: tuple[TestClient, sqlite3.Connection], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Smart album detail uses infinite scroll via partial=1 instead of page links."""
+    c, _ = client
+    monkeypatch.setattr("takeout_rater.api.smart_albums._PAGE_SIZE", 15)
+    _suggest(c)
+    beach = c.get("/api/smart-albums").json()["items"][0]
+    aid = beach["id"]
+
+    full = c.get(f"/smart-albums/{aid}")
+    assert full.status_code == 200
+    assert 'id="infinite-sentinel"' in full.text
+    assert 'class="pagination"' not in full.text
+    assert full.text.count("data-lb-id=") == 15
+
+    p2 = c.get(f"/smart-albums/{aid}?page=2&partial=1")
+    assert p2.status_code == 200
+    assert "<html" not in p2.text
+    assert 'data-has-more="1"' in p2.text
+    assert p2.text.count("data-lb-id=") == 15
+
+    p3 = c.get(f"/smart-albums/{aid}?page=3&partial=1")
+    assert p3.status_code == 200
+    assert 'data-has-more="0"' in p3.text
+    assert p3.text.count("data-lb-id=") == 10
+
+    p4 = c.get(f"/smart-albums/{aid}?page=4&partial=1")
+    assert p4.status_code == 200
+    assert 'data-has-more="0"' in p4.text
+    assert p4.text.count("data-lb-id=") == 0

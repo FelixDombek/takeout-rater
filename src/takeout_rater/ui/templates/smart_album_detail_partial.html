@@ -1,0 +1,17 @@
+<div data-partial-meta data-has-more="{{ '1' if has_more else '0' }}" style="display:none"></div>
+{% for asset in assets %}
+<div class="card{% if asset.id == album.cover_asset_id %} is-cover{% endif %}"
+     data-lb-id="{{ asset.id }}"
+     data-lb-src="/image/{{ asset.id }}"
+     data-lb-title="{{ asset.title or asset.filename }}">
+  <a href="/assets/{{ asset.id }}" aria-label="{{ asset.title or asset.filename }}">
+    <img class="card-thumb" src="/thumbs/{{ asset.id }}" alt="{{ asset.title or asset.filename }}" loading="lazy"
+         onerror="this.style.display='none';this.nextElementSibling.style.display='flex'">
+    <div class="card-thumb-placeholder" style="display:none">🖼</div>
+    <div class="card-body">
+      <span>{% if asset.favorited %}⭐{% endif %}{{ asset.taken_at | timestamp_fmt }}</span>
+      <span title="Similarity to the album centre">{{ (asset.similarity * 100) | round | int }}%</span>
+    </div>
+  </a>
+</div>
+{% endfor %}

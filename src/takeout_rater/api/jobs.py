@@ -3843,9 +3843,10 @@ def start_smart_albums_job(request: Request, body: SmartAlbumsBody | None = None
             )
             progress.diagnostics = summary
             progress.processed = progress.total
+            model_lbl = "SigLIP 2" if summary.get("embedding_model") == "siglip2" else "CLIP"
             progress.message = (
                 f"Suggested {summary['n_albums']} album(s) from "
-                f"{summary['n_photos']:,} photos in {summary['elapsed_s']} s."
+                f"{summary['n_photos']:,} photos ({model_lbl}) in {summary['elapsed_s']} s."
             )
         except SuggestionCancelled:
             progress.message = "Cancelled — previous suggestions kept."

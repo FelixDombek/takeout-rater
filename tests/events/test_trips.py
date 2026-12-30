@@ -312,6 +312,33 @@ def test_trip_detail_and_rename(client: tuple[TestClient, sqlite3.Connection]) -
     assert c.post("/api/trips/99999/rename", json={"name": "x"}).status_code == 404
 
 
+def test_trip_detail_infinite_scroll_partial(
+    client: tuple[TestClient, sqlite3.Connection], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    c, conn = client
+    monkeypatch.setattr("takeout_rater.api.trips._PAGE_SIZE", 20)
+    _detect(c)
+    trip = eq.list_events(conn, kind="trip")[0]
+    tid = trip["id"]
+
+    full = c.get(f"/trips/{tid}")
+    assert full.status_code == 200
+    assert 'id="infinite-sentinel"' in full.text
+    assert 'class="pagination"' not in full.text
+    assert full.text.count("data-lb-id=") == 20
+
+    p2 = c.get(f"/trips/{tid}?view=grid&page=2&partial=1")
+    assert p2.status_code == 200
+    assert "<html" not in p2.text
+    assert 'data-has-more="1"' in p2.text
+    assert p2.text.count("data-lb-id=") == 20
+
+    p3 = c.get(f"/trips/{tid}?view=grid&page=3&partial=1")
+    assert p3.status_code == 200
+    assert 'data-has-more="0"' in p3.text
+    assert p3.text.count("data-lb-id=") == 10
+
+
 def test_api_list_trips(client: tuple[TestClient, sqlite3.Connection]) -> None:
     c, _ = client
     _detect(c)
