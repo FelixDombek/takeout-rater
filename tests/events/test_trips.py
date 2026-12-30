@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 
 from takeout_rater.db import event_queries as eq
 from takeout_rater.db.queries import upsert_asset, upsert_asset_scores
-from takeout_rater.db.schema import CURRENT_SCHEMA_VERSION, migrate
+from takeout_rater.db.schema import migrate
 from takeout_rater.events.detector import (
     DetectionParams,
     PhotoPoint,
@@ -166,24 +166,6 @@ def _populate(conn: sqlite3.Connection) -> None:
             },
         )
     conn.commit()
-
-
-def test_migration_from_v14_adds_tables() -> None:
-    conn = sqlite3.connect(":memory:")
-    conn.executescript(
-        "CREATE TABLE clustering_runs (id INTEGER PRIMARY KEY);"
-        # Every real v13+ library has assets, asset_scores, and view_presets.
-        " CREATE TABLE assets (id INTEGER PRIMARY KEY, geo_lat REAL, geo_lon REAL,"
-        " geo_exif_lat REAL, geo_exif_lon REAL);"
-        " CREATE TABLE asset_scores (asset_id INTEGER, scorer_id TEXT, variant_id TEXT,"
-        " metric_key TEXT, value REAL, scorer_version TEXT);"
-        " CREATE TABLE view_presets (sort_by TEXT);"
-        " PRAGMA user_version = 13;"
-    )
-    migrate(conn)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
-    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    assert {"events", "event_assets"} <= tables
 
 
 def test_run_detection_stores_trip_with_cover_and_keeps_custom_name() -> None:

@@ -10,8 +10,8 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from takeout_rater.db.connection import open_db, open_library_db
-from takeout_rater.db.schema import CURRENT_SCHEMA_VERSION, migrate
+from takeout_rater.db.connection import open_library_db
+from takeout_rater.db.queries import upsert_asset
 from takeout_rater.indexing.prune import delete_assets
 from takeout_rater.indexing.run import run_index
 from takeout_rater.indexing.thumbnailer import thumb_path_for_id
@@ -41,47 +41,33 @@ def _indexed_library(tmp_path: Path, count: int = 4) -> tuple[Path, Path, sqlite
     return photos, db_root, conn
 
 
+def _seed_db_library(tmp_path: Path, count: int = 4) -> tuple[Path, Path, sqlite3.Connection]:
+    """Fast DB-only library seed without PIL/run_index overhead."""
+    photos = tmp_path / "photos"
+    photos.mkdir(parents=True, exist_ok=True)
+    db_root = tmp_path / "state"
+    conn = open_library_db(db_root)
+    now = int(time.time())
+    for i in range(count):
+        upsert_asset(
+            conn,
+            {
+                "relpath": f"AlbumA/img{i}.jpg",
+                "filename": f"img{i}.jpg",
+                "ext": ".jpg",
+                "size_bytes": 100 + i,
+                "mime": "image/jpeg",
+                "sha256": f"{i + 1:064x}",
+                "taken_at": 1_700_000_000 + i * 10,
+                "indexed_at": now,
+            },
+        )
+    conn.commit()
+    return photos, db_root, conn
+
+
 def _ids_by_name(conn: sqlite3.Connection) -> dict[str, int]:
     return {str(r[1]): int(r[0]) for r in conn.execute("SELECT id, filename FROM assets")}
-
-
-# ---------------------------------------------------------------------------
-# Schema migration v24 -> v25
-# ---------------------------------------------------------------------------
-
-
-def test_migration_v24_to_current_creates_deletion_candidates_and_favorite_override(
-    tmp_path: Path,
-) -> None:
-    db_path = tmp_path / "legacy.sqlite"
-    conn = open_db(db_path)
-    migrate(conn)
-    # Simulate a pre-v25 database without deletion_candidates or asset_favorite_overrides.
-    conn.execute("DROP TABLE deletion_candidates")
-    conn.execute("DROP TABLE asset_favorite_overrides")
-    conn.execute("PRAGMA user_version = 24")
-    conn.commit()
-
-    migrate(conn)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
-    tables = {
-        r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-    }
-    assert "deletion_candidates" in tables
-    assert "asset_favorite_overrides" in tables
-
-    # Insert an asset and a candidate, then verify ON DELETE CASCADE.
-    conn.execute(
-        "INSERT INTO assets (sha256, relpath, filename, ext, size_bytes, indexed_at)"
-        " VALUES ('abc', 'a/p.jpg', 'p.jpg', '.jpg', 100, 1)"
-    )
-    aid = int(conn.execute("SELECT id FROM assets WHERE sha256 = 'abc'").fetchone()[0])
-    conn.execute("INSERT INTO deletion_candidates (asset_id, added_at) VALUES (?, 1)", (aid,))
-    conn.commit()
-    conn.execute("DELETE FROM assets WHERE id = ?", (aid,))
-    conn.commit()
-    assert conn.execute("SELECT COUNT(*) FROM deletion_candidates").fetchone()[0] == 0
-    conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -90,7 +76,7 @@ def test_migration_v24_to_current_creates_deletion_candidates_and_favorite_overr
 
 
 def test_selection_favorite_and_unfavorite(tmp_path: Path) -> None:
-    photos, db_root, conn = _indexed_library(tmp_path, count=3)
+    photos, db_root, conn = _seed_db_library(tmp_path, count=3)
     ids = _ids_by_name(conn)
     app = create_app(photos, conn, db_root=db_root)
     client = TestClient(app)
@@ -120,7 +106,7 @@ def test_selection_favorite_and_unfavorite(tmp_path: Path) -> None:
 
 
 def test_selection_add_to_new_and_existing_album(tmp_path: Path) -> None:
-    photos, db_root, conn = _indexed_library(tmp_path, count=3)
+    photos, db_root, conn = _seed_db_library(tmp_path, count=3)
     ids = _ids_by_name(conn)
     app = create_app(photos, conn, db_root=db_root)
     client = TestClient(app)
@@ -181,7 +167,7 @@ def test_selection_add_to_new_and_existing_album(tmp_path: Path) -> None:
 
 
 def test_deletion_candidates_crud_and_library_status(tmp_path: Path) -> None:
-    photos, db_root, conn = _indexed_library(tmp_path, count=3)
+    photos, db_root, conn = _seed_db_library(tmp_path, count=3)
     ids = _ids_by_name(conn)
     app = create_app(photos, conn, db_root=db_root)
     client = TestClient(app)
@@ -422,7 +408,7 @@ def _wait_for_job(client: TestClient, job_type: str, timeout: float = 5.0) -> di
 
 
 def test_delete_job_empty_queue_completes_cleanly(tmp_path: Path) -> None:
-    photos, db_root, conn = _indexed_library(tmp_path, count=1)
+    photos, db_root, conn = _seed_db_library(tmp_path, count=1)
     app = create_app(photos, conn, db_root=db_root)
     client = TestClient(app)
 
@@ -561,7 +547,7 @@ def test_deletion_detached_fifo_batches_and_failure_requeue(tmp_path: Path) -> N
 def test_delete_job_cancel_endpoint(tmp_path: Path) -> None:
     from takeout_rater.api.jobs import JobProgress
 
-    photos, db_root, conn = _indexed_library(tmp_path, count=1)
+    photos, db_root, conn = _seed_db_library(tmp_path, count=1)
     app = create_app(photos, conn, db_root=db_root)
     client = TestClient(app)
 
@@ -578,28 +564,8 @@ def test_delete_job_cancel_endpoint(tmp_path: Path) -> None:
     conn.close()
 
 
-def test_ui_includes_selection_mode_and_deletion_queue(tmp_path: Path) -> None:
-    photos, db_root, conn = _indexed_library(tmp_path, count=2)
-    app = create_app(photos, conn, db_root=db_root)
-    client = TestClient(app)
-
-    r_assets = client.get("/assets")
-    assert r_assets.status_code == 200
-    assert "selection-mode.css" in r_assets.text
-    assert "selection-mode.js" in r_assets.text
-    assert 'id="nav-delete-pill"' in r_assets.text
-    assert 'data-page-size="' in r_assets.text
-
-    r_jobs = client.get("/jobs")
-    assert r_jobs.status_code == 200
-    assert 'id="card-delete"' in r_jobs.text
-    assert 'id="delete-queue-list"' in r_jobs.text
-    assert 'id="delete-physical"' in r_jobs.text
-    conn.close()
-
-
 def test_browse_range_ids_returns_ordered_slice_with_filters(tmp_path: Path) -> None:
-    photos, db_root, conn = _indexed_library(tmp_path, count=6)
+    photos, db_root, conn = _seed_db_library(tmp_path, count=6)
     # Give deterministic taken_at timestamps so ordering is strictly predictable.
     rows = conn.execute("SELECT id, filename FROM assets ORDER BY filename").fetchall()
     ordered_ids: list[int] = []

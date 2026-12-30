@@ -310,16 +310,18 @@ def test_chapter_titles_from_clip_vocab(
     second = np.mean([emb[a] for a in data["chapters"][1]["asset_ids"]], axis=0)
     vocab = np.vstack([first / np.linalg.norm(first), second / np.linalg.norm(second)])
     monkeypatch.setattr(
-        assets_api, "_get_clip_vocab_matrix", lambda request: (vocab, ["beach", "street"])
+        assets_api,
+        "_get_vocab_matrix",
+        lambda request, model_key, **kw: (vocab, ["beach", "street"]),
     )
     data = c.get(f"/api/trips/{trip_id}/chapters?labels=1").json()
     assert data["chapters"][0]["title"].startswith("Beach")
     assert data["chapters"][1]["title"].startswith("Street")
 
-    def _boom(request):
+    def _boom(request, model_key, **kw):
         raise RuntimeError("no weights")
 
-    monkeypatch.setattr(assets_api, "_get_clip_vocab_matrix", _boom)
+    monkeypatch.setattr(assets_api, "_get_vocab_matrix", _boom)
     data = c.get(f"/api/trips/{trip_id}/chapters?labels=1").json()
     assert data["chapters"][0]["title"] is None
 

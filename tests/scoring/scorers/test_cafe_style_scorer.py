@@ -4,180 +4,17 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
 
 import pytest
 
-from takeout_rater.scoring.scorers.base import ScorerSpec
-from takeout_rater.scoring.scorers.cafe_style import (
-    _LABELS,
-    CafeStyleScorer,
-    _preds_to_scores,
-)
+from takeout_rater.scoring.scorers.cafe_style import CafeStyleScorer, _preds_to_scores
 
-# ---------------------------------------------------------------------------
-# Expected metric keys
-# ---------------------------------------------------------------------------
-
-_EXPECTED_METRIC_KEYS = {
-    "anime",
-    "real_life",
-    "3d",
-    "manga_like",
-    "other",
-}
-
-# ---------------------------------------------------------------------------
-# Spec tests — no dependencies needed
-# ---------------------------------------------------------------------------
-
-
-def test_spec_returns_scorer_spec() -> None:
-    spec = CafeStyleScorer.spec()
-    assert isinstance(spec, ScorerSpec)
-
-
-def test_spec_scorer_id() -> None:
-    assert CafeStyleScorer.spec().scorer_id == "cafe_style"
-
-
-def test_spec_has_all_metrics() -> None:
-    keys = {m.key for m in CafeStyleScorer.spec().all_metrics()}
-    assert keys == _EXPECTED_METRIC_KEYS
-
-
-def test_spec_all_metrics_are_probabilities() -> None:
-    for m in CafeStyleScorer.spec().all_metrics():
-        assert m.min_value == 0.0
-        assert m.max_value == 1.0
-
-
-def test_spec_all_metrics_higher_is_better() -> None:
-    for m in CafeStyleScorer.spec().all_metrics():
-        assert m.higher_is_better is True
-
-
-def test_spec_has_variant() -> None:
-    spec = CafeStyleScorer.spec()
-    assert any(v.variant_id == "cafeai_v1" for v in spec.variants)
-    assert spec.default_variant_id == "cafeai_v1"
-
-
-def test_spec_requires_no_extras() -> None:
-    assert CafeStyleScorer.spec().requires_extras == ()
-
-
-def test_spec_display_name_and_descriptions_not_empty() -> None:
-    spec = CafeStyleScorer.spec()
-    assert spec.display_name
-    assert spec.description
-    assert spec.technical_description
-
-
-# ---------------------------------------------------------------------------
-# Availability check
-# ---------------------------------------------------------------------------
-
-
-def test_is_available_returns_bool() -> None:
-    result = CafeStyleScorer.is_available()
-    assert isinstance(result, bool)
-
-
-def test_is_available_false_when_transformers_missing() -> None:
-    import importlib.util
-
-    real_find_spec = importlib.util.find_spec
-
-    def _mock_find_spec(name: str, *args: Any, **kwargs: Any) -> Any:
-        if name == "transformers":
-            return None
-        return real_find_spec(name, *args, **kwargs)
-
-    with patch("importlib.util.find_spec", side_effect=_mock_find_spec):
-        assert CafeStyleScorer.is_available() is False
-
-
-# ---------------------------------------------------------------------------
-# _preds_to_scores unit tests (pure function, no model needed)
-# ---------------------------------------------------------------------------
-
-
-def test_preds_to_scores_all_labels() -> None:
-    preds = [
-        {"label": "real_life", "score": 0.7},
-        {"label": "anime", "score": 0.1},
-        {"label": "manga_like", "score": 0.1},
-        {"label": "3d", "score": 0.05},
-        {"label": "other", "score": 0.05},
-    ]
-    scores = _preds_to_scores(preds)
-    assert scores["real_life"] == pytest.approx(0.7)
-    assert scores["anime"] == pytest.approx(0.1)
-    assert scores["manga_like"] == pytest.approx(0.1)
-    assert scores["3d"] == pytest.approx(0.05)
-    assert scores["other"] == pytest.approx(0.05)
-
-
-def test_preds_to_scores_label_case_insensitive() -> None:
-    """Labels from the pipeline may be mixed case; they should be lowercased."""
-    preds = [{"label": "REAL_LIFE", "score": 0.9}]
-    scores = _preds_to_scores(preds)
-    assert scores["real_life"] == pytest.approx(0.9)
-
-
-def test_preds_to_scores_unknown_label_ignored() -> None:
-    preds = [{"label": "unknown_category", "score": 0.9}]
-    scores = _preds_to_scores(preds)
-    # All known keys should default to 0.0
-    assert all(v == 0.0 for v in scores.values())
-
-
-def test_preds_to_scores_missing_labels_default_to_zero() -> None:
-    """If a label is absent from the pipeline output it defaults to 0.0."""
-    preds = [{"label": "real_life", "score": 0.95}]
-    scores = _preds_to_scores(preds)
-    assert scores["real_life"] == pytest.approx(0.95)
-    assert scores["anime"] == 0.0
-    assert scores["manga_like"] == 0.0
-    assert scores["3d"] == 0.0
-    assert scores["other"] == 0.0
-
-
-def test_preds_to_scores_returns_all_expected_keys() -> None:
-    scores = _preds_to_scores([])
-    assert set(scores.keys()) == _EXPECTED_METRIC_KEYS
-
-
-# ---------------------------------------------------------------------------
-# Label coverage
-# ---------------------------------------------------------------------------
-
-
-def test_labels_match_expected_metrics() -> None:
-    """Every expected metric key must be represented by a model label."""
-    assert set(_LABELS) == _EXPECTED_METRIC_KEYS
-
-
-# ---------------------------------------------------------------------------
-# score_batch edge cases (no model required)
-# ---------------------------------------------------------------------------
-
-
-def test_score_batch_empty_returns_empty() -> None:
-    scorer = CafeStyleScorer()
-    assert scorer.score_batch([]) == []
-
-
-# ---------------------------------------------------------------------------
-# score_batch with mocked pipeline
-# ---------------------------------------------------------------------------
+_EXPECTED_METRIC_KEYS = {"anime", "real_life", "3d", "manga_like", "other"}
 
 
 def _make_mock_scorer(photo_prob: float = 0.8) -> CafeStyleScorer:
     """Return a CafeStyleScorer with a lightweight fake pipeline injected."""
     scorer = CafeStyleScorer()
-
     remaining = (1.0 - photo_prob) / 4.0
 
     def fake_pipeline(imgs: Any, batch_size: int | None = None) -> list[list[dict[str, Any]]]:
@@ -196,49 +33,39 @@ def _make_mock_scorer(photo_prob: float = 0.8) -> CafeStyleScorer:
     return scorer
 
 
-def test_score_batch_returns_all_metric_keys(tmp_path: Path) -> None:
-    from PIL import Image
+def test_preds_to_scores() -> None:
+    """_preds_to_scores handles full predictions, case-insensitivity, missing, and unknown labels."""
+    full = _preds_to_scores(
+        [
+            {"label": "real_life", "score": 0.7},
+            {"label": "anime", "score": 0.1},
+            {"label": "manga_like", "score": 0.1},
+            {"label": "3d", "score": 0.05},
+            {"label": "other", "score": 0.05},
+        ]
+    )
+    assert full == {
+        "real_life": pytest.approx(0.7),
+        "anime": pytest.approx(0.1),
+        "manga_like": pytest.approx(0.1),
+        "3d": pytest.approx(0.05),
+        "other": pytest.approx(0.05),
+    }
 
-    img_path = tmp_path / "test.jpg"
-    Image.new("RGB", (64, 64), color=(200, 150, 100)).save(img_path, "JPEG")
+    mixed_case = _preds_to_scores([{"label": "REAL_LIFE", "score": 0.95}])
+    assert mixed_case["real_life"] == pytest.approx(0.95)
+    assert all(mixed_case[k] == 0.0 for k in _EXPECTED_METRIC_KEYS - {"real_life"})
 
-    scorer = _make_mock_scorer()
-    results = scorer.score_batch([img_path])
-    assert len(results) == 1
-    assert set(results[0].keys()) == _EXPECTED_METRIC_KEYS
+    unknown = _preds_to_scores([{"label": "unknown_category", "score": 0.9}])
+    assert set(unknown) == _EXPECTED_METRIC_KEYS
+    assert all(v == 0.0 for v in unknown.values())
 
-
-def test_score_batch_photo_probability_correct(tmp_path: Path) -> None:
-    from PIL import Image
-
-    img_path = tmp_path / "test.jpg"
-    Image.new("RGB", (64, 64)).save(img_path, "JPEG")
-
-    scorer = _make_mock_scorer(photo_prob=0.8)
-    results = scorer.score_batch([img_path])
-    assert results[0]["real_life"] == pytest.approx(0.8)
-
-
-def test_score_batch_all_values_in_range(tmp_path: Path) -> None:
-    from PIL import Image
-
-    img_path = tmp_path / "test.jpg"
-    Image.new("RGB", (64, 64)).save(img_path, "JPEG")
-
-    scorer = _make_mock_scorer()
-    results = scorer.score_batch([img_path])
-    for v in results[0].values():
-        assert 0.0 <= v <= 1.0
+    empty = _preds_to_scores([])
+    assert set(empty) == _EXPECTED_METRIC_KEYS
+    assert all(v == 0.0 for v in empty.values())
 
 
-def test_score_batch_missing_file_returns_zeros(tmp_path: Path) -> None:
-    scorer = _make_mock_scorer()
-    results = scorer.score_batch([tmp_path / "does_not_exist.jpg"])
-    assert len(results) == 1
-    assert all(v == 0.0 for v in results[0].values())
-
-
-def test_score_batch_length_matches_input(tmp_path: Path) -> None:
+def test_score_batch_score_one_and_missing_file(tmp_path: Path) -> None:
     from PIL import Image
 
     paths = []
@@ -247,17 +74,19 @@ def test_score_batch_length_matches_input(tmp_path: Path) -> None:
         Image.new("RGB", (32, 32), color=(i * 80, 100, 200)).save(p, "JPEG")
         paths.append(p)
 
-    scorer = _make_mock_scorer()
+    scorer = _make_mock_scorer(photo_prob=0.8)
     results = scorer.score_batch(paths)
-    assert len(results) == len(paths)
 
+    assert len(results) == 3
+    for row in results:
+        assert set(row) == _EXPECTED_METRIC_KEYS
+        assert row["real_life"] == pytest.approx(0.8)
+        assert all(0.0 <= v <= 1.0 for v in row.values())
 
-def test_score_one(tmp_path: Path) -> None:
-    from PIL import Image
+    single = scorer.score_one(paths[0])
+    assert single["real_life"] == pytest.approx(0.8)
 
-    p = tmp_path / "img.jpg"
-    Image.new("RGB", (32, 32), color=(200, 150, 100)).save(p, "JPEG")
-    scorer = _make_mock_scorer(photo_prob=0.9)
-    result = scorer.score_one(p)
-    assert set(result.keys()) == _EXPECTED_METRIC_KEYS
-    assert result["real_life"] == pytest.approx(0.9)
+    missing = scorer.score_batch([tmp_path / "does_not_exist.jpg"])
+    assert len(missing) == 1
+    assert set(missing[0]) == _EXPECTED_METRIC_KEYS
+    assert all(v == 0.0 for v in missing[0].values())

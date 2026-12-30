@@ -1,4 +1,4 @@
-"""Tests for scoring-related DB query helpers."""
+"""Tests for scoring and pHash DB query helpers."""
 
 from __future__ import annotations
 
@@ -47,233 +47,79 @@ def _add_asset(conn: sqlite3.Connection, relpath: str = "Photos/img.jpg") -> int
     )
 
 
-def _insert_scores(
-    conn: sqlite3.Connection,
-    scorer_id: str,
-    variant_id: str,
-    scores: list[tuple[int, str, float]],
-    *,
-    scorer_version: str | None = None,
-) -> None:
-    """Helper: insert scores using the new upsert function."""
-    upsert_asset_scores(conn, scorer_id, variant_id, scores, scorer_version=scorer_version)
+# ── Asset scores CRUD ─────────────────────────────────────────────────────────
 
 
-# ── upsert_asset_scores ──────────────────────────────────────────────────────
-
-
-def test_upsert_asset_scores_writes_rows() -> None:
+def test_upsert_get_and_has_asset_scores() -> None:
     conn = _open_in_memory()
-    asset_id = _add_asset(conn)
-    _insert_scores(conn, "blur", "default", [(asset_id, "sharpness", 42.5)])
-    row = conn.execute(
-        "SELECT value FROM asset_scores WHERE asset_id = ? AND scorer_id = ? AND metric_key = ?",
-        (asset_id, "blur", "sharpness"),
-    ).fetchone()
-    assert row is not None
-    assert row["value"] == pytest.approx(42.5)
-
-
-def test_upsert_asset_scores_overwrites_on_repeat() -> None:
-    conn = _open_in_memory()
-    asset_id = _add_asset(conn)
-    _insert_scores(conn, "blur", "default", [(asset_id, "sharpness", 10.0)])
-    # Inserting the same key again must overwrite (INSERT OR REPLACE)
-    _insert_scores(conn, "blur", "default", [(asset_id, "sharpness", 20.0)])
-    count = conn.execute("SELECT COUNT(*) FROM asset_scores").fetchone()[0]
-    assert count == 1
-    row = conn.execute("SELECT value FROM asset_scores WHERE asset_id = ?", (asset_id,)).fetchone()
-    assert row["value"] == pytest.approx(20.0)
-
-
-def test_upsert_asset_scores_rescoring_overwrites() -> None:
-    """Re-scoring the same asset should overwrite the previous value."""
-    conn = _open_in_memory()
-    asset_id = _add_asset(conn)
-    _insert_scores(conn, "blur", "default", [(asset_id, "sharpness", 10.0)])
-    _insert_scores(conn, "blur", "default", [(asset_id, "sharpness", 99.0)])
-
-    total = conn.execute("SELECT COUNT(*) FROM asset_scores").fetchone()[0]
-    assert total == 1
-    row = conn.execute("SELECT value FROM asset_scores WHERE asset_id = ?", (asset_id,)).fetchone()
-    assert row is not None
-    assert row["value"] == pytest.approx(99.0)
-
-
-def test_upsert_asset_scores_multiple() -> None:
-    conn = _open_in_memory()
-    ids = [_add_asset(conn, f"p/{i}.jpg") for i in range(3)]
-    scores = [(aid, "sharpness", float(i * 10)) for i, aid in enumerate(ids)]
-    _insert_scores(conn, "blur", "default", scores)
-    count = conn.execute("SELECT COUNT(*) FROM asset_scores").fetchone()[0]
-    assert count == 3
-
-
-def test_upsert_asset_scores_stores_version() -> None:
-    conn = _open_in_memory()
-    asset_id = _add_asset(conn)
-    _insert_scores(conn, "blur", "default", [(asset_id, "sharpness", 1.0)], scorer_version="2.0")
-    row = conn.execute(
-        "SELECT scorer_version FROM asset_scores WHERE asset_id = ?", (asset_id,)
-    ).fetchone()
-    assert row["scorer_version"] == "2.0"
-
-
-def test_upsert_asset_scores_stores_scored_at() -> None:
-    conn = _open_in_memory()
-    asset_id = _add_asset(conn)
-    before = int(time.time())
-    _insert_scores(conn, "blur", "default", [(asset_id, "sharpness", 1.0)])
-    after = int(time.time())
-    row = conn.execute(
-        "SELECT scored_at FROM asset_scores WHERE asset_id = ?", (asset_id,)
-    ).fetchone()
-    assert before <= row["scored_at"] <= after
-
-
-# ── get_asset_scores ──────────────────────────────────────────────────────────
-
-
-def test_get_asset_scores_empty() -> None:
-    conn = _open_in_memory()
-    asset_id = _add_asset(conn)
-    assert get_asset_scores(conn, asset_id) == []
-
-
-def test_get_asset_scores_returns_all_scores() -> None:
-    conn = _open_in_memory()
-    asset_id = _add_asset(conn)
-    _insert_scores(conn, "blur", "default", [(asset_id, "sharpness", 55.0)])
-
-    scores = get_asset_scores(conn, asset_id)
-    assert len(scores) == 1
-    assert scores[0]["metric_key"] == "sharpness"
-    assert scores[0]["value"] == pytest.approx(55.0)
-    assert scores[0]["scorer_id"] == "blur"
-
-
-def test_get_asset_scores_multiple_metrics() -> None:
-    conn = _open_in_memory()
-    asset_id = _add_asset(conn)
-    _insert_scores(conn, "multi", "default", [(asset_id, "alpha", 1.0), (asset_id, "beta", 2.0)])
-    scores = get_asset_scores(conn, asset_id)
-    keys = {s["metric_key"] for s in scores}
-    assert keys == {"alpha", "beta"}
-
-
-# ── has_scores_for ────────────────────────────────────────────────────────────
-
-
-def test_has_scores_for_false_when_no_scores() -> None:
-    conn = _open_in_memory()
+    a1 = _add_asset(conn, "p/1.jpg")
+    a2 = _add_asset(conn, "p/2.jpg")
+    assert get_asset_scores(conn, a1) == []
     assert has_scores_for(conn, "blur", "default") is False
 
-
-def test_has_scores_for_true_after_scoring() -> None:
-    conn = _open_in_memory()
-    asset_id = _add_asset(conn)
-    _insert_scores(conn, "blur", "default", [(asset_id, "sharpness", 1.0)])
+    before = int(time.time())
+    upsert_asset_scores(
+        conn,
+        "blur",
+        "default",
+        [(a1, "sharpness", 10.0), (a2, "sharpness", 55.0)],
+        scorer_version="1.0",
+    )
+    after = int(time.time())
     assert has_scores_for(conn, "blur", "default") is True
 
+    # Overwriting same key replaces value and version without duplicating rows
+    upsert_asset_scores(conn, "blur", "default", [(a1, "sharpness", 99.0)], scorer_version="2.0")
+    assert conn.execute("SELECT COUNT(*) FROM asset_scores").fetchone()[0] == 2
 
-# ── list_assets_by_score ──────────────────────────────────────────────────────
+    row = conn.execute(
+        "SELECT value, scorer_version, scored_at FROM asset_scores WHERE asset_id = ?", (a1,)
+    ).fetchone()
+    assert row["value"] == pytest.approx(99.0)
+    assert row["scorer_version"] == "2.0"
+    assert before <= row["scored_at"] <= after
 
-
-def test_list_assets_by_score_empty_when_no_scores() -> None:
-    conn = _open_in_memory()
-    _add_asset(conn)
-    result = list_assets_by_score(conn, "blur", "sharpness", "default")
-    assert result == []
-
-
-def test_list_assets_by_score_ordered_descending() -> None:
-    conn = _open_in_memory()
-    ids = [_add_asset(conn, f"p/{i}.jpg") for i in range(3)]
-    _insert_scores(
-        conn,
-        "blur",
-        "default",
-        [(ids[0], "sharpness", 10.0), (ids[1], "sharpness", 80.0), (ids[2], "sharpness", 50.0)],
-    )
-
-    pairs = list_assets_by_score(conn, "blur", "sharpness", "default")
-    scores = [s for _, s in pairs]
-    assert scores == sorted(scores, reverse=True)
+    # Multiple metrics on the same asset are all returned by get_asset_scores
+    upsert_asset_scores(conn, "multi", "default", [(a1, "alpha", 1.0), (a1, "beta", 2.0)])
+    scores = get_asset_scores(conn, a1)
+    assert {(s["scorer_id"], s["metric_key"]) for s in scores} == {
+        ("blur", "sharpness"),
+        ("multi", "alpha"),
+        ("multi", "beta"),
+    }
 
 
-def test_list_assets_by_score_ordered_ascending() -> None:
-    conn = _open_in_memory()
-    ids = [_add_asset(conn, f"p/{i}.jpg") for i in range(3)]
-    _insert_scores(
-        conn,
-        "blur",
-        "default",
-        [(ids[0], "sharpness", 10.0), (ids[1], "sharpness", 80.0), (ids[2], "sharpness", 50.0)],
-    )
-
-    pairs = list_assets_by_score(conn, "blur", "sharpness", "default", descending=False)
-    scores = [s for _, s in pairs]
-    assert scores == sorted(scores)
-
-
-def test_list_assets_by_score_pagination() -> None:
+def test_list_and_count_assets_by_score_ordering_pagination_and_bounds() -> None:
     conn = _open_in_memory()
     ids = [_add_asset(conn, f"p/{i}.jpg") for i in range(5)]
-    _insert_scores(
-        conn, "blur", "default", [(aid, "sharpness", float(i)) for i, aid in enumerate(ids)]
-    )
-
-    page1 = list_assets_by_score(conn, "blur", "sharpness", "default", limit=3, offset=0)
-    page2 = list_assets_by_score(conn, "blur", "sharpness", "default", limit=3, offset=3)
-    assert len(page1) == 3
-    assert len(page2) == 2
-
-
-# ── count_assets_with_score ───────────────────────────────────────────────────
-
-
-def test_count_assets_with_score_zero_no_scores() -> None:
-    conn = _open_in_memory()
-    _add_asset(conn)
+    assert list_assets_by_score(conn, "blur", "sharpness", "default") == []
     assert count_assets_with_score(conn, "blur", "sharpness", "default") == 0
 
-
-def test_count_assets_with_score_correct() -> None:
-    conn = _open_in_memory()
-    ids = [_add_asset(conn, f"p/{i}.jpg") for i in range(4)]
-    _insert_scores(
-        conn, "blur", "default", [(aid, "sharpness", float(i)) for i, aid in enumerate(ids)]
+    # Scores: 0, 10, 20, 30, 40
+    upsert_asset_scores(
+        conn,
+        "blur",
+        "default",
+        [(aid, "sharpness", float(i * 10)) for i, aid in enumerate(ids)],
+        scorer_version="1",
     )
-    assert count_assets_with_score(conn, "blur", "sharpness", "default") == 4
 
+    desc = [s for _, s in list_assets_by_score(conn, "blur", "sharpness", "default")]
+    asc = [
+        s for _, s in list_assets_by_score(conn, "blur", "sharpness", "default", descending=False)
+    ]
+    assert desc == [40.0, 30.0, 20.0, 10.0, 0.0]
+    assert asc == [0.0, 10.0, 20.0, 30.0, 40.0]
 
-def test_count_assets_with_score_min_filter() -> None:
-    conn = _open_in_memory()
-    ids = [_add_asset(conn, f"p/{i}.jpg") for i in range(5)]
-    _insert_scores(
-        conn, "blur", "default", [(aid, "sharpness", float(i * 10)) for i, aid in enumerate(ids)]
-    )
-    # scores: 0, 10, 20, 30, 40 — only those >= 20 pass
+    # Pagination
+    p1 = list_assets_by_score(conn, "blur", "sharpness", "default", limit=3, offset=0)
+    p2 = list_assets_by_score(conn, "blur", "sharpness", "default", limit=3, offset=3)
+    assert len(p1) == 3 and len(p2) == 2
+
+    # min_score / max_score / range filtering for both count and list
+    assert count_assets_with_score(conn, "blur", "sharpness", "default") == 5
     assert count_assets_with_score(conn, "blur", "sharpness", "default", min_score=20.0) == 3
-
-
-def test_count_assets_with_score_max_filter() -> None:
-    conn = _open_in_memory()
-    ids = [_add_asset(conn, f"p/{i}.jpg") for i in range(5)]
-    _insert_scores(
-        conn, "blur", "default", [(aid, "sharpness", float(i * 10)) for i, aid in enumerate(ids)]
-    )
-    # scores: 0, 10, 20, 30, 40 — only those <= 20 pass
     assert count_assets_with_score(conn, "blur", "sharpness", "default", max_score=20.0) == 3
-
-
-def test_count_assets_with_score_min_max_range() -> None:
-    conn = _open_in_memory()
-    ids = [_add_asset(conn, f"p/{i}.jpg") for i in range(5)]
-    _insert_scores(
-        conn, "blur", "default", [(aid, "sharpness", float(i * 10)) for i, aid in enumerate(ids)]
-    )
-    # scores: 0, 10, 20, 30, 40 — only 10, 20, 30 fall in [10, 30]
     assert (
         count_assets_with_score(
             conn, "blur", "sharpness", "default", min_score=10.0, max_score=30.0
@@ -281,179 +127,78 @@ def test_count_assets_with_score_min_max_range() -> None:
         == 3
     )
 
-
-# ── list_assets_by_score min/max ──────────────────────────────────────────────
-
-
-def test_list_assets_by_score_min_filter() -> None:
-    conn = _open_in_memory()
-    ids = [_add_asset(conn, f"p/{i}.jpg") for i in range(4)]
-    _insert_scores(
-        conn, "blur", "default", [(aid, "sharpness", float(i * 20)) for i, aid in enumerate(ids)]
-    )
-    # scores: 0, 20, 40, 60 — min_score=40 keeps 40 and 60
-    pairs = list_assets_by_score(conn, "blur", "sharpness", "default", min_score=40.0)
-    scores = [s for _, s in pairs]
-    assert all(s >= 40.0 for s in scores)
-    assert len(scores) == 2
+    assert [
+        s for _, s in list_assets_by_score(conn, "blur", "sharpness", "default", min_score=30.0)
+    ] == [40.0, 30.0]
+    assert [
+        s for _, s in list_assets_by_score(conn, "blur", "sharpness", "default", max_score=10.0)
+    ] == [10.0, 0.0]
+    assert [
+        s
+        for _, s in list_assets_by_score(
+            conn, "blur", "sharpness", "default", min_score=10.0, max_score=30.0
+        )
+    ] == [30.0, 20.0, 10.0]
 
 
-def test_list_assets_by_score_max_filter() -> None:
-    conn = _open_in_memory()
-    ids = [_add_asset(conn, f"p/{i}.jpg") for i in range(4)]
-    _insert_scores(
-        conn, "blur", "default", [(aid, "sharpness", float(i * 20)) for i, aid in enumerate(ids)]
-    )
-    # scores: 0, 20, 40, 60 — max_score=20 keeps 0 and 20
-    pairs = list_assets_by_score(conn, "blur", "sharpness", "default", max_score=20.0)
-    scores = [s for _, s in pairs]
-    assert all(s <= 20.0 for s in scores)
-    assert len(scores) == 2
-
-
-def test_list_assets_by_score_range_filter() -> None:
-    conn = _open_in_memory()
-    ids = [_add_asset(conn, f"p/{i}.jpg") for i in range(5)]
-    _insert_scores(
-        conn, "blur", "default", [(aid, "sharpness", float(i * 10)) for i, aid in enumerate(ids)]
-    )
-    # scores: 0, 10, 20, 30, 40 — range [10, 30] keeps 10, 20, 30
-    pairs = list_assets_by_score(
-        conn, "blur", "sharpness", "default", min_score=10.0, max_score=30.0
-    )
-    scores = [s for _, s in pairs]
-    assert len(scores) == 3
-    assert all(10.0 <= s <= 30.0 for s in scores)
-
-
-def test_list_assets_by_score_non_default_variant() -> None:
-    """Scores with a non-'default' variant_id should be found by passing it explicitly."""
+def test_list_and_count_assets_by_score_non_default_variant() -> None:
     conn = _open_in_memory()
     ids = [_add_asset(conn, f"p/{i}.jpg") for i in range(3)]
-    _insert_scores(
+    upsert_asset_scores(
         conn,
         "simple",
-        "blur",
+        "custom_variant",
         [(ids[0], "sharpness", 10.0), (ids[1], "sharpness", 80.0), (ids[2], "sharpness", 50.0)],
+        scorer_version="1",
     )
 
-    pairs = list_assets_by_score(conn, "simple", "sharpness", "blur")
-    assert len(pairs) == 3
-    scores = [s for _, s in pairs]
-    assert scores == sorted(scores, reverse=True)
+    assert count_assets_with_score(conn, "simple", "sharpness", "custom_variant") == 3
+    scores = [s for _, s in list_assets_by_score(conn, "simple", "sharpness", "custom_variant")]
+    assert scores == [80.0, 50.0, 10.0]
 
 
-def test_count_assets_with_score_non_default_variant() -> None:
-    """Count should work for non-'default' variant_id when passed explicitly."""
+def test_list_asset_ids_without_score_version_filtering() -> None:
     conn = _open_in_memory()
-    ids = [_add_asset(conn, f"p/{i}.jpg") for i in range(4)]
-    _insert_scores(
-        conn, "simple", "blur", [(aid, "sharpness", float(i)) for i, aid in enumerate(ids)]
-    )
-    assert count_assets_with_score(conn, "simple", "sharpness", "blur") == 4
+    ids = [_add_asset(conn, f"p/{i}.jpg") for i in range(3)]
+
+    # All unscored initially
+    assert set(list_asset_ids_without_score(conn, "blur", "default", "sharpness", "1")) == set(ids)
+
+    # Scoring ids[0] with version "1" excludes it for version "1"
+    upsert_asset_scores(conn, "blur", "default", [(ids[0], "sharpness", 5.0)], scorer_version="1")
+    missing_v1 = list_asset_ids_without_score(conn, "blur", "default", "sharpness", "1")
+    assert set(missing_v1) == {ids[1], ids[2]}
+
+    # Bumping required version to "2" re-queues stale v1 rows alongside unscored ones
+    missing_v2 = list_asset_ids_without_score(conn, "blur", "default", "sharpness", "2")
+    assert set(missing_v2) == set(ids)
+
+    # Scoring ids[0] with version "2" satisfies version "2"
+    upsert_asset_scores(conn, "blur", "default", [(ids[0], "sharpness", 6.0)], scorer_version="2")
+    assert set(list_asset_ids_without_score(conn, "blur", "default", "sharpness", "2")) == {
+        ids[1],
+        ids[2],
+    }
 
 
-# ── upsert_phash / get_phash ──────────────────────────────────────────────────
+# ── pHash DB helpers ──────────────────────────────────────────────────────────
 
 
-def test_upsert_phash_stores_hash() -> None:
-    conn = _open_in_memory()
-    asset_id = _add_asset(conn)
-    upsert_phash(conn, asset_id, "deadbeef12345678")
-    result = get_phash(conn, asset_id)
-    assert result is not None
-    assert result["phash_hex"] == "deadbeef12345678"
-    assert result["algo"] == "dhash16"
-
-
-def test_get_phash_missing_returns_none() -> None:
+def test_phash_upsert_get_and_missing_list() -> None:
     conn = _open_in_memory()
     assert get_phash(conn, 99999) is None
 
-
-def test_upsert_phash_is_idempotent() -> None:
-    conn = _open_in_memory()
-    asset_id = _add_asset(conn)
-    upsert_phash(conn, asset_id, "aaaa")
-    upsert_phash(conn, asset_id, "bbbb")  # update
-    result = get_phash(conn, asset_id)
-    assert result is not None
-    assert result["phash_hex"] == "bbbb"
-
-
-# ── list_asset_ids_without_phash ──────────────────────────────────────────────
-
-
-def test_list_asset_ids_without_phash_all_missing() -> None:
-    conn = _open_in_memory()
     ids = [_add_asset(conn, f"p/{i}.jpg") for i in range(3)]
-    missing = list_asset_ids_without_phash(conn)
-    assert set(missing) == set(ids)
+    assert set(list_asset_ids_without_phash(conn)) == set(ids)
 
+    upsert_phash(conn, ids[1], "deadbeef12345678")
+    row = get_phash(conn, ids[1])
+    assert row is not None
+    assert row["phash_hex"] == "deadbeef12345678"
+    assert row["algo"] == "dhash16"
 
-def test_list_asset_ids_without_phash_partial() -> None:
-    conn = _open_in_memory()
-    ids = [_add_asset(conn, f"p/{i}.jpg") for i in range(3)]
-    upsert_phash(conn, ids[1], "ff")
-    missing = list_asset_ids_without_phash(conn)
-    assert ids[1] not in missing
-    assert ids[0] in missing
-    assert ids[2] in missing
+    # Idempotent update
+    upsert_phash(conn, ids[1], "bbbb")
+    assert get_phash(conn, ids[1])["phash_hex"] == "bbbb"  # type: ignore[index]
 
-
-# ── list_asset_ids_without_score ──────────────────────────────────────────────
-
-
-def test_list_asset_ids_without_score_all_missing() -> None:
-    conn = _open_in_memory()
-    ids = [_add_asset(conn, f"p/{i}.jpg") for i in range(3)]
-    missing = list_asset_ids_without_score(conn, "blur", "default", "sharpness")
-    assert set(missing) == set(ids)
-
-
-def test_list_asset_ids_without_score_after_scoring() -> None:
-    conn = _open_in_memory()
-    ids = [_add_asset(conn, f"p/{i}.jpg") for i in range(3)]
-    _insert_scores(conn, "blur", "default", [(ids[0], "sharpness", 1.0)])
-    missing = list_asset_ids_without_score(conn, "blur", "default", "sharpness")
-    assert ids[0] not in missing
-    assert ids[1] in missing
-    assert ids[2] in missing
-
-
-def test_list_asset_ids_without_score_version_match_excludes_scored() -> None:
-    """Assets scored with the current version are not re-queued."""
-    conn = _open_in_memory()
-    ids = [_add_asset(conn, f"p/{i}.jpg") for i in range(2)]
-    _insert_scores(conn, "blur", "default", [(ids[0], "sharpness", 5.0)], scorer_version="2")
-    missing = list_asset_ids_without_score(conn, "blur", "default", "sharpness", scorer_version="2")
-    assert ids[0] not in missing
-    assert ids[1] in missing
-
-
-def test_list_asset_ids_without_score_stale_version_requeued() -> None:
-    """Assets scored with an old version are treated as needing a rescore."""
-    conn = _open_in_memory()
-    ids = [_add_asset(conn, f"p/{i}.jpg") for i in range(2)]
-    _insert_scores(
-        conn,
-        "blur",
-        "default",
-        [(ids[0], "sharpness", 3.0), (ids[1], "sharpness", 7.0)],
-        scorer_version="1",
-    )
-    # Both assets should be re-queued when the current version is "2"
-    missing = list_asset_ids_without_score(conn, "blur", "default", "sharpness", scorer_version="2")
-    assert ids[0] in missing
-    assert ids[1] in missing
-
-
-def test_list_asset_ids_without_score_no_version_ignores_scorer_version() -> None:
-    """When scorer_version=None, any existing score counts (backward-compat)."""
-    conn = _open_in_memory()
-    ids = [_add_asset(conn, f"p/{i}.jpg") for i in range(2)]
-    _insert_scores(conn, "blur", "default", [(ids[0], "sharpness", 3.0)], scorer_version="1")
-    # No version filter: ids[0] is already scored, regardless of version
-    missing = list_asset_ids_without_score(conn, "blur", "default", "sharpness")
-    assert ids[0] not in missing
-    assert ids[1] in missing
+    assert set(list_asset_ids_without_phash(conn)) == {ids[0], ids[2]}

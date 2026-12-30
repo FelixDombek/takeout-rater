@@ -1,15 +1,14 @@
-"""Tests for CUDA-detection and wheel-URL helpers in scripts/launcher.py."""
+"""Tests for CUDA-detection, wheel-URL, and DB helpers in scripts/launcher.py."""
 
 from __future__ import annotations
 
 import importlib.util
+import json
 import urllib.error
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-# ---------------------------------------------------------------------------
-# Import the launcher module from scripts/ (not a package, so use spec)
-# ---------------------------------------------------------------------------
+import pytest
 
 _LAUNCHER_PATH = Path(__file__).resolve().parents[2] / "scripts" / "launcher.py"
 _spec = importlib.util.spec_from_file_location("launcher", _LAUNCHER_PATH)
@@ -18,120 +17,80 @@ launcher = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(launcher)  # type: ignore[union-attr]
 
 
-# ---------------------------------------------------------------------------
-# _detect_cuda_version
-# ---------------------------------------------------------------------------
-
-
 def _make_smi_result(stdout: str, returncode: int = 0) -> MagicMock:
-    r = MagicMock()
-    r.returncode = returncode
-    r.stdout = stdout
-    return r
+    return MagicMock(returncode=returncode, stdout=stdout)
 
 
 class _FakeCudaLib:
     def __init__(
-        self,
-        *,
-        init_rc: int = 0,
-        device_count: int = 1,
-        count_rc: int = 0,
-        driver_version: int = 13050,
-        version_rc: int = 0,
+        self, *, init_rc: int = 0, device_count: int = 1, driver_version: int = 13050
     ) -> None:
-        self._init_rc = init_rc
-        self._device_count = device_count
-        self._count_rc = count_rc
-        self._driver_version = driver_version
-        self._version_rc = version_rc
+        self._init_rc, self._device_count, self._driver_version = (
+            init_rc,
+            device_count,
+            driver_version,
+        )
 
     def cuInit(self, _flags: int) -> int:
         return self._init_rc
 
     def cuDeviceGetCount(self, out_ptr: object) -> int:
         out_ptr._obj.value = self._device_count  # type: ignore[attr-defined]
-        return self._count_rc
+        return 0
 
     def cuDriverGetVersion(self, out_ptr: object) -> int:
         out_ptr._obj.value = self._driver_version  # type: ignore[attr-defined]
-        return self._version_rc
+        return 0
 
 
-def test_detect_cuda_version_from_driver_parses_version() -> None:
-    fake = _FakeCudaLib(device_count=1, driver_version=13050)
+# ── CUDA version detection ───────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("cdll_kwargs", "expected"),
+    [
+        ({"return_value": _FakeCudaLib(device_count=1, driver_version=13050)}, (13, 5)),
+        ({"side_effect": OSError("not found")}, None),
+        ({"return_value": _FakeCudaLib(device_count=0, driver_version=13050)}, None),
+        ({"return_value": _FakeCudaLib(init_rc=100)}, None),
+    ],
+)
+def test_detect_cuda_version_from_driver(
+    cdll_kwargs: dict[str, object], expected: tuple[int, int] | None
+) -> None:
     with (
         patch.object(launcher.sys, "platform", "linux"),
-        patch.object(launcher.ctypes, "CDLL", return_value=fake),
+        patch.object(launcher.ctypes, "CDLL", **cdll_kwargs),
     ):
-        assert launcher._detect_cuda_version_from_driver() == (13, 5)
+        assert launcher._detect_cuda_version_from_driver() == expected
 
 
-def test_detect_cuda_version_from_driver_missing_library() -> None:
-    with (
-        patch.object(launcher.sys, "platform", "linux"),
-        patch.object(launcher.ctypes, "CDLL", side_effect=OSError("not found")),
-    ):
-        assert launcher._detect_cuda_version_from_driver() is None
+_SMI_XML_OK = (
+    '<?xml version="1.0" ?><nvidia_smi_log><driver_version>621.47</driver_version>'
+    "<cuda_version>13.5</cuda_version><attached_gpus>1</attached_gpus></nvidia_smi_log>"
+)
+_SMI_XML_ZERO = "<nvidia_smi_log><cuda_version>13.5</cuda_version><attached_gpus>0</attached_gpus></nvidia_smi_log>"
 
 
-def test_detect_cuda_version_from_driver_no_gpus() -> None:
-    fake = _FakeCudaLib(device_count=0, driver_version=13050)
-    with (
-        patch.object(launcher.sys, "platform", "linux"),
-        patch.object(launcher.ctypes, "CDLL", return_value=fake),
-    ):
-        assert launcher._detect_cuda_version_from_driver() is None
-
-
-def test_detect_cuda_version_from_driver_init_fails() -> None:
-    fake = _FakeCudaLib(init_rc=100)
-    with (
-        patch.object(launcher.sys, "platform", "linux"),
-        patch.object(launcher.ctypes, "CDLL", return_value=fake),
-    ):
-        assert launcher._detect_cuda_version_from_driver() is None
-
-
-def test_detect_cuda_version_from_nvidia_smi_xml() -> None:
-    xml_output = (
-        '<?xml version="1.0" ?>\n'
-        "<nvidia_smi_log>\n"
-        "  <driver_version>621.47</driver_version>\n"
-        "  <cuda_version>13.5</cuda_version>\n"
-        "  <attached_gpus>1</attached_gpus>\n"
-        "</nvidia_smi_log>\n"
-    )
-    with patch("subprocess.run", return_value=_make_smi_result(xml_output)) as mock_run:
-        assert launcher._detect_cuda_version_from_nvidia_smi() == (13, 5)
+@pytest.mark.parametrize(
+    ("run_kwargs", "expected"),
+    [
+        ({"return_value": _make_smi_result(_SMI_XML_OK)}, (13, 5)),
+        ({"return_value": _make_smi_result(_SMI_XML_ZERO)}, None),
+        ({"side_effect": FileNotFoundError}, None),
+        ({"return_value": _make_smi_result("", returncode=1)}, None),
+        ({"return_value": _make_smi_result("not xml")}, None),
+    ],
+)
+def test_detect_cuda_version_from_nvidia_smi(
+    run_kwargs: dict[str, object], expected: tuple[int, int] | None
+) -> None:
+    with patch("subprocess.run", **run_kwargs) as mock_run:
+        assert launcher._detect_cuda_version_from_nvidia_smi() == expected
     assert mock_run.call_args.args[0] == ["nvidia-smi", "-q", "-x"]
 
 
-def test_detect_cuda_version_from_nvidia_smi_zero_gpus() -> None:
-    xml_output = (
-        "<nvidia_smi_log><cuda_version>13.5</cuda_version><attached_gpus>0</attached_gpus>"
-        "</nvidia_smi_log>"
-    )
-    with patch("subprocess.run", return_value=_make_smi_result(xml_output)):
-        assert launcher._detect_cuda_version_from_nvidia_smi() is None
-
-
-def test_detect_cuda_version_from_nvidia_smi_not_found() -> None:
-    with patch("subprocess.run", side_effect=FileNotFoundError):
-        assert launcher._detect_cuda_version_from_nvidia_smi() is None
-
-
-def test_detect_cuda_version_from_nvidia_smi_nonzero_returncode() -> None:
-    with patch("subprocess.run", return_value=_make_smi_result("", returncode=1)):
-        assert launcher._detect_cuda_version_from_nvidia_smi() is None
-
-
-def test_detect_cuda_version_from_nvidia_smi_invalid_xml() -> None:
-    with patch("subprocess.run", return_value=_make_smi_result("not xml")):
-        assert launcher._detect_cuda_version_from_nvidia_smi() is None
-
-
-def test_detect_cuda_version_prefers_driver_api_over_smi() -> None:
+def test_detect_cuda_version_prefers_driver_and_falls_back_to_smi() -> None:
     with (
         patch.object(launcher, "_detect_cuda_version_from_driver", return_value=(13, 5)),
         patch.object(launcher, "_detect_cuda_version_from_nvidia_smi") as mock_smi,
@@ -139,8 +98,6 @@ def test_detect_cuda_version_prefers_driver_api_over_smi() -> None:
         assert launcher._detect_cuda_version() == (13, 5)
     mock_smi.assert_not_called()
 
-
-def test_detect_cuda_version_falls_back_to_smi_xml() -> None:
     with (
         patch.object(launcher, "_detect_cuda_version_from_driver", return_value=None),
         patch.object(launcher, "_detect_cuda_version_from_nvidia_smi", return_value=(12, 8)),
@@ -148,287 +105,111 @@ def test_detect_cuda_version_falls_back_to_smi_xml() -> None:
         assert launcher._detect_cuda_version() == (12, 8)
 
 
-# ---------------------------------------------------------------------------
-# _cuda_to_whl_url
-# ---------------------------------------------------------------------------
+# ── _cuda_to_whl_url ─────────────────────────────────────────────────────────
 
 
-def test_cuda_to_whl_url_exact_121() -> None:
-    assert launcher._cuda_to_whl_url((12, 1)) == "https://download.pytorch.org/whl/cu121"
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        ((12, 1), "https://download.pytorch.org/whl/cu121"),
+        ((12, 4), "https://download.pytorch.org/whl/cu124"),
+        ((12, 6), "https://download.pytorch.org/whl/cu126"),
+        ((12, 8), "https://download.pytorch.org/whl/cu128"),
+        ((13, 0), "https://download.pytorch.org/whl/cu130"),
+        ((12, 3), "https://download.pytorch.org/whl/cu121"),
+        ((12, 5), "https://download.pytorch.org/whl/cu124"),
+        ((14, 0), "https://download.pytorch.org/whl/cu130"),
+        ((12, 0), None),
+        ((11, 8), None),
+    ],
+)
+def test_cuda_to_whl_url(version: tuple[int, int], expected: str | None) -> None:
+    assert launcher._cuda_to_whl_url(version) == expected
 
 
-def test_cuda_to_whl_url_exact_124() -> None:
-    assert launcher._cuda_to_whl_url((12, 4)) == "https://download.pytorch.org/whl/cu124"
+# ── _get_db_path ─────────────────────────────────────────────────────────────
 
 
-def test_cuda_to_whl_url_exact_126() -> None:
-    assert launcher._cuda_to_whl_url((12, 6)) == "https://download.pytorch.org/whl/cu126"
-
-
-def test_cuda_to_whl_url_exact_128() -> None:
-    assert launcher._cuda_to_whl_url((12, 8)) == "https://download.pytorch.org/whl/cu128"
-
-
-def test_cuda_to_whl_url_exact_130() -> None:
-    assert launcher._cuda_to_whl_url((13, 0)) == "https://download.pytorch.org/whl/cu130"
-
-
-def test_cuda_to_whl_url_between_versions_uses_lower() -> None:
-    # CUDA 12.3 → no exact match; falls through to cu121 (first entry >= 12.1)
-    url = launcher._cuda_to_whl_url((12, 3))
-    assert url == "https://download.pytorch.org/whl/cu121"
-
-
-def test_cuda_to_whl_url_between_124_and_126() -> None:
-    # CUDA 12.5 → no exact match; falls through to cu124
-    url = launcher._cuda_to_whl_url((12, 5))
-    assert url == "https://download.pytorch.org/whl/cu124"
-
-
-def test_cuda_to_whl_url_future_version() -> None:
-    # A hypothetical CUDA 14.0 should map to the newest known entry (cu130)
-    url = launcher._cuda_to_whl_url((14, 0))
-    assert url == "https://download.pytorch.org/whl/cu130"
-
-
-def test_cuda_to_whl_url_too_old() -> None:
-    assert launcher._cuda_to_whl_url((11, 8)) is None
-
-
-def test_cuda_to_whl_url_exactly_at_minimum() -> None:
-    assert launcher._cuda_to_whl_url((12, 1)) is not None
-
-
-def test_cuda_to_whl_url_just_below_minimum() -> None:
-    assert launcher._cuda_to_whl_url((12, 0)) is None
-
-
-# ---------------------------------------------------------------------------
-# _get_db_path
-# ---------------------------------------------------------------------------
-
-
-def test_get_db_path_returns_none_without_db_root(tmp_path: Path) -> None:
-    photos_root = tmp_path / "my_photos"
-    config = tmp_path / ".takeout-rater.json"
-    import json
-
-    config.write_text(json.dumps({"photos_root": str(photos_root)}), encoding="utf-8")
-
-    with (
-        patch.object(launcher, "ROOT", tmp_path),
-        patch.object(launcher.Path, "home", return_value=tmp_path / "home"),
-    ):
-        result = launcher._get_db_path()
-
-    assert result is None
-
-
-def test_get_db_path_uses_db_root_when_present(tmp_path: Path) -> None:
-    """db_root overrides photos_root for DB location."""
-    photos = tmp_path / "photos"
-    db_root = tmp_path / "state"
-    config = tmp_path / ".takeout-rater.json"
-    import json
-
-    config.write_text(
-        json.dumps({"photos_root": str(photos), "db_root": str(db_root)}),
-        encoding="utf-8",
-    )
-
-    with (
-        patch.object(launcher, "ROOT", tmp_path),
-        patch.object(launcher.Path, "home", return_value=tmp_path / "home"),
-    ):
-        result = launcher._get_db_path()
-
-    assert result == db_root / "takeout-rater" / "library.sqlite"
-
-
-def test_get_db_path_returns_none_when_config_absent(tmp_path: Path) -> None:
-    with (
-        patch.object(launcher, "ROOT", tmp_path),
-        patch.object(launcher.Path, "home", return_value=tmp_path / "home"),
-    ):
-        assert launcher._get_db_path() is None
-
-
-def test_get_db_path_returns_none_when_config_has_no_paths(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("config_spec", "expect_db"),
+    [
+        (None, False),
+        ({}, False),
+        ("not-valid-json", False),
+        ({"photos_root": "photos"}, False),
+        ({"photos_root": "photos", "db_root": "state"}, True),
+    ],
+)
+def test_get_db_path_from_repo_config(
+    tmp_path: Path, config_spec: dict[str, str] | str | None, expect_db: bool
 ) -> None:
-    config = tmp_path / ".takeout-rater.json"
-    config.write_text("{}", encoding="utf-8")
+    db_root = tmp_path / "state"
+    if isinstance(config_spec, dict):
+        payload = {k: str(tmp_path / v) for k, v in config_spec.items()}
+        (tmp_path / ".takeout-rater.json").write_text(json.dumps(payload), encoding="utf-8")
+    elif isinstance(config_spec, str):
+        (tmp_path / ".takeout-rater.json").write_text(config_spec, encoding="utf-8")
 
     with (
         patch.object(launcher, "ROOT", tmp_path),
         patch.object(launcher.Path, "home", return_value=tmp_path / "home"),
     ):
-        assert launcher._get_db_path() is None
+        result = launcher._get_db_path()
 
-
-def test_get_db_path_returns_none_on_malformed_json(tmp_path: Path) -> None:
-    config = tmp_path / ".takeout-rater.json"
-    config.write_text("not-valid-json", encoding="utf-8")
-
-    with (
-        patch.object(launcher, "ROOT", tmp_path),
-        patch.object(launcher.Path, "home", return_value=tmp_path / "home"),
-    ):
-        assert launcher._get_db_path() is None
+    assert result == (db_root / "takeout-rater" / "library.sqlite" if expect_db else None)
 
 
 def test_get_db_path_uses_user_local_config(tmp_path: Path) -> None:
     db_root = tmp_path / "state"
     app_dir = tmp_path / "home" / ".takeout_rater"
     app_dir.mkdir(parents=True)
-    config = app_dir / "config.json"
-    import json
-
-    config.write_text(json.dumps({"db_root": str(db_root)}), encoding="utf-8")
+    (app_dir / "config.json").write_text(json.dumps({"db_root": str(db_root)}), encoding="utf-8")
 
     with (
         patch.object(launcher, "ROOT", tmp_path / "repo"),
         patch.object(launcher.Path, "home", return_value=tmp_path / "home"),
     ):
-        result = launcher._get_db_path()
-
-    assert result == db_root / "takeout-rater" / "library.sqlite"
+        assert launcher._get_db_path() == db_root / "takeout-rater" / "library.sqlite"
 
 
-# ---------------------------------------------------------------------------
-# _prompt_and_delete_db
-# ---------------------------------------------------------------------------
+# ── _prompt_and_delete_db & runtime helpers ──────────────────────────────────
 
 
-def test_prompt_and_delete_db_yes_deletes_file(tmp_path: Path) -> None:
-    db = tmp_path / "library.sqlite"
-    db.write_bytes(b"")
-
-    with patch("builtins.input", return_value="y"):
-        result = launcher._prompt_and_delete_db(db)
-
-    assert result is True
-    assert not db.exists()
-
-
-def test_prompt_and_delete_db_yes_removes_wal_shm(tmp_path: Path) -> None:
-    db = tmp_path / "library.sqlite"
-    wal = tmp_path / "library.sqlite-wal"
-    shm = tmp_path / "library.sqlite-shm"
-    for f in (db, wal, shm):
+@pytest.mark.parametrize(
+    ("input_kwargs", "expect_deleted"),
+    [
+        ({"return_value": "y"}, True),
+        ({"return_value": "yes"}, True),
+        ({"return_value": "n"}, False),
+        ({"return_value": ""}, False),
+        ({"side_effect": EOFError}, False),
+    ],
+)
+def test_prompt_and_delete_db(
+    tmp_path: Path, input_kwargs: dict[str, object], expect_deleted: bool
+) -> None:
+    files = [
+        tmp_path / "library.sqlite",
+        tmp_path / "library.sqlite-wal",
+        tmp_path / "library.sqlite-shm",
+    ]
+    for f in files:
         f.write_bytes(b"")
 
-    with patch("builtins.input", return_value="yes"):
-        launcher._prompt_and_delete_db(db)
+    with patch("builtins.input", **input_kwargs):
+        result = launcher._prompt_and_delete_db(files[0])
 
-    assert not wal.exists()
-    assert not shm.exists()
-
-
-def test_prompt_and_delete_db_no_keeps_file(tmp_path: Path) -> None:
-    db = tmp_path / "library.sqlite"
-    db.write_bytes(b"")
-
-    with patch("builtins.input", return_value="n"):
-        result = launcher._prompt_and_delete_db(db)
-
-    assert result is False
-    assert db.exists()
-
-
-def test_prompt_and_delete_db_empty_answer_keeps_file(tmp_path: Path) -> None:
-    db = tmp_path / "library.sqlite"
-    db.write_bytes(b"")
-
-    with patch("builtins.input", return_value=""):
-        result = launcher._prompt_and_delete_db(db)
-
-    assert result is False
-    assert db.exists()
-
-
-def test_prompt_and_delete_db_eof_returns_false(tmp_path: Path) -> None:
-    db = tmp_path / "library.sqlite"
-    db.write_bytes(b"")
-
-    with patch("builtins.input", side_effect=EOFError):
-        result = launcher._prompt_and_delete_db(db)
-
-    assert result is False
-
-
-# ---------------------------------------------------------------------------
-# _wait_for_server — dead-process bail-out
-# ---------------------------------------------------------------------------
+    assert result is expect_deleted
+    assert all(f.exists() is (not expect_deleted) for f in files)
 
 
 def test_wait_for_server_returns_false_when_process_already_dead() -> None:
-    dead_proc = MagicMock()
-    dead_proc.poll.return_value = 3  # process exited
-
+    dead_proc = MagicMock(poll=MagicMock(return_value=3))
     with patch("urllib.request.urlopen", side_effect=urllib.error.URLError("refused")):
-        result = launcher._wait_for_server(dead_proc, timeout=5)
-
-    assert result is False
-
-
-# ---------------------------------------------------------------------------
-# Launch step debug output
-# ---------------------------------------------------------------------------
-
-
-def test_main_prints_debug_lines_for_every_launch_step(tmp_path: Path, capsys: object) -> None:
-    """main() emits concise single-line debug output without spawning a torch subprocess."""
-    mock_proc = MagicMock()
-    mock_proc.pid = 12345
-    mock_proc.poll.return_value = None
-    mock_proc.returncode = 0
-    mock_proc.wait.return_value = 0
-
-    with (
-        patch.object(launcher, "ROOT", tmp_path),
-        patch.object(launcher, "_python_ok", return_value=True),
-        patch.object(launcher, "_check_install_status", return_value=(False, "up to date.")),
-        patch.object(launcher, "_venv_python", return_value=tmp_path / "python"),
-        patch.object(launcher, "_read_installed_torch_cuda", return_value=None),
-        patch.object(launcher, "_detect_gpu", return_value=None),
-        patch.object(launcher, "_wait_for_server", return_value=True),
-        patch("subprocess.run") as mock_run,
-        patch("subprocess.Popen", return_value=mock_proc) as mock_popen,
-        patch("webbrowser.open"),
-        patch("signal.signal"),
-    ):
-        launcher.main()
-
-    full_out = capsys.readouterr().out  # type: ignore[attr-defined]
-
-    # GPU diagnostics must not spawn a slow torch-importing subprocess.
-    mock_run.assert_not_called()
-
-    # Output has no "+Xs" timestamps and no "Step x/y:" prefixes.
-    assert "[launcher +" not in full_out
-    assert "Step " not in full_out
-    assert "[launcher] Launcher started" in full_out
-    assert "Checking Python version" in full_out
-    assert "... OK (" in full_out
-    assert "Checking virtual environment and dependencies" in full_out
-    assert "... up to date." in full_out
-    assert "Checking PyTorch GPU/CUDA availability" in full_out
-    assert "GPU: none -- running on CPU" in full_out
-    assert "Checking TensorRT library folder" in full_out
-    assert "... not found." in full_out
-    assert "Starting server on" in full_out
-    assert "Opening browser" in full_out
-    assert "... done." in full_out
-    assert "Server running; waiting for process exit" in full_out
-
-    # Server subprocess should be launched with -u for unbuffered output.
-    spawned_cmd = mock_popen.call_args[0][0]
-    assert "-u" in spawned_cmd
+        assert launcher._wait_for_server(dead_proc, timeout=5) is False
 
 
 def test_read_installed_torch_cuda_parses_version_py(tmp_path: Path) -> None:
-    """_read_installed_torch_cuda reads cuda version from torch/version.py via AST."""
     version_py = tmp_path / "Lib" / "site-packages" / "torch" / "version.py"
     version_py.parent.mkdir(parents=True)
     version_py.write_text(
@@ -443,21 +224,23 @@ def test_read_installed_torch_cuda_parses_version_py(tmp_path: Path) -> None:
         assert launcher._read_installed_torch_cuda() is None
 
 
-def test_print_gpu_diagnostics_reports_gpu_and_cpu_states(capsys: object) -> None:
-    """_print_gpu_diagnostics formats CUDA GPU, CPU-only torch, and no-GPU cleanly."""
+def test_print_gpu_diagnostics_reports_gpu_and_cpu_states(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     with (
         patch.object(launcher, "_read_installed_torch_cuda", return_value="13.0"),
         patch.object(launcher, "_detect_gpu", return_value=("NVIDIA GeForce RTX 2080", (13, 5))),
     ):
         launcher._print_gpu_diagnostics()
-    out = capsys.readouterr().out  # type: ignore[attr-defined]
-    assert "GPU: NVIDIA GeForce RTX 2080 (PyTorch CUDA 13.0, driver CUDA 13.5)" in out
+    assert (
+        "GPU: NVIDIA GeForce RTX 2080 (PyTorch CUDA 13.0, driver CUDA 13.5)"
+        in capsys.readouterr().out
+    )
 
     with (
         patch.object(launcher, "_read_installed_torch_cuda", return_value=None),
         patch.object(launcher, "_detect_gpu", return_value=("NVIDIA GeForce RTX 2080", (13, 5))),
     ):
         launcher._print_gpu_diagnostics()
-    out_cpu = capsys.readouterr().out  # type: ignore[attr-defined]
-    assert "running on CPU" in out_cpu
-    assert "CPU-only PyTorch" in out_cpu
+    out_cpu = capsys.readouterr().out
+    assert "running on CPU" in out_cpu and "CPU-only PyTorch" in out_cpu

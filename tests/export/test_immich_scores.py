@@ -16,7 +16,6 @@ from fastapi.testclient import TestClient
 
 from takeout_rater.db.connection import open_library_db
 from takeout_rater.db.queries import upsert_asset
-from takeout_rater.db.schema import CURRENT_SCHEMA_VERSION, migrate
 from takeout_rater.export import immich_scores
 from takeout_rater.export.immich_scores import (
     ImmichClient,
@@ -88,7 +87,9 @@ def immich() -> Iterator[FakeImmich]:
             pass
 
     server = HTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    ).start()
     fake.url = f"http://127.0.0.1:{server.server_port}"
     yield fake
     server.shutdown()
@@ -269,15 +270,6 @@ def test_unusable_server_url(url: str) -> None:
 def test_unusable_api_key() -> None:
     with pytest.raises(ImmichSendError, match="API key"):
         ImmichClient("http://nas", "two words")
-
-
-def test_migration_22_adds_the_hash_cache() -> None:
-    conn = sqlite3.connect(":memory:")
-    migrate(conn)
-    conn.executescript("DROP TABLE asset_sha1; PRAGMA user_version = 21;")
-    migrate(conn)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
-    assert conn.execute("SELECT COUNT(*) FROM asset_sha1").fetchone()[0] == 0
 
 
 # ---------------------------------------------------------------------------

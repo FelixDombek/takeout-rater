@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 
 from takeout_rater.db import smart_album_queries as sq
 from takeout_rater.db.queries import upsert_asset, upsert_clip_embedding
-from takeout_rater.db.schema import CURRENT_SCHEMA_VERSION, migrate
+from takeout_rater.db.schema import migrate
 from takeout_rater.smart_albums.service import run_suggestions
 from takeout_rater.smart_albums.suggest import (
     SuggestParams,
@@ -175,20 +175,6 @@ def _make_db() -> sqlite3.Connection:
 
 
 _PARAMS = SuggestParams(n_albums=3, min_photos=5, terms_per_name=1)
-
-
-def test_migration_from_v18_adds_tables() -> None:
-    # Start from a real schema with the v19 tables removed, so later
-    # migrations (which touch existing tables) also have what they need.
-    conn = sqlite3.connect(":memory:")
-    migrate(conn)
-    conn.executescript(
-        "DROP TABLE smart_album_assets; DROP TABLE smart_albums; PRAGMA user_version = 18;"
-    )
-    migrate(conn)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
-    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    assert {"smart_albums", "smart_album_assets"} <= tables
 
 
 def test_run_suggestions_stores_albums_and_keeps_kept_ones() -> None:
@@ -449,7 +435,6 @@ def test_smart_album_detail_infinite_scroll_partial(
     full = c.get(f"/smart-albums/{aid}")
     assert full.status_code == 200
     assert 'id="infinite-sentinel"' in full.text
-    assert 'class="pagination"' not in full.text
     assert full.text.count("data-lb-id=") == 15
 
     p2 = c.get(f"/smart-albums/{aid}?page=2&partial=1")

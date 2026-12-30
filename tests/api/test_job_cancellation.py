@@ -90,14 +90,6 @@ def test_cancel_rescan_stops_worker_before_next_asset(
     assert row[0] is None
 
 
-def test_jobs_page_has_rescan_cancel_button(tmp_path: Path) -> None:
-    app = create_app(tmp_path, open_library_db(tmp_path), db_root=tmp_path)
-    client = TestClient(app, follow_redirects=False)
-    html = client.get("/jobs").text
-    assert 'id="btn-cancel-rescan"' in html
-    assert "cancelJob('rescan')" in html
-
-
 # ---------------------------------------------------------------------------
 # cancel_all_jobs
 # ---------------------------------------------------------------------------

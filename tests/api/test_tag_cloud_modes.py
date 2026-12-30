@@ -211,7 +211,7 @@ def test_all_four_tag_modes_via_api(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     mock_mat = np.zeros((2, 768), dtype=np.float32)
     mock_mat[0, 0] = 1.0
     mock_mat[1, 1] = 1.0
-    app.state.clip_vocab_matrix = (mock_mat, ["castle", "beach"])
+    app.state.vocab_matrices = {("small", "clip-vit-l-14"): (mock_mat, ["castle", "beach"])}
 
     client = TestClient(app)
 

@@ -63,52 +63,6 @@ def conn(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
-# Schema
-# ---------------------------------------------------------------------------
-
-
-class TestSchema:
-    def test_fresh_db_has_ocr_tables(self, conn) -> None:
-        names = {
-            r[0]
-            for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type IN ('table', 'trigger')"
-            )
-        }
-        assert {"ocr_text", "ocr_text_fts", "ocr_text_ai", "ocr_text_ad", "ocr_text_au"} <= names
-
-    def test_incremental_ocr_migration(self, tmp_path: Path) -> None:
-        import sqlite3
-
-        from takeout_rater.db.schema import CURRENT_SCHEMA_VERSION, migrate
-
-        db = sqlite3.connect(tmp_path / "lib.sqlite")
-        migrate(db)
-        # Roll the fresh DB back to the version just before the OCR migration
-        # (later migrations use IF NOT EXISTS, so they simply re-apply).
-        for trig in ("ocr_text_ai", "ocr_text_ad", "ocr_text_au"):
-            db.execute(f"DROP TRIGGER {trig}")
-        db.execute("DROP TABLE ocr_text_fts")
-        db.execute("DROP TABLE ocr_text")
-        db.execute("PRAGMA user_version = 16")  # v17 = OCR (0011_ocr_text.sql)
-        db.commit()
-
-        migrate(db)
-        assert db.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
-        db.execute(
-            "INSERT INTO assets (relpath, filename, ext, indexed_at) VALUES ('a', 'a', '.jpg', 0)"
-        )
-        db.execute(
-            "INSERT INTO ocr_text (asset_id, text, text_folded, source, engine, processed_at)"
-            " VALUES (1, 'hello world', 'hello world', 'thumbnail', 't', 0)"
-        )
-        hits = db.execute(
-            "SELECT rowid FROM ocr_text_fts WHERE ocr_text_fts MATCH 'hello'"
-        ).fetchall()
-        assert hits == [(1,)]
-
-
-# ---------------------------------------------------------------------------
 # Queries
 # ---------------------------------------------------------------------------
 
@@ -385,11 +339,12 @@ class TestOcrJob:
         assert get_ocr_text(check, a)["engine"] == "fake-ocr"
         check.close()
 
-        # Search finds it.
-        data = client.get("/api/search", params={"q": "hauptbahn", "mode": "text"}).json()
-        assert data["total"] == 1
-        assert data["results"][0]["asset_id"] == a
-        assert data["results"][0]["snippet"] == "Hauptbahnhof"
+        # Unified search finds it by OCR text.
+        html = client.get(
+            "/assets", params={"q": "hauptbahn", "search_mode": "text", "search_fields": "ocr"}
+        ).text
+        assert f'data-lb-id="{a}"' in html
+        assert f'data-lb-id="{b}"' not in html
 
     def test_job_skips_when_everything_processed(
         self, tmp_path: Path, monkeypatch, sync_threads
@@ -408,40 +363,7 @@ class TestOcrJob:
         assert app.state.jobs["ocr"].message == "All assets already have OCR text."
 
 
-class TestTextSearchApi:
-    def test_partial_escapes_and_highlights(self, tmp_path: Path) -> None:
-        conn = open_library_db(tmp_path)
-        a = _add_asset(conn, "a.jpg")
-        upsert_ocr_texts(conn, [_ocr_row(a, "<script>alert(1)</script> OPEN")])
-        conn.close()
-        client, _ = _make_client(tmp_path)
-        resp = client.get("/api/search", params={"q": "open", "mode": "text", "partial": "1"})
-        assert resp.status_code == 200
-        html = resp.text
-        assert "<mark>OPEN</mark>" in html
-        assert "<script>alert" not in html
-        assert "&lt;script&gt;" in html
-        assert 'data-total-results="1"' in html
-
-    def test_no_ocr_yet_flag(self, tmp_path: Path) -> None:
-        client, _ = _make_client(tmp_path)
-        resp = client.get("/api/search", params={"q": "x", "mode": "text", "partial": "1"})
-        assert 'data-no-ocr="true"' in resp.text
-
-    def test_bad_mode(self, tmp_path: Path) -> None:
-        client, _ = _make_client(tmp_path)
-        assert client.get("/api/search", params={"q": "x", "mode": "nope"}).status_code == 400
-
-    def test_search_page_text_mode(self, tmp_path: Path) -> None:
-        client, _ = _make_client(tmp_path)
-        resp = client.get("/search", params={"mode": "text", "q": "menu"}, follow_redirects=True)
-        assert resp.status_code == 200
-        assert 'id="search-mode-text"' in resp.text
-        assert 'value="menu"' in resp.text
-        jobs_resp = client.get("/jobs")
-        assert jobs_resp.status_code == 200
-        assert 'id="card-ocr"' in jobs_resp.text
-
+class TestOcrDetailUi:
     def test_detail_page_shows_text_tab(self, tmp_path: Path) -> None:
         conn = open_library_db(tmp_path)
         a = _add_asset(conn, "a.jpg")

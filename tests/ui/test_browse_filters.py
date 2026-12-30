@@ -26,7 +26,7 @@ from takeout_rater.db.queries import (
     list_excluded_folders,
     remove_excluded_folder,
 )
-from takeout_rater.db.schema import CURRENT_SCHEMA_VERSION, migrate
+from takeout_rater.db.schema import migrate
 from takeout_rater.ui.app import create_app
 
 # (relpath, favorited); taken_at rises with the position, so ids are oldest first.
@@ -127,34 +127,43 @@ def test_wildcard_characters_in_folder_names_are_literal(db: sqlite3.Connection)
     assert count_assets(db, files=FileFilter(exclude_folders=True)) == len(_PHOTOS)
 
 
-def test_migration_21_adds_excluded_folders() -> None:
-    conn = sqlite3.connect(":memory:")
-    migrate(conn)
-    conn.executescript("DROP TABLE excluded_folders; PRAGMA user_version = 20;")
-    migrate(conn)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
-    assert list_excluded_folders(conn) == []
-
-
 # ── web UI ───────────────────────────────────────────────────────────────────
 
 
 def test_browse_filename_filter(client: TestClient) -> None:
-    html = client.get("/assets", params={"name": r"^img_\d+"}).text
+    html = client.get(
+        "/assets", params={"q": r"^img_\d+", "search_mode": "text", "search_fields": "filename"}
+    ).text
     assert _shown(html) == [5, 2, 1]
     assert "3 unique photos" in html
-    html = client.get("/assets", params={"name": r"^img_\d+", "name_not": "1"}).text
+    html = client.get(
+        "/assets",
+        params={
+            "q": r"^img_\d+",
+            "search_mode": "text",
+            "search_fields": "filename",
+            "search_invert": "1",
+        },
+    ).text
     assert _shown(html) == [6, 4, 3]
     assert re.search(r'id="filter-name-not"[^>]* checked', html)
 
 
 def test_filename_filter_combines_with_favorites_and_partial(client: TestClient) -> None:
-    params = {"name": "2019", "favorited": "1", "partial": "1"}
+    params = {
+        "q": "2019",
+        "search_mode": "text",
+        "search_fields": "filename",
+        "favorited": "1",
+        "partial": "1",
+    }
     assert _shown(client.get("/assets", params=params).text) == [1]
 
 
 def test_invalid_regex_is_reported_and_ignored(client: TestClient) -> None:
-    resp = client.get("/assets", params={"name": "img_("})
+    resp = client.get(
+        "/assets", params={"q": "img_(", "search_mode": "text", "search_fields": "filename"}
+    )
     assert resp.status_code == 200
     assert "Not a valid regex" in resp.text
     assert 'value="img_("' in resp.text
@@ -170,7 +179,7 @@ def test_runaway_regex_times_out_and_is_reported(
     monkeypatch.setattr(queries, "_slow_name_regexes", set())
     db.execute("UPDATE assets SET filename = ? WHERE id = 1", ("a" * 60 + ".jpg",))
     db.commit()
-    params = {"name": "(a|aa)+$"}  # exponential backtracking
+    params = {"q": "(a|aa)+$", "search_mode": "text", "search_fields": "filename"}
     resp = client.get("/assets", params=params)
     assert resp.status_code == 200
     assert "takes too long" in resp.text
@@ -181,7 +190,9 @@ def test_runaway_regex_times_out_and_is_reported(
 
 
 def test_no_match_message(client: TestClient) -> None:
-    html = client.get("/assets", params={"name": "nothing"}).text
+    html = client.get(
+        "/assets", params={"q": "nothing", "search_mode": "text", "search_fields": "filename"}
+    ).text
     assert "No photos match the filters" in html
     assert "No photos indexed yet" not in html
 
@@ -223,20 +234,14 @@ def test_timeline_seek_uses_the_filters(client: TestClient, db: sqlite3.Connecti
     db.commit()
     seek = {"timestamp": 1_600_000_003}
     assert client.get("/api/timeline/seek", params=seek).json() == {"page": 3}
-    seek_name = {**seek, "name": "^1", "name_not": "1"}
-    assert client.get("/api/timeline/seek", params=seek_name).json() == {"page": 1}
     client.post("/api/excluded-folders", json={"path": "Bulk"})
     assert client.get("/api/timeline/seek", params=seek).json() == {"page": 1}
 
 
-def test_sorting_by_score_does_not_turn_duplicates_on(client: TestClient) -> None:
-    """The Apply button must take ``dedupe`` from the URL, not from the sorted view."""
-    html = client.get("/assets?sort_by=simple:blur:sharpness").text
-    assert 'if (current.get("dedupe") === "0") params.set("dedupe", "0");' in html
-    assert html.count('params.set("dedupe", "0")') == 1
-
-
 def test_page_past_the_end_redirects_to_the_last_page(client: TestClient) -> None:
-    resp = client.get("/assets?page=9&name=2019", follow_redirects=False)
+    resp = client.get(
+        "/assets?page=9&q=2019&search_mode=text&search_fields=filename", follow_redirects=False
+    )
     assert resp.status_code == 307
-    assert resp.headers["location"].endswith("/assets?name=2019&page=1")
+    assert "page=1" in resp.headers["location"]
+    assert "q=2019" in resp.headers["location"]

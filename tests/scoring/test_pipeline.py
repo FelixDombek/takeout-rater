@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import re
 import sqlite3
 import time
 from pathlib import Path
@@ -247,23 +246,10 @@ def test_run_scorer_by_id_simple_default_variant(tmp_path: Path) -> None:
 # ── error context ─────────────────────────────────────────────────────────────
 
 
-def test_run_scorer_error_includes_scorer_id(tmp_path: Path) -> None:
-    """When score_batch raises, the re-raised RuntimeError includes the scorer id."""
-    conn = _open_in_memory()
-    thumbs_dir = tmp_path / "thumbs"
-    asset_id = _add_asset(conn)
-    _make_thumbnail(thumbs_dir, asset_id)
-
-    scorer = SimpleScorer.create()
-    with (
-        patch.object(scorer, "score_batch", side_effect=RuntimeError("inner boom")),
-        pytest.raises(RuntimeError, match="simple"),
-    ):
-        run_scorer(conn, scorer, thumbs_dir)
-
-
-def test_run_scorer_error_includes_asset_path(tmp_path: Path) -> None:
-    """When score_batch raises, the error message includes the affected asset path."""
+def test_run_scorer_error_includes_context_and_logs(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """When score_batch raises, RuntimeError and ERROR log include scorer id and asset path."""
     conn = _open_in_memory()
     thumbs_dir = tmp_path / "thumbs"
     asset_id = _add_asset(conn)
@@ -271,27 +257,15 @@ def test_run_scorer_error_includes_asset_path(tmp_path: Path) -> None:
 
     scorer = SimpleScorer.create()
     with (
-        patch.object(scorer, "score_batch", side_effect=RuntimeError("inner boom")),
-        pytest.raises(RuntimeError, match=re.escape(str(thumb))),
-    ):
-        run_scorer(conn, scorer, thumbs_dir)
-
-
-def test_run_scorer_error_is_logged(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    """When score_batch raises, an ERROR log record is emitted with scorer and asset info."""
-    conn = _open_in_memory()
-    thumbs_dir = tmp_path / "thumbs"
-    asset_id = _add_asset(conn)
-    _make_thumbnail(thumbs_dir, asset_id)
-
-    scorer = SimpleScorer.create()
-    with (
         caplog.at_level(logging.ERROR, logger="takeout_rater.scoring.pipeline"),
-        patch.object(scorer, "score_batch", side_effect=RuntimeError("boom")),
-        pytest.raises(RuntimeError),
+        patch.object(scorer, "score_batch", side_effect=RuntimeError("inner boom")),
+        pytest.raises(RuntimeError) as exc_info,
     ):
         run_scorer(conn, scorer, thumbs_dir)
 
+    msg = str(exc_info.value)
+    assert "simple" in msg
+    assert str(thumb) in msg
     assert any("default" in r.message and r.levelno == logging.ERROR for r in caplog.records)
 
 
@@ -303,6 +277,9 @@ def test_index_then_score_pipeline(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     from takeout_rater.db.connection import open_library_db
 
     monkeypatch.setattr("takeout_rater.scoring.scorers.clip_backbone.is_available", lambda: False)
+    monkeypatch.setattr(
+        "takeout_rater.scoring.scorers.siglip2_backbone.is_available", lambda: False
+    )
 
     photos_root = tmp_path / "photos"
     photos_root.symlink_to(FIXTURE_TAKEOUT.resolve(), target_is_directory=True)

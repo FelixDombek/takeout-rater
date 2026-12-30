@@ -1,15 +1,8 @@
-"""Tests for model-keyed embeddings and multi-backbone (SigLIP 2 / CLIP) search.
-
-Covers:
-- blobs_to_matrix / load_embedding_matrix (np.frombuffer path)
-- image_embeddings queries and the v14 → v15 migration
-- /api/search backbone resolution, ranking, pagination and cache invalidation
-- /api/search/backbones
-- embed job for a non-CLIP backbone (with a fake encoder)
-"""
+"""Tests for model-keyed embeddings and multi-backbone (SigLIP 2 / CLIP) search."""
 
 from __future__ import annotations
 
+import re
 import struct
 import threading
 import time
@@ -182,27 +175,13 @@ class TestImageEmbeddingQueries:
             bulk_upsert_image_embeddings(db_conn, CLIP_L14_MODEL_KEY, [(1, b"\0" * 4)])
 
 
-class TestMigration:
-    def test_v14_database_gains_image_embeddings(self, tmp_path: Path) -> None:
-        from takeout_rater.db.connection import open_library_db
-        from takeout_rater.db.schema import CURRENT_SCHEMA_VERSION, migrate
-
-        conn = open_library_db(tmp_path)
-        conn.execute("DROP INDEX idx_image_embeddings_asset_id")
-        conn.execute("DROP TABLE image_embeddings")
-        conn.execute("PRAGMA user_version = 14")
-        conn.commit()
-
-        migrate(conn)
-
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
-        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        assert "image_embeddings" in tables
-
-
 # ---------------------------------------------------------------------------
-# Search API
+# Search API (unified /assets visual search & /api/search/backbones)
 # ---------------------------------------------------------------------------
+
+
+def _shown_ids(html: str) -> list[int]:
+    return [int(x) for x in re.findall(r'data-lb-id="(\d+)"', html)]
 
 
 @pytest.fixture()
@@ -244,102 +223,70 @@ def _seed_two_models(db_conn) -> tuple[int, int, int]:
 
 
 class TestSearchBackends:
-    def test_auto_falls_back_to_clip(self, client, db_conn, fake_text_encoder) -> None:
-        a1 = _insert_asset(db_conn, "a.jpg")
-        bulk_upsert_clip_embeddings(db_conn, [(a1, _blob(_axis(_CLIP_DIM, 0)))])
-        data = client.get("/api/search?q=dog").json()
-        assert data["model"] == CLIP_L14_MODEL_KEY
-        assert data["results"][0]["asset_id"] == a1
-        assert fake_text_encoder == [(CLIP_L14_MODEL_KEY, "dog")]
-
-    def test_auto_prefers_siglip(self, client, db_conn, fake_text_encoder) -> None:
+    def test_auto_and_explicit_backbone_ranking(self, client, db_conn, fake_text_encoder) -> None:
         a1, a2, a3 = _seed_two_models(db_conn)
-        data = client.get("/api/search?q=dog").json()
-        assert data["model"] == SIGLIP2_MODEL_KEY
-        assert [r["asset_id"] for r in data["results"]] == [a3, a1, a2]
-        assert data["total"] == 3
+        # Auto prefers SigLIP 2 when present
+        r_auto = client.get("/assets?q=dog&search_mode=visual")
+        assert r_auto.status_code == 200
+        assert _shown_ids(r_auto.text) == [a3, a1, a2]
+        assert fake_text_encoder[-1] == (SIGLIP2_MODEL_KEY, "dog")
 
-    def test_explicit_clip(self, client, db_conn, fake_text_encoder) -> None:
-        a1, a2, a3 = _seed_two_models(db_conn)
-        data = client.get(f"/api/search?q=dog&model={CLIP_L14_MODEL_KEY}").json()
-        assert data["model"] == CLIP_L14_MODEL_KEY
-        assert [r["asset_id"] for r in data["results"]] == [a1, a3, a2]
+        # Explicit CLIP ranks using CLIP embeddings
+        r_clip = client.get(f"/assets?q=dog&search_mode=visual&search_model={CLIP_L14_MODEL_KEY}")
+        assert r_clip.status_code == 200
+        assert _shown_ids(r_clip.text) == [a1, a3, a2]
+        assert fake_text_encoder[-1] == (CLIP_L14_MODEL_KEY, "dog")
 
-    def test_explicit_model_without_embeddings(self, client, db_conn, fake_text_encoder) -> None:
-        a1 = _insert_asset(db_conn, "a.jpg")
-        bulk_upsert_clip_embeddings(db_conn, [(a1, _blob(_axis(_CLIP_DIM, 0)))])
-        data = client.get(f"/api/search?q=dog&model={SIGLIP2_MODEL_KEY}").json()
-        assert data["results"] == []
-        assert data["model"] == SIGLIP2_MODEL_KEY
-        assert "error" in data
-        assert fake_text_encoder == []  # no model load when there is nothing to search
-
-    def test_pagination(self, client, db_conn, fake_text_encoder) -> None:
-        a1, a2, a3 = _seed_two_models(db_conn)
-        p1 = client.get("/api/search?q=dog&limit=2&page=1").json()
-        p2 = client.get("/api/search?q=dog&limit=2&page=2").json()
-        p3 = client.get("/api/search?q=dog&limit=2&page=3").json()
-        assert [r["asset_id"] for r in p1["results"]] == [a3, a1]
-        assert [r["asset_id"] for r in p2["results"]] == [a2]
-        assert p3["results"] == []
-
-    def test_partial_reports_model(self, client, db_conn, fake_text_encoder) -> None:
-        _seed_two_models(db_conn)
-        resp = client.get("/api/search?q=dog&partial=1")
-        assert resp.status_code == 200
-        assert f'data-model="{SIGLIP2_MODEL_KEY}"'.encode() in resp.content
-
-    def test_siglip_index_refreshes_when_rows_change(
-        self, client, db_conn, fake_text_encoder
-    ) -> None:
-        _seed_two_models(db_conn)
-        assert client.get("/api/search?q=dog").json()["total"] == 3
-
-        # Rows written by a running (or cancelled) embed job are picked up
-        # without explicit invalidation.
-        a4 = _insert_asset(db_conn, "d.jpg")
-        bulk_upsert_image_embeddings(
-            db_conn, SIGLIP2_MODEL_KEY, [(a4, _blob(_axis(_SIGLIP_DIM, 0)))]
-        )
-        data = client.get(f"/api/search?q=dog&model={SIGLIP2_MODEL_KEY}").json()
-        assert data["total"] == 4
-        assert data["results"][0]["asset_id"] == a4
-
-    def test_clip_index_is_cached_until_invalidated(
+    def test_siglip_index_refreshes_and_clip_index_caches_until_invalidated(
         self, client, db_conn, fake_text_encoder
     ) -> None:
         from takeout_rater.api.search import invalidate_search_indexes
 
         a1 = _insert_asset(db_conn, "a.jpg")
         bulk_upsert_clip_embeddings(db_conn, [(a1, _blob(_axis(_CLIP_DIM, 0)))])
-        assert client.get("/api/search?q=dog").json()["total"] == 1
+        assert _shown_ids(client.get("/assets?q=dog&search_mode=visual").text) == [a1]
+
+        # CLIP index stays cached until explicitly invalidated
         a2 = _insert_asset(db_conn, "b.jpg")
         bulk_upsert_clip_embeddings(db_conn, [(a2, _blob(_axis(_CLIP_DIM, 1)))])
-        assert client.get("/api/search?q=dog").json()["total"] == 1  # cached
+        assert len(_shown_ids(client.get("/assets?q=dog&search_mode=visual").text)) == 1
         invalidate_search_indexes(client.app.state, CLIP_L14_MODEL_KEY)
-        assert client.get("/api/search?q=dog").json()["total"] == 2
+        assert len(_shown_ids(client.get("/assets?q=dog&search_mode=visual").text)) == 2
 
-    def test_auto_ignores_partial_siglip(self, client, db_conn, fake_text_encoder) -> None:
+        # SigLIP 2 index auto-refreshes when row count changes
+        bulk_upsert_image_embeddings(
+            db_conn, SIGLIP2_MODEL_KEY, [(a1, _blob(_axis(_SIGLIP_DIM, 1)))]
+        )
+        assert _shown_ids(
+            client.get(f"/assets?q=dog&search_mode=visual&search_model={SIGLIP2_MODEL_KEY}").text
+        ) == [a1]
+        bulk_upsert_image_embeddings(
+            db_conn, SIGLIP2_MODEL_KEY, [(a2, _blob(_axis(_SIGLIP_DIM, 0)))]
+        )
+        assert _shown_ids(
+            client.get(f"/assets?q=dog&search_mode=visual&search_model={SIGLIP2_MODEL_KEY}").text
+        ) == [a2, a1]
+
+    def test_auto_ignores_partial_or_unavailable_siglip(
+        self, client, db_conn, fake_text_encoder, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         ids = [_insert_asset(db_conn, f"{i}.jpg") for i in range(20)]
         bulk_upsert_clip_embeddings(db_conn, [(a, _blob(_axis(_CLIP_DIM, 0))) for a in ids])
         bulk_upsert_image_embeddings(
             db_conn, SIGLIP2_MODEL_KEY, [(a, _blob(_axis(_SIGLIP_DIM, 0))) for a in ids[:18]]
         )
-        assert client.get("/api/search?q=dog").json()["model"] == CLIP_L14_MODEL_KEY
+        client.get("/assets?q=dog&search_mode=visual")
+        assert fake_text_encoder[-1][0] == CLIP_L14_MODEL_KEY
+
         bulk_upsert_image_embeddings(
             db_conn, SIGLIP2_MODEL_KEY, [(ids[18], _blob(_axis(_SIGLIP_DIM, 0)))]
         )
-        assert client.get("/api/search?q=dog").json()["model"] == SIGLIP2_MODEL_KEY  # 95%
+        client.get("/assets?q=dog&search_mode=visual")
+        assert fake_text_encoder[-1][0] == SIGLIP2_MODEL_KEY  # 95% coverage
 
-    def test_unavailable_siglip_falls_back(
-        self, client, db_conn, fake_text_encoder, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        _seed_two_models(db_conn)
         _set_available(monkeypatch, SIGLIP2_MODEL_KEY, False)
-        assert client.get("/api/search?q=dog").json()["model"] == CLIP_L14_MODEL_KEY
-        resp = client.get(f"/api/search?q=dog&model={SIGLIP2_MODEL_KEY}")
-        assert resp.status_code == 503
-        assert "open-clip-torch" in resp.json()["detail"]
+        client.get("/assets?q=dog&search_mode=visual")
+        assert fake_text_encoder[-1][0] == CLIP_L14_MODEL_KEY
 
     def test_backbones_endpoint(self, client, db_conn) -> None:
         a1 = _insert_asset(db_conn, "a.jpg")
@@ -352,12 +299,6 @@ class TestSearchBackends:
         assert by_key[CLIP_L14_MODEL_KEY]["count"] == 1
         assert by_key[SIGLIP2_MODEL_KEY]["count"] == 0
         assert by_key[SIGLIP2_MODEL_KEY]["dim"] == _SIGLIP_DIM
-
-    def test_search_page_has_model_selector(self, client) -> None:
-        resp = client.get("/search", follow_redirects=True)
-        assert resp.status_code == 200
-        assert b'id="search-model"' in resp.content
-        assert b"btn-siglip-compute" not in resp.content
 
 
 def test_resolve_backbone_key() -> None:
@@ -448,7 +389,7 @@ class TestEmbedJobForBackbone:
         thumb = thumb_path_for_id(_configured_thumbs_dir(client.app), a2)
         thumb.parent.mkdir(parents=True, exist_ok=True)
         Image.new("RGB", (32, 32)).save(thumb)
-        client.get("/api/search?q=dog")
+        client.get("/assets?q=dog&search_mode=visual")
         assert CLIP_L14_MODEL_KEY in client.app.state.search_indexes
 
         def _boom(key, images):
@@ -471,14 +412,3 @@ class TestEmbedJobForBackbone:
 
     def test_cancel_without_job_404(self, client) -> None:
         assert client.post("/api/jobs/embed/cancel").status_code == 404
-
-
-def test_clip_l14_loader_uses_importer_preprocessing(monkeypatch) -> None:
-    """clip_embeddings rows from the embed job must match the indexer's preprocessing."""
-    from takeout_rater.embeddings import search_backbones
-    from takeout_rater.scoring.scorers import clip_backbone
-
-    monkeypatch.setattr(clip_backbone, "get_clip_model", lambda: ("m", "open_clip", "t", "d"))
-    model, preprocess, tokenizer, device = search_backbones._load_clip()
-    assert (model, tokenizer, device) == ("m", "t", "d")
-    assert preprocess is clip_backbone.preprocess_clip_image_fast

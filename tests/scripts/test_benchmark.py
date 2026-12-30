@@ -61,6 +61,9 @@ def test_run_benchmark_end_to_end_small_fast(
     """Exercise import + scorer + shared-pass + table + JSON reporting without heavy ML models."""
     bench = _load_benchmark_module()
     monkeypatch.setattr("takeout_rater.scoring.scorers.clip_backbone.is_available", lambda: False)
+    monkeypatch.setattr(
+        "takeout_rater.scoring.scorers.siglip2_backbone.is_available", lambda: False
+    )
 
     json_out = tmp_path / "out" / "report.json"
     rc = bench.main(
@@ -107,6 +110,9 @@ def test_benchmark_imports_uses_fresh_db_when_reusing_work_dir(
 ) -> None:
     bench = _load_benchmark_module()
     monkeypatch.setattr("takeout_rater.scoring.scorers.clip_backbone.is_available", lambda: False)
+    monkeypatch.setattr(
+        "takeout_rater.scoring.scorers.siglip2_backbone.is_available", lambda: False
+    )
 
     photos_dir = tmp_path / "photos"
     work_dir = tmp_path / "work"

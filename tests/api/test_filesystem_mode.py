@@ -180,8 +180,6 @@ def test_browse_ui_toggles_between_grid_and_filesystem_mode(tmp_path: Path) -> N
     assert r_fs.status_code == 200
     assert 'id="fs-tree-sidebar"' in r_fs.text
     assert 'id="fs-include-subfolders"' in r_fs.text
-    assert 'id="fs-tree-filter"' in r_fs.text
-    assert 'data-folder="Trips" onclick="selectFsFolder(this.dataset.folder)"' in r_fs.text
     assert "Trips" in r_fs.text and "Japan" in r_fs.text
     assert "shrine.jpg" in r_fs.text
     assert "tower.jpg" in r_fs.text

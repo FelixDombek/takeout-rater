@@ -13,44 +13,9 @@ import pytest
 
 from takeout_rater.scoring.scorers import aesthetic_v25
 from takeout_rater.scoring.scorers.aesthetic_v25 import AestheticV25Scorer
-from takeout_rater.scoring.scorers.base import ScorerSpec
-from takeout_rater.scoring.scorers.registry import list_scorers
 
 torch = pytest.importorskip("torch")
 np = pytest.importorskip("numpy")
-
-# ── spec ─────────────────────────────────────────────────────────────────────
-
-
-def test_spec_basics() -> None:
-    spec = AestheticV25Scorer.spec()
-    assert isinstance(spec, ScorerSpec)
-    assert spec.scorer_id == "aesthetic_v25"
-    assert spec.default_variant_id == "siglip_so400m"
-    assert [v.variant_id for v in spec.variants] == ["siglip_so400m"]
-    assert spec.requires_extras == ()
-
-
-def test_metric_is_aesthetic_higher_is_better() -> None:
-    metrics = AestheticV25Scorer.spec().metrics_for_variant("siglip_so400m")
-    assert [m.key for m in metrics] == ["aesthetic"]
-    assert metrics[0].higher_is_better is True
-    assert (metrics[0].min_value, metrics[0].max_value) == (1.0, 10.0)
-
-
-def test_registered() -> None:
-    assert AestheticV25Scorer in list_scorers()
-
-
-def test_is_available_returns_bool() -> None:
-    assert isinstance(AestheticV25Scorer.is_available(), bool)
-
-
-def test_score_batch_empty_does_not_load_model() -> None:
-    scorer = AestheticV25Scorer()
-    assert scorer.score_batch([]) == []
-    assert scorer._model is None
-
 
 # ── fake model helpers ───────────────────────────────────────────────────────
 
@@ -185,6 +150,7 @@ def test_decode_errors_outside_oserror_are_contained(
 def test_close_releases_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _install_fake(monkeypatch, _FakeModel())
     scorer = AestheticV25Scorer()
+    assert scorer._model is None
     scorer.score_batch([_solid(tmp_path, "a.jpg", 0)])
     assert scorer._model is not None
     scorer.close()

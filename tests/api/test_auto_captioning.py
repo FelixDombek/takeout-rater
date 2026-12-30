@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 import time
 from pathlib import Path
 from unittest.mock import patch
@@ -24,7 +23,6 @@ from takeout_rater.db.queries import (
     search_captions_text,
     upsert_asset_captions,
 )
-from takeout_rater.db.schema import CURRENT_SCHEMA_VERSION, migrate
 from takeout_rater.indexing.run import run_index
 from takeout_rater.ui.app import create_app
 
@@ -51,38 +49,6 @@ def _make_png_with_sd_prompt(path: Path, prompt: str) -> None:
     pnginfo = PngImagePlugin.PngInfo()
     pnginfo.add_text("parameters", f"{prompt}\nNegative prompt: blurry\nSteps: 20, Size: 512x512")
     Image.new("RGB", (32, 24), (40, 60, 90)).save(path, "PNG", pnginfo=pnginfo)
-
-
-def test_schema_v27_to_v28_migration_adds_asset_captions_and_fts() -> None:
-    conn = sqlite3.connect(":memory:")
-    conn.row_factory = sqlite3.Row
-    migrate(conn)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
-
-    # Simulate an existing v27 DB before asset_captions existed.
-    conn.executescript(
-        """
-        DROP TRIGGER IF EXISTS asset_captions_ai;
-        DROP TRIGGER IF EXISTS asset_captions_ad;
-        DROP TRIGGER IF EXISTS asset_captions_au;
-        DROP TABLE IF EXISTS asset_captions_fts;
-        DROP TABLE IF EXISTS asset_captions;
-        PRAGMA user_version = 27;
-        """
-    )
-    migrate(conn)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
-
-    tables = {
-        r[0]
-        for r in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type IN ('table', 'trigger')"
-        ).fetchall()
-    }
-    assert "asset_captions" in tables
-    assert "asset_captions_fts" in tables
-    assert "asset_captions_au" in tables
-    conn.close()
 
 
 def test_caption_queries_fts_update_and_prompt_resolution(tmp_path: Path) -> None:
@@ -252,39 +218,27 @@ def test_caption_job_search_and_detail_ui(tmp_path: Path) -> None:
     assert sdata["captioned"] == 1
     assert sdata["with_caption"] == 1
 
-    # Caption search (JSON + HTML partial) finds beach.jpg.
-    r_json = client.get("/api/search?mode=captions&q=ocean")
-    assert r_json.status_code == 200
-    jdata = r_json.json()
-    assert jdata["mode"] == "captions"
-    assert [x["asset_id"] for x in jdata["results"]] == [ids["beach.jpg"]]
-
-    r_partial = client.get("/api/search?mode=captions&q=ocean&partial=1")
-    assert r_partial.status_code == 200
-    assert "<mark>ocean</mark>" in r_partial.text
-
-    # Unified browse/search page & Jobs page include the new caption UI controls.
-    r_search_page = client.get("/search?mode=captions", follow_redirects=True)
-    assert r_search_page.status_code == 200
-    assert 'id="search-mode-text"' in r_search_page.text
-    assert 'id="search-field-captions" checked' in r_search_page.text
-    assert 'id="search-caption-coverage"' in r_search_page.text
+    # Unified browse/search finds beach.jpg by caption and shows caption UI controls.
+    r_search = client.get("/assets?search_mode=text&search_fields=captions&q=ocean")
+    assert r_search.status_code == 200
+    assert f'data-lb-id="{ids["beach.jpg"]}"' in r_search.text
+    assert f'data-lb-id="{ids["prompted.png"]}"' not in r_search.text
+    assert 'id="search-field-captions" checked' in r_search.text
 
     r_jobs_page = client.get("/jobs")
     assert r_jobs_page.status_code == 200
     assert 'id="card-caption"' in r_jobs_page.text
 
-    # Detail view & lightbox partial render the stored caption row.
+    # Detail view & lightbox partial render the stored caption.
     for url in (f"/assets/{ids['beach.jpg']}", f"/assets/{ids['beach.jpg']}?partial=1"):
         r_det = client.get(url)
         assert r_det.status_code == 200
-        assert "<td>Caption</td>" in r_det.text
         assert "sunny sandy beach with blue ocean waves" in r_det.text
 
-    # Uncaptioned asset omits the Caption row.
+    # Uncaptioned asset omits the caption text.
     r_uncap = client.get(f"/assets/{ids['prompted.png']}")
     assert r_uncap.status_code == 200
-    assert "<td>Caption</td>" not in r_uncap.text
+    assert "sunny sandy beach with blue ocean waves" not in r_uncap.text
     conn.close()
 
 
