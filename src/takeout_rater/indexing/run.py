@@ -527,7 +527,7 @@ def run_index(
                     _siglip2_warmup_ok.set()
                     return
             _diag_set("siglip2_status", "loading Torch SigLIP 2 model")
-            _model, _pre, _tok, device = get_siglip2_model()
+            _model, _pre, _tok, device = get_siglip2_model(fp16=clip_fp16)
             _siglip2_using_trt = False
             _diag_set(
                 "siglip2_accelerator",

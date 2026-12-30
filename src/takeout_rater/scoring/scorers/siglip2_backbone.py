@@ -35,6 +35,7 @@ _model: Any = None
 _preprocess: Any = None
 _tokenizer: Any = None
 _device: Any = None
+_model_fp16: bool = False
 _trt_sessions: dict[tuple[int, bool], tuple[Any, Any]] = {}
 
 
@@ -87,20 +88,23 @@ def normalize_siglip2_uint8_batch(batch_uint8: Any, device: Any, dtype: Any) -> 
     return x.contiguous()
 
 
-def get_siglip2_model() -> tuple[Any, Any, Any, Any]:
+def get_siglip2_model(fp16: bool | None = None) -> tuple[Any, Any, Any, Any]:
     """Return ``(model, preprocess, tokenizer, device)`` for SigLIP 2.
 
     Loaded lazily on first call (weights are downloaded from the Hugging Face
-    hub on first use, about 4.5 GB) and cached for the life of the process.
-    On CUDA the model runs in float16 to halve memory use.
+    hub on first use, about 4.5 GB) and cached.  On CUDA the model runs in
+    float16 to halve memory use unless FP16 is disabled: *fp16* overrides the
+    Setup setting.  A cached CUDA model of the other precision is reloaded, so
+    FP32 really uses the original weights.
     """
-    global _model, _preprocess, _tokenizer, _device  # noqa: PLW0603
+    global _model, _preprocess, _tokenizer, _device, _model_fp16  # noqa: PLW0603
 
-    if _model is not None:
-        return _model, _preprocess, _tokenizer, _device
+    from takeout_rater.scoring.scorers.trt_utils import use_fp16
+
+    want_fp16 = use_fp16() if fp16 is None else fp16
 
     with _lock:
-        if _model is not None:
+        if _model is not None and (_device.type != "cuda" or _model_fp16 == want_fp16):
             return _model, _preprocess, _tokenizer, _device
 
         from takeout_rater.scoring.scorers.base import ml_import_lock
@@ -114,14 +118,15 @@ def get_siglip2_model() -> tuple[Any, Any, Any, Any]:
             SIGLIP2_MODEL_NAME, pretrained=SIGLIP2_PRETRAINED
         )
         model.eval()
-        if device.type == "cuda":
+        if device.type == "cuda" and want_fp16:
             model = model.half()
         model.to(device)
         tokenizer = open_clip.get_tokenizer(SIGLIP2_MODEL_NAME)
 
         _model, _preprocess, _tokenizer, _device = model, preprocess, tokenizer, device
+        _model_fp16 = want_fp16
 
-    return _model, _preprocess, _tokenizer, _device
+        return _model, _preprocess, _tokenizer, _device
 
 
 def _build_siglip2_onnx_wrapper(cpu_model: Any) -> Any:
@@ -132,7 +137,8 @@ def _build_siglip2_onnx_wrapper(cpu_model: Any) -> Any:
     which TensorRT 10.x miscompiles on dynamic-batch profiles (leaking features
     across images in the same batch).  Splitting with 4D ``chunk(K, dim=-1)``
     followed by ``reshape(B, N, H, D).transpose(1, 2)`` is mathematically
-    identical and compiles cleanly in TensorRT FP16/FP32.
+    identical and compiles cleanly in TensorRT FP16.  FP32 batches are still
+    corrupted, see :func:`get_siglip2_trt_session`.
     """
     import torch
 
@@ -225,7 +231,7 @@ def get_siglip2_trt_session(
     ``~/.takeout_rater/cache/onnxruntime-siglip2`` and builds/caches a TensorRT
     engine for batch sizes ``1..max_batch_size``.  Never loads the 4.5 GB
     PyTorch vision+text checkpoint onto CUDA, keeping VRAM lean.  Returns
-    ``None`` when TensorRT is unavailable or disabled.
+    ``None`` when TensorRT is unavailable or disabled, or when FP32 is requested.
     """
     from takeout_rater.config import get_model_cache_dir
     from takeout_rater.scoring.scorers.trt_utils import (
@@ -278,11 +284,6 @@ def get_siglip2_trt_session(
                     input_name=SIGLIP2_IMAGE_INPUT_NAME,
                     output_name=SIGLIP2_IMAGE_OUTPUT_NAME,
                 )
-                # Remove legacy v1 ONNX (which had 5D QKV permute causing TRT batch
-                # corruption) so we don't keep an extra ~1.7 GB broken graph on disk.
-                legacy_onnx = cache_dir / _LEGACY_SIGLIP2_ONNX_FILENAME
-                if legacy_onnx.is_file():
-                    legacy_onnx.unlink(missing_ok=True)
                 del wrapper, cpu_model
                 gc.collect()
             except Exception:  # noqa: BLE001
@@ -291,6 +292,10 @@ def get_siglip2_trt_session(
                     exc_info=True,
                 )
                 return None
+
+        # Remove the legacy v1 ONNX (5D QKV permute, corrupts TensorRT batches) so we
+        # don't keep a broken graph on disk, also when v2 was already exported.
+        (cache_dir / _LEGACY_SIGLIP2_ONNX_FILENAME).unlink(missing_ok=True)
 
         session_info = create_trt_session(
             onnx_path,
@@ -348,14 +353,11 @@ def encode_siglip2_uint8_batch(
             norms = np.linalg.norm(out, axis=-1, keepdims=True)
             return out / np.maximum(norms, 1e-12)
 
-    model, _preprocess, _tokenizer, device = get_siglip2_model()
+    model, _preprocess, _tokenizer, device = get_siglip2_model(fp16=fp16)
     try:
         dtype = next(model.parameters()).dtype
     except (StopIteration, AttributeError):
         dtype = torch.float32
-    if fp16 is False and getattr(device, "type", str(device)) == "cuda":
-        # Respect explicit FP32 override if caller asked for it
-        pass
 
     def _run_pt(sub: Any) -> Any:
         oom = False

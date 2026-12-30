@@ -238,6 +238,8 @@ def test_siglip2_trt_session_does_not_deadlock_when_singleton_uninitialized(
     onnx_dir = tmp_path / "onnxruntime-siglip2"
     onnx_dir.mkdir(parents=True, exist_ok=True)
     (onnx_dir / siglip2_backbone.SIGLIP2_ONNX_FILENAME).write_bytes(b"fake-onnx")
+    legacy_onnx = onnx_dir / siglip2_backbone._LEGACY_SIGLIP2_ONNX_FILENAME
+    legacy_onnx.write_bytes(b"broken-onnx")
     monkeypatch.setattr("takeout_rater.config.get_model_cache_dir", lambda _sub: onnx_dir)
 
     seen_fp16: list[bool | None] = []
@@ -255,6 +257,7 @@ def test_siglip2_trt_session_does_not_deadlock_when_singleton_uninitialized(
     )
     res_fp16 = siglip2_backbone.get_siglip2_trt_session(max_batch_size=16)
     assert res_fp16 is not None
+    assert not legacy_onnx.exists()
 
     # Toggling FP16 off in Setup must NOT reuse the FP16 session and must fall
     # back to PyTorch (returning None) to avoid TensorRT 10.16's FP32 dynamic-batch
@@ -346,3 +349,47 @@ def test_siglip2_onnx_wrapper_matches_timm_and_avoids_5d_transpose(tmp_path: Pat
         if node.op_type == "Transpose":
             perm = next((list(a.ints) for a in node.attribute if a.name == "perm"), [])
             assert len(perm) <= 4, f"Unexpected {len(perm)}D Transpose {node.name}: perm={perm}"
+
+
+@pytest.mark.parametrize("fp16", [True, False])
+def test_siglip2_torch_model_honors_requested_precision(
+    monkeypatch: pytest.MonkeyPatch, fp16: bool
+) -> None:
+    torch = pytest.importorskip("torch")
+    open_clip = pytest.importorskip("open_clip")
+
+    from takeout_rater.scoring.scorers import siglip2_backbone
+
+    class _FakeModel:
+        def __init__(self) -> None:
+            self.halved = False
+
+        def eval(self) -> None:
+            pass
+
+        def half(self) -> _FakeModel:
+            self.halved = True
+            return self
+
+        def to(self, _device: Any) -> None:
+            pass
+
+    for name in ("_model", "_preprocess", "_tokenizer", "_device"):
+        monkeypatch.setattr(siglip2_backbone, name, None)
+    monkeypatch.setattr(siglip2_backbone, "_model_fp16", False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        open_clip,
+        "create_model_and_transforms",
+        lambda *_a, **_k: (_FakeModel(), None, object()),
+    )
+    monkeypatch.setattr(open_clip, "get_tokenizer", lambda _name: object())
+    monkeypatch.setattr(trt_utils, "use_fp16", lambda: fp16)
+
+    first = siglip2_backbone.get_siglip2_model()[0]
+    assert first.halved is fp16
+    assert siglip2_backbone.get_siglip2_model()[0] is first
+
+    other = siglip2_backbone.get_siglip2_model(fp16=not fp16)[0]
+    assert other is not first
+    assert other.halved is not fp16
