@@ -22,6 +22,8 @@
     border-radius: 8px;
     padding: 2rem 2.5rem;
   }
+  .btn-quit { float: right; color: #c0392b; border-color: #e6b0aa; }
+  .btn-quit:hover { background: #fde8e8; }
   .setup-card h1 { font-size: 1.4rem; margin-bottom: 0.5rem; }
   .setup-card p  { color: #555; margin-bottom: 1.25rem; line-height: 1.6; }
 
@@ -163,6 +165,9 @@
 
 <div class="setup-main sidebar-main">
 <div class="setup-card">
+  {% if can_quit %}
+  <button class="btn btn-quit" id="btn-quit" title="Stop the takeout-rater server">⏻ Quit</button>
+  {% endif %}
   <h1>📁 Select your photos folder</h1>
   <p>
     takeout-rater needs to know where your photo albums live.<br>
@@ -484,6 +489,28 @@
       if (e.key === 'Enter') { btnSave.click(); }
     });
   });
+
+  var btnQuit = document.getElementById('btn-quit');
+  if (btnQuit) {
+    btnQuit.addEventListener('click', function () {
+      if (!confirm('Stop the takeout-rater server? Running jobs are cancelled.')) return;
+      btnQuit.disabled = true;
+      fetch('/api/server/shutdown', {
+        method: 'POST',
+        headers: { 'X-Takeout-Rater': 'shutdown' }
+      }).then(function (resp) {
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        document.body.innerHTML =
+          '<p style="margin:3rem auto;text-align:center;font-size:1.1rem;">' +
+          'takeout-rater has stopped. You can close this tab.</p>';
+        // Only works for tabs opened by a script; otherwise the message stays.
+        window.close();
+      }).catch(function (err) {
+        btnQuit.disabled = false;
+        alert('Could not stop the server: ' + err.message);
+      });
+    });
+  }
 })();
 </script>
 {% endblock %}

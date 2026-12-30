@@ -204,6 +204,7 @@ def create_app(
                 "app_dir": str(get_app_dir()),
                 "known_libraries": list_libraries(),
                 "performance": get_performance_settings(),
+                "can_quit": getattr(request.app.state, "request_shutdown", None) is not None,
             },
         )
 
