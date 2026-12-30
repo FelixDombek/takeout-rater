@@ -16,14 +16,14 @@ from takeout_rater.tagging import wd_tagger
 def released(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
     """Reset the idle state and record releases instead of performing them."""
     calls: list[bool] = []
-    monkeypatch.setattr(gpu_idle, "_release_models", lambda: calls.append(True))
+    monkeypatch.setattr(gpu_idle, "_release_models", lambda: calls.append(True) or True)
     monkeypatch.setattr(gpu_idle, "_used_since_release", False)
     monkeypatch.setattr(gpu_idle, "_requests_in_flight", 0)
     return calls
 
 
 def _app(**running: bool) -> SimpleNamespace:
-    jobs = {name: SimpleNamespace(running=value) for name, value in running.items()}
+    jobs = {name: SimpleNamespace(job_type=name, running=value) for name, value in running.items()}
     return SimpleNamespace(state=SimpleNamespace(jobs=jobs))
 
 
@@ -108,3 +108,29 @@ def test_released_tagger_returns_to_the_gpu(monkeypatch: pytest.MonkeyPatch) -> 
     model.cpu.assert_called_once()
     assert wd_tagger._get_wd_model()[0] is model
     model.to.assert_called_once_with(device)
+
+
+def test_detached_job_blocks_a_release(released: list[bool]) -> None:
+    app = _app()
+    app.state.detached_jobs = [SimpleNamespace(job_type="embed", running=True)]
+    gpu_idle.mark_used()
+    assert not gpu_idle.release_if_idle(app, 0)
+    assert released == []
+
+
+def test_model_being_loaded_is_skipped_and_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = MagicMock()
+    monkeypatch.setattr(clip_backbone, "_clip_model", model)
+    monkeypatch.setattr(clip_backbone, "_device", SimpleNamespace(type="cuda"))
+    monkeypatch.setattr(clip_backbone, "_offloaded", False)
+    monkeypatch.setattr(gpu_idle, "_used_since_release", False)
+    monkeypatch.setattr(gpu_idle, "_requests_in_flight", 0)
+    monkeypatch.setattr(gpu_idle, "_MODEL_MODULES", (clip_backbone.__name__,))
+    gpu_idle.mark_used()
+
+    with clip_backbone._lock:  # a loader holds this while it downloads
+        gpu_idle.release_if_idle(_app(), 0)
+    model.cpu.assert_not_called()
+
+    assert gpu_idle.release_if_idle(_app(), 0)
+    model.cpu.assert_called_once()

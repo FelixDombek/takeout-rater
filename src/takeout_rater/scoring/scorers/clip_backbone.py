@@ -123,13 +123,21 @@ def get_clip_model() -> tuple[Any, Any, Any, Any]:
     return _clip_model, _preprocess, _tokenizer, _device
 
 
-def release_gpu_memory() -> None:
-    """Move the cached model to system RAM until it is next requested."""
+def release_gpu_memory() -> bool:
+    """Move the cached model to system RAM until it is next requested.
+
+    Returns ``False`` without waiting if a model is being loaded.
+    """
     global _offloaded  # noqa: PLW0603
-    with _lock:
+    if not _lock.acquire(blocking=False):
+        return False
+    try:
         if _clip_model is not None and _device.type == "cuda" and not _offloaded:
             _clip_model.cpu()
             _offloaded = True
+    finally:
+        _lock.release()
+    return True
 
 
 def export_clip_image_onnx(cache_dir: Path) -> Path:

@@ -99,13 +99,21 @@ def _load_tag_table(csv_path: Path) -> list[tuple[str, int]]:
     return rows
 
 
-def release_gpu_memory() -> None:
-    """Move the cached model to system RAM until it is next requested."""
+def release_gpu_memory() -> bool:
+    """Move the cached model to system RAM until it is next requested.
+
+    Returns ``False`` without waiting if a model is being loaded.
+    """
     global _OFFLOADED  # noqa: PLW0603
-    with _MODEL_LOCK:
+    if not _MODEL_LOCK.acquire(blocking=False):
+        return False
+    try:
         if _CACHED_BUNDLE is not None and _CACHED_BUNDLE[1].type == "cuda" and not _OFFLOADED:
             _CACHED_BUNDLE[0].cpu()
             _OFFLOADED = True
+    finally:
+        _MODEL_LOCK.release()
+    return True
 
 
 def _get_wd_model() -> tuple[Any, Any, list[tuple[str, int]]]:

@@ -397,14 +397,22 @@ def encode_siglip2_uint8_batch(
     return _run_pt(batch_uint8)
 
 
-def release_gpu_memory() -> None:
-    """Drop TensorRT sessions and move the cached model to system RAM."""
+def release_gpu_memory() -> bool:
+    """Drop TensorRT sessions and move the cached model to system RAM.
+
+    Returns ``False`` without waiting if a model is being loaded.
+    """
     global _offloaded  # noqa: PLW0603
-    with _lock:
+    if not _lock.acquire(blocking=False):
+        return False
+    try:
         _trt_sessions.clear()
         if _model is not None and _device.type == "cuda" and not _offloaded:
             _model.cpu()
             _offloaded = True
+    finally:
+        _lock.release()
+    return True
 
 
 def clear_siglip2_trt_sessions() -> None:
