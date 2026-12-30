@@ -161,27 +161,23 @@ def test_adapters_recover_from_oom_and_propagate_fatal_errors(tmp_path: Path, ki
     """Every adapter halves batches on CUDA OOM and re-raises unrecoverable RuntimeErrors."""
     paths = _make_images(tmp_path, 4)
 
-    # 1) CUDA OOM on batch of 4 -> empties cache, splits to 2+2, returns real scores (not 0.0).
+    # 1) CUDA OOM on batch of 4 -> releases cache, splits to 2+2, returns real scores (not 0.0).
     scorer, key, expected, extra_ctx = _build_mocked_adapter(kind, "oom_split")
-    with (
-        extra_ctx,
-        patch("torch.cuda.is_available", return_value=True),
-        patch("torch.cuda.empty_cache") as mock_empty,
-    ):
+    mod = type(scorer).__module__
+    with extra_ctx, patch(f"{mod}.release_cuda_cache") as mock_release:
         results = scorer.score_batch(paths)
-    assert mock_empty.call_count >= 1
+    assert mock_release.call_count >= 1
     assert [r[key] for r in results] == pytest.approx([expected] * 4, abs=1e-3)
 
-    # 2) CUDA OOM at batch size 1 -> empties cache and raises (never silently writes default).
+    # 2) CUDA OOM at batch size 1 -> releases cache and raises (never silently writes default).
     scorer_bs1, _, _, extra_ctx_bs1 = _build_mocked_adapter(kind, "oom_bs1")
     with (
         extra_ctx_bs1,
-        patch("torch.cuda.is_available", return_value=True),
-        patch("torch.cuda.empty_cache") as mock_empty_bs1,
+        patch(f"{mod}.release_cuda_cache") as mock_release_bs1,
         pytest.raises(RuntimeError, match="out of memory"),
     ):
         scorer_bs1.score_batch(paths[:1])
-    assert mock_empty_bs1.call_count >= 1
+    assert mock_release_bs1.call_count >= 1
 
     # 3) Non-OOM RuntimeError -> raises immediately instead of poisoning scores.
     scorer_fatal, _, _, extra_ctx_fatal = _build_mocked_adapter(kind, "fatal")
