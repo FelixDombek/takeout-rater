@@ -44,6 +44,7 @@ window.InfiniteGrid = (function () {
         sentinel.textContent = 'Loading more photos\u2026';
         sentinel.style.display = '';
       }
+      var succeeded = false;
       fetch(buildUrl(nextPage))
         .then(function (r) {
           if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -60,19 +61,30 @@ window.InfiniteGrid = (function () {
           });
           grid.appendChild(frag);
           nextPage += 1;
+          succeeded = true;
           if (!hasMore && sentinel) sentinel.style.display = 'none';
         })
         .catch(function () {
-          if (sentinel) sentinel.textContent = 'Could not load more photos. Scroll to retry.';
+          if (sentinel) {
+            sentinel.textContent = 'Could not load more photos. Click or scroll to retry.';
+            sentinel.style.cursor = 'pointer';
+          }
         })
         .finally(function () {
           loading = false;
           flushCallbacks();
-          if (hasMore && sentinel) {
+          if (succeeded && hasMore && sentinel) {
+            sentinel.style.cursor = '';
             var rect = sentinel.getBoundingClientRect();
             if (rect.top < window.innerHeight + 600) loadNextPage();
           }
         });
+    }
+
+    if (sentinel) {
+      sentinel.addEventListener('click', function () {
+        if (hasMore && !loading) loadNextPage();
+      });
     }
 
     if (hasMore && sentinel && typeof IntersectionObserver !== 'undefined') {
