@@ -26,6 +26,7 @@ SIGLIP2_EMBEDDING_DIM = 1152
 SIGLIP2_IMAGE_SIZE = 256
 SIGLIP2_IMAGE_INPUT_NAME = "image"
 SIGLIP2_IMAGE_OUTPUT_NAME = "embedding"
+SIGLIP2_ONNX_FILENAME = "siglip2_so400m_256_image_encoder_v2_opset18.onnx"
 
 _log = logging.getLogger(__name__)
 _lock = threading.Lock()
@@ -33,6 +34,7 @@ _model: Any = None
 _preprocess: Any = None
 _tokenizer: Any = None
 _device: Any = None
+_model_fp16: bool = False
 _trt_sessions: dict[tuple[int, bool], tuple[Any, Any]] = {}
 
 
@@ -85,20 +87,23 @@ def normalize_siglip2_uint8_batch(batch_uint8: Any, device: Any, dtype: Any) -> 
     return x.contiguous()
 
 
-def get_siglip2_model() -> tuple[Any, Any, Any, Any]:
+def get_siglip2_model(fp16: bool | None = None) -> tuple[Any, Any, Any, Any]:
     """Return ``(model, preprocess, tokenizer, device)`` for SigLIP 2.
 
     Loaded lazily on first call (weights are downloaded from the Hugging Face
-    hub on first use, about 4.5 GB) and cached for the life of the process.
-    On CUDA the model runs in float16 to halve memory use.
+    hub on first use, about 4.5 GB) and cached.  On CUDA the model runs in
+    float16 to halve memory use unless FP16 is disabled: *fp16* overrides the
+    Setup setting.  A cached CUDA model of the other precision is reloaded, so
+    FP32 really uses the original weights.
     """
-    global _model, _preprocess, _tokenizer, _device  # noqa: PLW0603
+    global _model, _preprocess, _tokenizer, _device, _model_fp16  # noqa: PLW0603
 
-    if _model is not None:
-        return _model, _preprocess, _tokenizer, _device
+    from takeout_rater.scoring.scorers.trt_utils import use_fp16
+
+    want_fp16 = use_fp16() if fp16 is None else fp16
 
     with _lock:
-        if _model is not None:
+        if _model is not None and (_device.type != "cuda" or _model_fp16 == want_fp16):
             return _model, _preprocess, _tokenizer, _device
 
         from takeout_rater.scoring.scorers.base import ml_import_lock
@@ -112,14 +117,106 @@ def get_siglip2_model() -> tuple[Any, Any, Any, Any]:
             SIGLIP2_MODEL_NAME, pretrained=SIGLIP2_PRETRAINED
         )
         model.eval()
-        if device.type == "cuda":
+        if device.type == "cuda" and want_fp16:
             model = model.half()
         model.to(device)
         tokenizer = open_clip.get_tokenizer(SIGLIP2_MODEL_NAME)
 
         _model, _preprocess, _tokenizer, _device = model, preprocess, tokenizer, device
+        _model_fp16 = want_fp16
 
-    return _model, _preprocess, _tokenizer, _device
+        return _model, _preprocess, _tokenizer, _device
+
+
+def _build_siglip2_onnx_wrapper(cpu_model: Any) -> Any:
+    """Build a TensorRT-safe ONNX export wrapper for SigLIP 2's vision tower.
+
+    ``timm``'s default :class:`Attention` and :class:`AttentionPoolLatent` split
+    QKV / KV via 5D ``reshape(B, N, K, H, D).permute(2, 0, 3, 1, 4).unbind(0)``,
+    which TensorRT 10.x miscompiles on dynamic-batch profiles (leaking features
+    across images in the same batch).  Splitting with 4D ``chunk(K, dim=-1)``
+    followed by ``reshape(B, N, H, D).transpose(1, 2)`` is mathematically
+    identical and compiles cleanly in TensorRT FP16.  FP32 batches are still
+    corrupted, see :func:`get_siglip2_trt_session`.
+    """
+    import torch
+
+    visual = getattr(cpu_model, "visual", None)
+    trunk = getattr(visual, "trunk", None)
+    if (
+        visual is None
+        or trunk is None
+        or not hasattr(trunk, "blocks")
+        or getattr(trunk, "attn_pool", None) is None
+    ):
+
+        class _FallbackSiglip2ImageWrapper(torch.nn.Module):
+            def __init__(self, inner: Any) -> None:
+                super().__init__()
+                self.inner = inner
+
+            def forward(self, image: Any) -> Any:
+                feats = self.inner.encode_image(image)
+                return feats / feats.norm(dim=-1, keepdim=True)
+
+        return _FallbackSiglip2ImageWrapper(cpu_model)
+
+    class _Siglip2TrtImageWrapper(torch.nn.Module):
+        def __init__(self, inner_visual: Any) -> None:
+            super().__init__()
+            self.trunk = inner_visual.trunk
+            self.head = inner_visual.head
+
+        @staticmethod
+        def _run_attn(attn_mod: Any, x: Any) -> Any:
+            bsz, seq_len, channels = x.shape
+            num_heads, head_dim = attn_mod.num_heads, attn_mod.head_dim
+            q, k, v = attn_mod.qkv(x).chunk(3, dim=-1)
+            q = attn_mod.q_norm(q.reshape(bsz, seq_len, num_heads, head_dim).transpose(1, 2))
+            k = attn_mod.k_norm(k.reshape(bsz, seq_len, num_heads, head_dim).transpose(1, 2))
+            v = v.reshape(bsz, seq_len, num_heads, head_dim).transpose(1, 2)
+            attn = ((q * attn_mod.scale) @ k.transpose(-2, -1)).softmax(dim=-1)
+            out = (attn @ v).transpose(1, 2).reshape(bsz, seq_len, channels)
+            return attn_mod.proj(out)
+
+        @staticmethod
+        def _run_attn_pool(ap: Any, x: Any) -> Any:
+            bsz, seq_len, channels = x.shape
+            num_heads, head_dim = ap.num_heads, ap.head_dim
+            if ap.pos_embed is not None:
+                x = x + ap.pos_embed.unsqueeze(0).to(x.dtype)
+            q = ap.q(ap.latent).reshape(1, ap.latent_len, num_heads, head_dim).transpose(1, 2)
+            k, v = ap.kv(x).chunk(2, dim=-1)
+            k = k.reshape(bsz, seq_len, num_heads, head_dim).transpose(1, 2)
+            v = v.reshape(bsz, seq_len, num_heads, head_dim).transpose(1, 2)
+            q, k = ap.q_norm(q), ap.k_norm(k)
+            attn = ((q * ap.scale) @ k.transpose(-2, -1)).softmax(dim=-1)
+            out = (attn @ v).transpose(1, 2).reshape(bsz, ap.latent_len, channels)
+            out = ap.proj(out)
+            out = out + ap.mlp(ap.norm(out))
+            if ap.pool == "token":
+                out = out[:, 0]
+            elif ap.pool == "avg":
+                out = out.mean(1)
+            return out
+
+        def forward(self, image: Any) -> Any:
+            t = self.trunk
+            x = t.patch_embed(image)
+            x = t._pos_embed(x)
+            x = t.patch_drop(x)
+            x = t.norm_pre(x)
+            for blk in t.blocks:
+                x = x + blk.ls1(self._run_attn(blk.attn, blk.norm1(x)))
+                x = x + blk.ls2(blk.mlp(blk.norm2(x)))
+            x = t.norm(x)
+            x = self._run_attn_pool(t.attn_pool, x)
+            x = t.fc_norm(x)
+            x = t.head(x)
+            x = self.head(x)
+            return x / x.norm(dim=-1, keepdim=True)
+
+    return _Siglip2TrtImageWrapper(visual)
 
 
 def get_siglip2_trt_session(
@@ -133,7 +230,7 @@ def get_siglip2_trt_session(
     ``~/.takeout_rater/cache/onnxruntime-siglip2`` and builds/caches a TensorRT
     engine for batch sizes ``1..max_batch_size``.  Never loads the 4.5 GB
     PyTorch vision+text checkpoint onto CUDA, keeping VRAM lean.  Returns
-    ``None`` when TensorRT is unavailable or disabled.
+    ``None`` when TensorRT is unavailable or disabled, or when FP32 is requested.
     """
     from takeout_rater.config import get_model_cache_dir
     from takeout_rater.scoring.scorers.trt_utils import (
@@ -148,6 +245,12 @@ def get_siglip2_trt_session(
 
     max_bs = max(1, int(max_batch_size))
     use_half = use_fp16() if fp16 is None else fp16
+    if not use_half:
+        # TensorRT 10.16 silently corrupts dynamic-batch (>1) outputs on
+        # self-attention + latent cross-attention graphs in FP32 (even with 4D
+        # QKV splitting and opt_level=0).  In FP16, the 4D wrapper fuses onto
+        # the clean FP16 MHA path; for explicit FP32, fall back to PyTorch.
+        return None
     cache_key = (max_bs, use_half)
     if cache_key in _trt_sessions:
         return _trt_sessions[cache_key]
@@ -157,7 +260,7 @@ def get_siglip2_trt_session(
             return _trt_sessions[cache_key]
 
         cache_dir = get_model_cache_dir("onnxruntime-siglip2")
-        onnx_path = cache_dir / "siglip2_so400m_256_image_encoder_opset18.onnx"
+        onnx_path = cache_dir / SIGLIP2_ONNX_FILENAME
 
         if not (onnx_path.is_file() and onnx_path.stat().st_size > 0):
             try:
@@ -169,26 +272,18 @@ def get_siglip2_trt_session(
                 )
                 cpu_model.eval()
 
-                class _Siglip2ImageWrapper(torch.nn.Module):
-                    def __init__(self, inner: Any) -> None:
-                        super().__init__()
-                        self.inner = inner
-
-                    def forward(self, image: Any) -> Any:
-                        feats = self.inner.encode_image(image)
-                        return feats / feats.norm(dim=-1, keepdim=True)
-
+                wrapper = _build_siglip2_onnx_wrapper(cpu_model).eval()
                 dummy = torch.zeros(
                     (1, 3, SIGLIP2_IMAGE_SIZE, SIGLIP2_IMAGE_SIZE), dtype=torch.float32
                 )
                 export_onnx_cached(
-                    _Siglip2ImageWrapper(cpu_model),
+                    wrapper,
                     dummy,
                     onnx_path,
                     input_name=SIGLIP2_IMAGE_INPUT_NAME,
                     output_name=SIGLIP2_IMAGE_OUTPUT_NAME,
                 )
-                del cpu_model
+                del wrapper, cpu_model
                 gc.collect()
             except Exception:  # noqa: BLE001
                 _log.warning(
@@ -253,14 +348,11 @@ def encode_siglip2_uint8_batch(
             norms = np.linalg.norm(out, axis=-1, keepdims=True)
             return out / np.maximum(norms, 1e-12)
 
-    model, _preprocess, _tokenizer, device = get_siglip2_model()
+    model, _preprocess, _tokenizer, device = get_siglip2_model(fp16=fp16)
     try:
         dtype = next(model.parameters()).dtype
     except (StopIteration, AttributeError):
         dtype = torch.float32
-    if fp16 is False and getattr(device, "type", str(device)) == "cuda":
-        # Respect explicit FP32 override if caller asked for it
-        pass
 
     def _run_pt(sub: Any) -> Any:
         oom = False
