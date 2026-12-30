@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -13,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from takeout_rater import gpu_idle
 from takeout_rater.api.albums import router as albums_router
 from takeout_rater.api.assets import router as assets_router
 from takeout_rater.api.clip_routes import router as clip_router
@@ -105,13 +108,26 @@ def create_app(
     Returns:
         A configured :class:`FastAPI` application instance.
     """
+
+    @contextlib.asynccontextmanager
+    async def _lifespan(running: FastAPI) -> AsyncIterator[None]:
+        stop = gpu_idle.start_watcher(running)
+        try:
+            yield
+        finally:
+            if stop is not None:
+                stop.set()
+
     app = FastAPI(
+        lifespan=_lifespan,
         title="takeout-rater",
         description="Local photo library browser",
         version="0.1.0",
         docs_url=None,  # disable Swagger UI in production use
         redoc_url=None,
     )
+
+    app.add_middleware(gpu_idle.RequestTracker)
 
     # Attach shared state (may be None when not yet configured)
     app.state.db_conn = db_conn

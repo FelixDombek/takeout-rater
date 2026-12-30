@@ -23,6 +23,7 @@ from typing import Any
 
 from PIL import Image
 
+from takeout_rater import gpu_idle
 from takeout_rater.db.queries import (
     bulk_upsert_asset_tags,
     list_assets_for_tagging,
@@ -65,6 +66,7 @@ _KAOMOJI: frozenset[str] = frozenset(
 
 _MODEL_LOCK = threading.Lock()
 _CACHED_BUNDLE: tuple[Any, Any, list[tuple[str, int]]] | None = None
+_OFFLOADED = False
 
 
 def is_available() -> bool:
@@ -97,14 +99,35 @@ def _load_tag_table(csv_path: Path) -> list[tuple[str, int]]:
     return rows
 
 
+def release_gpu_memory() -> bool:
+    """Move the cached model to system RAM until it is next requested.
+
+    Returns ``False`` without waiting if a model is being loaded.
+    """
+    global _OFFLOADED  # noqa: PLW0603
+    if not _MODEL_LOCK.acquire(blocking=False):
+        return False
+    try:
+        if _CACHED_BUNDLE is not None and _CACHED_BUNDLE[1].type == "cuda" and not _OFFLOADED:
+            _CACHED_BUNDLE[0].cpu()
+            _OFFLOADED = True
+    finally:
+        _MODEL_LOCK.release()
+    return True
+
+
 def _get_wd_model() -> tuple[Any, Any, list[tuple[str, int]]]:
     """Lazily load and cache ``(model, device, tag_table)``."""
-    global _CACHED_BUNDLE
-    if _CACHED_BUNDLE is not None:
+    global _CACHED_BUNDLE, _OFFLOADED  # noqa: PLW0603
+    gpu_idle.mark_used()
+    if _CACHED_BUNDLE is not None and not _OFFLOADED:
         return _CACHED_BUNDLE
 
     with _MODEL_LOCK:
         if _CACHED_BUNDLE is not None:
+            if _OFFLOADED:
+                _CACHED_BUNDLE[0].to(_CACHED_BUNDLE[1])
+                _OFFLOADED = False
             return _CACHED_BUNDLE
 
         with ml_import_lock():
@@ -124,6 +147,7 @@ def _get_wd_model() -> tuple[Any, Any, list[tuple[str, int]]]:
             model.half()
 
         _CACHED_BUNDLE = (model, device, tag_table)
+        _OFFLOADED = False
         _log.info("Loaded WD tagger (%d tags) on %s.", len(tag_table), device)
         return _CACHED_BUNDLE
 
