@@ -1,170 +1,117 @@
-# takeout-rater
+# 🌅 takeout-rater
 
-Aesthetics scoring orchestrator for image libraries, e.g. Google Photos Takeout folders.
+Local-first photo library explorer, aesthetics scorer, and smart organizer for image folders (such as Google Photos Takeout exports).
 
-Point it at the directory containing your images or albums of images, e.g. `Takeout/Google Fotos`,
-and give it a location to build its database, a directory called `takeout-rater/` with a SQLite library, thumbnail cache,
-and exports, and it will give you access to tools such as:
-
- - Library and album browsing
- - Several aesthetics scorers
- - Semantic search with SigLIP 2 (multilingual, opt-in embedding pass from the Search page) or CLIP ViT-L/14
- - Text-in-photo search (OCR with RapidOCR + SQLite FTS5)
- - Face detection and grouping
-
-and much more.
-
----
-
-## Quickstart (one command)
-
-```bash
-git clone https://github.com/FelixDombek/takeout-rater.git
-cd takeout-rater
-
-./run
-```
-
-The launcher will:
-1. Create a local Python virtual environment (`.venv/`) and install dependencies on first run.
-2. Start the local web server.
-3. Open your browser automatically.
-
-**First time:** the browser will show a setup page.
-Click **Browse…** (or type the path) to select the directory that contains your photos or album folders, then click **Save & continue**.
-
-After indexing (see below), the browser shows your full photo library.
-
-### Changing the Takeout folder path
-
-Open the browser and navigate to **http://127.0.0.1:8765/setup**,
-or click the ⚙ setup link in the header when present.
-Enter the new path and click **Save & continue**.
-
----
-
-## What it does
-
-- **Indexes** your photo library in place (read-only)
-- **Scores** photos using pluggable scorers (aesthetic quality, media type, …)
-- **Browses** your library via a local web UI with sorting and filters (favorites, filename regex, place, excluded folders)
-- **Maps** geotagged photos with a timeline to explore where you were when
-- **Names places** from GPS (country / region / city, fully offline via GeoNames) so you can filter by place
-- **Finds trips and events** from photo times and GPS (trips away from home, photo bursts), with place names and a cover photo; a Story view splits each trip into chapters where the scene changes (CLIP)
-- **Charts your moods over time** (happy, peaceful, cozy … or your own words) from the image embeddings, and shows the most typical photos per mood and period
-- **Groups faces into people**, detected locally or imported with their names from an Immich server
-- **Works with Immich**: an [add-on for the Immich server](immich-addon/README.md) shows the scores there, with a Ratings page and a search bar that filter and sort by them
-- **Exports** your best photos (top-N, or best-of-cluster) to a folder, optionally sorted
-  into sub-folders by CLIP category (e.g. `Nature/Beach`), trip, or place
-
-See [`docs/design.md`](docs/design.md) for the full architecture overview.
+Point it at your photo directory (e.g. `Takeout/Google Photos`) and choose a separate location for its state directory (`takeout-rater/`, holding the SQLite database, thumbnail cache, and exports). Your original photo folder stays untouched unless you explicitly queue photos for safe removal to the OS Trash.
 
 ---
 
 ## Screenshots
 
-| 📷 Browse | 🔗 Clusters |
-|:---------:|:-----------:|
-| [![Browse](docs/screenshots/browse.png)](docs/screenshots/browse.png) | [![Clusters](docs/screenshots/clusters.png)](docs/screenshots/clusters.png) |
-| **🎯 Scoring** | **⚙ Jobs** |
-| [![Scoring](docs/screenshots/scoring.png)](docs/screenshots/scoring.png) | [![Jobs](docs/screenshots/jobs.png)](docs/screenshots/jobs.png) |
-| **🗺️ Map** | **🎭 Moods** |
-| [![Map](docs/screenshots/map.png)](docs/screenshots/map.png) | [![Moods](docs/screenshots/moods.png)](docs/screenshots/moods.png) |
+| 🌅 Browse & Search | 🖼️ Detail & Score Tree |
+|:------------------:|:----------------------:|
+| [![Browse & Search](docs/screenshots/browse.png)](docs/screenshots/browse.png) | [![Detail & Score Tree](docs/screenshots/detail.png)](docs/screenshots/detail.png) |
+| **✨ Smart Albums** | **🌍 Map** |
+| [![Smart Albums](docs/screenshots/smart-albums.png)](docs/screenshots/smart-albums.png) | [![Map](docs/screenshots/map.png)](docs/screenshots/map.png) |
+| **✈️ Trips & Events** | **🎭 Moods** |
+| [![Trips & Events](docs/screenshots/trips.png)](docs/screenshots/trips.png) | [![Moods](docs/screenshots/moods.png)](docs/screenshots/moods.png) |
+| **🫧 Clustering** | **⭐ Scoring** |
+| [![Clustering](docs/screenshots/clusters.png)](docs/screenshots/clusters.png) | [![Scoring](docs/screenshots/scoring.png)](docs/screenshots/scoring.png) |
 
 ---
 
-## Developer quick start (manual install)
+## Features
 
-```bash
-# Install in editable mode with dev dependencies
-pip install -e ".[dev]"
-
-# Launch the web UI (first-run shows setup page to select Takeout path)
-takeout-rater serve
-# → open http://127.0.0.1:8765 in your browser
-
-# Or, point directly at a library root and browse
-takeout-rater index /path/to/folder-containing-Takeout
-takeout-rater browse /path/to/folder-containing-Takeout
-# → open http://127.0.0.1:8765/assets in your browser
-```
+- **🌅 Unified Browse & Search** — Virtual-scrolling photo grid and filesystem tree with composable filters (favorites, places, excluded folders, filename regex, multi-metric score sorting, presets) and an integrated lightbox/detail viewer with a collapsible **Score Tree** and "More like this" visual similarity.
+- **🔍 Semantic, Text & Caption Search** — Multilingual visual search with **SigLIP 2** or **CLIP ViT-L/14**, in-photo text search via **RapidOCR** + SQLite FTS5, and **Florence-2** auto-captioning.
+- **⭐ 15 Pluggable Scorers** — Aesthetic & AI preference models (LAION v2, Aesthetic Predictor V2.5, NIMA, PickScore, HPS v2.1, ImageReward), technical quality (Simple sharpness/brightness/contrast/noise, BRISQUE, CLIP-IQA, MUSIQ/TOPIQ/NIQE via PyIQA), safety (NSFW), style (CafeAI), face quality, personal taste, and semantic outliers — with optional **TensorRT / CUDA** acceleration and automatic idle GPU memory release.
+- **📚 Albums & ✨ Smart Albums** — Browse existing folder albums or let SigLIP 2 / CLIP embeddings group visually similar photos into automatically named Smart Albums you can keep, rename, or dismiss.
+- **🌍 Map & Offline Place Names** — Interactive world map with a time scrubber (online OpenStreetMap tiles or built-in offline world outline) plus offline reverse geocoding (GeoNames) for country, region, and city filtering.
+- **✈️ Trips & Events** — Automatically detects trips away from home and photo bursts from timestamps and GPS, with cover photos, place labels, and a scene-splitting Story view.
+- **🎭 Mood Timeline** — Charts how the mood of your library (*happy*, *peaceful*, *cozy*, or your own words) shifts over time from image embeddings, with the most typical photos per mood and period.
+- **🫧 Clustering & Best-Of Export** — Group near-duplicate bursts (pHash) or visually similar shots (CLIP) and export the highest-scoring pick from each cluster, optionally organized into folders by category, trip, or place.
+- **🙂 Faces & People** — Detect and cluster faces locally (InsightFace + DBSCAN) or import named people from an Immich server.
+- **🧠 Semantics** — Explore your library in a 3D UMAP embedding map, manage custom tag terms, and configure 4-mode tag clouds (including WD-EVA02 tagging).
+- **⚙️ Background Jobs & Safe Deletion** — Run indexing, rescanning, geocoding, OCR, and captioning in the background, and review queued deletions before sending files to the OS Recycle Bin / Trash.
+- **Immich Integration** — Push scores to the companion [Immich add-on](immich-addon/README.md) to filter and sort by quality directly inside Immich.
 
 ---
 
-## Development setup
-
-**Requirements:** Python 3.12+, pip
+## Quickstart
 
 ```bash
-# Clone
 git clone https://github.com/FelixDombek/takeout-rater.git
 cd takeout-rater
 
-# Install in editable mode with dev dependencies
-pip install -e ".[dev]"
+./run          # Linux / macOS (or double-click run.command on macOS)
 ```
+
+On Windows, run `run.bat` (or `.\run.ps1`).
+
+The launcher creates a local `.venv/`, installs dependencies on first run, starts the local web server, and opens your browser automatically.
+
+**First run:** the browser opens **📁 Setup** (`http://127.0.0.1:8765/setup`). Select your **photos folder** and a separate **database folder**, then click **Save & continue** to index your library. You can return to **📁 Setup** anytime to switch libraries, tune GPU/batch performance settings, or quit the server cleanly.
 
 ---
 
-## Running lint and tests
+## CLI
+
+Install the package locally (`pip install -e .`) to use the `takeout-rater` CLI directly. Commands that operate on a library take `--db-root DIR` for the `takeout-rater/` state directory separately from `PHOTOS_ROOT`:
 
 ```bash
-# Format check
+# Launch the web UI using saved config (opens Setup if not yet configured)
+takeout-rater serve [--host 127.0.0.1] [--port 8765]
+
+# Index a photos directory (builds DB + 512 px thumbnail cache)
+takeout-rater index --db-root /path/to/state /path/to/photos
+
+# Launch the web UI directly for a specific library
+takeout-rater browse --db-root /path/to/state /path/to/photos [--host 127.0.0.1] [--port 8765]
+
+# Run scorers (or compute perceptual hashes with --phash)
+takeout-rater score --db-root /path/to/state /path/to/photos [--scorer aesthetic_v25] [--phash] [--rerun] [--batch-size 256]
+
+# Group near-duplicate photos by perceptual hash
+takeout-rater cluster --db-root /path/to/state /path/to/photos [--threshold 10] [--window 200] [--min-size 2]
+
+# Export best-of-cluster photos to a folder
+takeout-rater export --db-root /path/to/state /path/to/photos \
+    [--scorer aesthetic_v25 --metric aesthetic] [--out ./export] \
+    [--folders flat|category|trip|place]
+```
+
+Run `takeout-rater --help` or `python -m takeout_rater <command> --help` for full options.
+
+---
+
+## Development
+
+**Requirements:** Python 3.12+
+
+```bash
+git clone https://github.com/FelixDombek/takeout-rater.git
+cd takeout-rater
+pip install -e ".[dev]"
+```
+
+Lint, typecheck, and test:
+
+```bash
 ruff format --check src/ tests/
-
-# Lint
 ruff check src/ tests/
-
-# Tests
+pyright
 pytest
 pytest tests/slow
 ```
 
 ---
 
-## CLI (section outdated)
+## Documentation & Contributing
 
-```bash
-# Show help
-python -m takeout_rater --help
-# or, after installing:
-takeout-rater --help
-
-# Launch the web UI (shows setup page on first run)
-takeout-rater serve [--port 8765]
-
-# Index a Takeout folder (generates DB + thumbnail cache)
-takeout-rater index /path/to/library-root
-
-# Browse the indexed library in a local web UI
-takeout-rater browse /path/to/library-root [--port 8765]
-
-# Run scorers over indexed assets
-takeout-rater score /path/to/library-root [--scorer blur] [--phash]
-
-# Group near-duplicates by perceptual hash
-takeout-rater cluster /path/to/library-root [--threshold 10]
-
-# Export best-of-cluster photos to a folder
-takeout-rater export /path/to/library-root [--scorer aesthetic] [--out ./export] \
-    [--folders flat|category|trip|place]
-
-# Compute SHA-256 hashes for deduplication
-takeout-rater rehash /path/to/library-root
-```
-
----
-
-## Tools
-
-See [`docs/tools/README.md`](docs/tools/README.md).
-
----
-
-## Contributing
-
-See [`CONTRIBUTING.md`](CONTRIBUTING.md) and the agent enablement docs in
-[`docs/agents/`](docs/agents/).
+- **Architecture:** [`docs/design.md`](docs/design.md)
+- **Helper tools:** [`docs/tools/README.md`](docs/tools/README.md)
+- **Immich add-on:** [`immich-addon/README.md`](immich-addon/README.md)
+- **Contributing & agent guides:** [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`docs/agents/`](docs/agents/)
 
 ---
 
