@@ -169,7 +169,7 @@
     embed: '/jobs',
     ocr: '/jobs',
     caption: '/jobs',
-    embedding_map: '/clip',
+    embedding_map: '/semantics',
     geocode: '/map',
     trips: '/trips',
     smart_albums: '/albums',

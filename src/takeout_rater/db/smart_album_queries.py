@@ -14,7 +14,8 @@ from typing import Any
 
 import numpy as np
 
-_DIM = 768  # CLIP ViT-L/14
+_CLIP_DIM = 768  # CLIP ViT-L/14
+_SIGLIP2_DIM = 1152  # SigLIP 2 So400m/16 (256 px)
 
 _COLUMNS = """
     s.id, s.auto_name, s.custom_name,
@@ -53,20 +54,58 @@ def _row(r: tuple) -> dict[str, Any]:
     return d
 
 
-def load_embeddings(conn: sqlite3.Connection) -> tuple[list[int], np.ndarray]:
-    """Return ``(asset_ids, matrix)`` of CLIP embeddings for non-trashed assets."""
-    rows = conn.execute(
-        """
-        SELECT ce.asset_id, ce.embedding
-        FROM clip_embeddings ce
-        JOIN assets a ON a.id = ce.asset_id
-        WHERE COALESCE(a.trashed, 0) = 0
-        ORDER BY ce.asset_id
-        """
-    ).fetchall()
-    rows = [r for r in rows if r[1] is not None and len(r[1]) == _DIM * 4]
+def load_embeddings(
+    conn: sqlite3.Connection,
+    *,
+    model_key: str | None = None,
+) -> tuple[list[int], np.ndarray]:
+    """Return ``(asset_ids, matrix)`` of embeddings for non-trashed assets.
+
+    Defaults to CLIP ViT-L/14 (``clip_embeddings``).  When *model_key* is a
+    backbone stored in ``image_embeddings`` (such as SigLIP 2), loads from that
+    table instead.
+    """
+    from takeout_rater.db.queries import CLIP_L14_MODEL_KEY
+    from takeout_rater.embeddings.search_backbones import SIGLIP2_MODEL_KEY
+
+    key = model_key or CLIP_L14_MODEL_KEY
+    if key == CLIP_L14_MODEL_KEY:
+        expected_dim = _CLIP_DIM
+        rows = conn.execute(
+            """
+            SELECT ce.asset_id, ce.embedding
+            FROM clip_embeddings ce
+            JOIN assets a ON a.id = ce.asset_id
+            WHERE COALESCE(a.trashed, 0) = 0
+            ORDER BY ce.asset_id
+            """
+        ).fetchall()
+    else:
+        expected_dim = _SIGLIP2_DIM if key == SIGLIP2_MODEL_KEY else 0
+        try:
+            rows = conn.execute(
+                """
+                SELECT ie.asset_id, ie.embedding
+                FROM image_embeddings ie
+                JOIN assets a ON a.id = ie.asset_id
+                WHERE ie.model_key = ? AND COALESCE(a.trashed, 0) = 0
+                ORDER BY ie.asset_id
+                """,
+                (key,),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            rows = []
+
+    if expected_dim > 0:
+        rows = [r for r in rows if r[1] is not None and len(r[1]) == expected_dim * 4]
+    else:
+        rows = [r for r in rows if r[1] is not None and len(r[1]) > 0 and len(r[1]) % 4 == 0]
+        if rows:
+            expected_dim = len(rows[0][1]) // 4
+            rows = [r for r in rows if len(r[1]) == expected_dim * 4]
+
     if not rows:
-        return [], np.zeros((0, _DIM), dtype=np.float32)
+        return [], np.zeros((0, expected_dim or _CLIP_DIM), dtype=np.float32)
     ids = [r[0] for r in rows]
     mat = np.frombuffer(b"".join(r[1] for r in rows), dtype=np.float32).reshape(len(rows), -1)
     return ids, mat
@@ -235,15 +274,28 @@ def delete_smart_album(conn: sqlite3.Connection, album_id: int) -> bool:
 
 
 def smart_album_stats(conn: sqlite3.Connection) -> dict[str, Any]:
+    from takeout_rater.embeddings.search_backbones import SIGLIP2_MODEL_KEY
+
     r = conn.execute(
         "SELECT COUNT(*), COALESCE(SUM(kept), 0), MAX(CASE WHEN kept = 0 THEN created_at END)"
         " FROM smart_albums"
     ).fetchone()
-    n_embedded = conn.execute("SELECT COUNT(*) FROM clip_embeddings").fetchone()[0]
+    n_clip = int(conn.execute("SELECT COUNT(*) FROM clip_embeddings").fetchone()[0])
+    try:
+        n_siglip2 = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM image_embeddings WHERE model_key = ?",
+                (SIGLIP2_MODEL_KEY,),
+            ).fetchone()[0]
+        )
+    except sqlite3.OperationalError:
+        n_siglip2 = 0
     return {
         "n_albums": r[0],
         "n_kept": r[1],
         "n_suggested": r[0] - r[1],
         "suggested_at": r[2],
-        "n_embedded": n_embedded,
+        "n_clip_embedded": n_clip,
+        "n_siglip2_embedded": n_siglip2,
+        "n_embedded": max(n_clip, n_siglip2),
     }

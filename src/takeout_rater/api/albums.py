@@ -61,9 +61,10 @@ def album_detail(
     album_id: int,
     request: Request,
     page: int = 1,
+    partial: str = "0",
     conn: sqlite3.Connection = Depends(_get_conn),  # noqa: B008
 ) -> HTMLResponse:
-    """Render the detail page for a single album, with paginated photo grid and lightbox."""
+    """Render the detail page for a single album, with infinite-scroll photo grid and lightbox."""
     album = get_album(conn, album_id)
     if album is None:
         raise HTTPException(status_code=404, detail=f"Album {album_id} not found")
@@ -71,12 +72,28 @@ def album_detail(
     page = max(1, page)
     total = count_album_assets(conn, album_id)
     total_pages = max(1, (total + _PAGE_SIZE - 1) // _PAGE_SIZE)
+    templates = request.app.state.templates
+
+    if partial == "1":
+        assets = (
+            get_album_assets(conn, album_id, limit=_PAGE_SIZE, offset=(page - 1) * _PAGE_SIZE)
+            if page <= total_pages
+            else []
+        )
+        return templates.TemplateResponse(
+            "album_detail_partial.html",
+            {
+                "request": request,
+                "album": album,
+                "assets": assets,
+                "has_more": page < total_pages,
+            },
+        )
+
     page = min(page, total_pages)
     offset = (page - 1) * _PAGE_SIZE
-
     assets = get_album_assets(conn, album_id, limit=_PAGE_SIZE, offset=offset)
 
-    templates = request.app.state.templates
     return templates.TemplateResponse(
         "album_detail.html",
         {
@@ -85,6 +102,7 @@ def album_detail(
             "assets": assets,
             "page": page,
             "total_pages": total_pages,
+            "has_more": page < total_pages,
             "total": total,
         },
     )

@@ -150,31 +150,52 @@ def trip_detail(
     page: int = 1,
     view: str = "grid",
     sensitivity: str = "normal",
+    partial: str = "0",
     conn: sqlite3.Connection = Depends(_get_conn),  # noqa: B008
 ) -> HTMLResponse:
-    """Render one trip/event: header, nested events and either a paginated photo
-    grid (``view=grid``) or the photos split into story chapters (``view=story``)."""
+    """Render one trip/event: header, nested events and either an infinite-scroll
+    photo grid (``view=grid``) or the photos split into story chapters (``view=story``)."""
     ev = eq.get_event(conn, event_id)
     if ev is None:
         raise HTTPException(status_code=404, detail=f"Trip/event {event_id} not found")
     ev = _decorate(ev)
+    total = ev["n_assets"]
+    templates = request.app.state.templates
+    eff_view = "story" if view == "story" else "grid"
+
+    if partial == "1" and eff_view == "grid":
+        total_pages = max(1, (total + _PAGE_SIZE - 1) // _PAGE_SIZE)
+        page = max(1, page)
+        assets = (
+            eq.get_event_assets(conn, event_id, limit=_PAGE_SIZE, offset=(page - 1) * _PAGE_SIZE)
+            if page <= total_pages
+            else []
+        )
+        return templates.TemplateResponse(
+            "trip_detail_partial.html",
+            {
+                "request": request,
+                "ev": ev,
+                "assets": assets,
+                "has_more": page < total_pages,
+            },
+        )
+
     parent = (
         _decorate(p) if ev["parent_id"] and (p := eq.get_event(conn, ev["parent_id"])) else None
     )
     children = [_decorate(c) for c in eq.list_events(conn, parent_id=event_id)]
 
-    total = ev["n_assets"]
-    templates = request.app.state.templates
     ctx: dict = {
         "request": request,
         "ev": ev,
         "parent": parent,
         "children": children,
         "total": total,
-        "view": "story" if view == "story" else "grid",
+        "view": eff_view,
         "sensitivity": _sensitivity(sensitivity),
     }
-    if ctx["view"] == "story":
+    if eff_view == "story":
         story, ordered = _build_story(conn, ev, ctx["sensitivity"])
         chapters = _chapter_dicts(ev, story)
         pos = 0
@@ -196,6 +217,7 @@ def trip_detail(
             ),
             page=page,
             total_pages=total_pages,
+            has_more=page < total_pages,
         )
     return templates.TemplateResponse("trip_detail.html", ctx)
 

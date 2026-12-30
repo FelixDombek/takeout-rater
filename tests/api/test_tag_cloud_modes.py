@@ -216,7 +216,7 @@ def test_all_four_tag_modes_via_api(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     client = TestClient(app)
 
     # Semantics page renders Tag Cloud Source settings
-    clip_page = client.get("/clip")
+    clip_page = client.get("/semantics")
     assert clip_page.status_code == 200
     assert "Tag Cloud Source" in clip_page.text
     assert 'data-vocab-pill="ram"' in clip_page.text

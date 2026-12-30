@@ -11,14 +11,14 @@
   sidecar_json    : str | None  – raw sidecar JSON
   exif_data       : str | None  – EXIF JSON
   asset_id        : int         – asset database ID
-  clip_job_url    : str         – URL for the "run CLIP embed" link (default /clip)
+  clip_job_url    : str         – URL for the Semantics page link (default /semantics)
   ocr             : dict | None – stored OCR row (text, n_lines, mean_score, …) or None
   faces           : list | None – prepared per-face dicts (index, color, scores, …)
   faces_json      : str         – compact JSON array for the bounding-box overlay
   pnginfo_entries    : list | None – list of {key, value, is_json} dicts from PNG text chunks
   exif_parsed_params : list | None – list of {source, rows} dicts parsed from EXIF text
 #}
-{% macro info_tabs(scores, sidecar_json, exif_data, asset_id, clip_job_url='/clip', ocr=None, faces=None, faces_json='[]', pnginfo_entries=None, exif_parsed_params=None) %}
+{% macro info_tabs(scores, sidecar_json, exif_data, asset_id, clip_job_url='/semantics', ocr=None, faces=None, faces_json='[]', pnginfo_entries=None, exif_parsed_params=None) %}
 <div class="lb-info-tabs">
   <div class="lb-tab-bar" role="tablist">
     <button class="lb-tab-btn active" role="tab" aria-selected="true"
@@ -212,7 +212,7 @@
       <p class="lb-empty-note lb-clip-loading" style="display:none">Loading…</p>
       <p class="lb-empty-note lb-clip-empty" style="display:none">No SigLIP 2 tags yet. Run indexing or rescan first.</p>
     </div>
-    <p class="lb-tags-source-note"><a href="/clip#tag-source-section">⚙ Change tag cloud source in Semantics →</a></p>
+    <p class="lb-tags-source-note"><a href="/semantics#tag-source-section">⚙ Change tag cloud source in Semantics →</a></p>
   </div>
 </div>{# /lb-info-tabs #}
 {% endmacro %}
