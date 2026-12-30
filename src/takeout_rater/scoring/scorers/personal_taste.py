@@ -119,6 +119,10 @@ class PersonalTasteScorer(LibraryScorer):
         )
 
     @classmethod
+    def gpu_memory_estimate_mb(cls, variant_id: str | None = None) -> int:
+        return 0  # CPU only (numpy/scipy ridge regression on stored embeddings)
+
+    @classmethod
     def is_available(cls) -> bool:
         return True  # numpy only
 

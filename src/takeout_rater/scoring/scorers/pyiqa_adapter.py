@@ -42,6 +42,8 @@ from takeout_rater.scoring.scorers.base import (
     _run_pipelined_batches,
     check_scoring_cancelled,
     group_indices_by_shape,
+    is_cuda_oom,
+    release_cuda_cache,
 )
 from takeout_rater.scoring.shared_decode import open_rgb
 
@@ -92,16 +94,6 @@ _SCORE_BATCH_SIZE = 32
 
 #: Number of preprocessed batches to keep ready ahead of GPU inference.
 _PREFETCH_BATCHES = 2
-
-
-def _is_cuda_oom(exc: BaseException) -> bool:
-    """Return ``True`` when *exc* represents a CUDA out-of-memory error."""
-    torch_mod = sys.modules.get("torch")
-    if torch_mod is not None:
-        oom_cls = getattr(getattr(torch_mod, "cuda", None), "OutOfMemoryError", None)
-        if oom_cls is not None and isinstance(exc, oom_cls):
-            return True
-    return "out of memory" in str(exc).lower()
 
 
 def _is_niqe_degenerate_input_error(exc: BaseException) -> bool:
@@ -256,12 +248,12 @@ class PyIQAScorer(BaseScorer):
     @classmethod
     def gpu_memory_estimate_mb(cls, variant_id: str | None = None) -> int:
         vid = variant_id or cls.spec().default_variant_id
-        # Peak reserved VRAM measured on 512×512 thumbnails in FP16 at
+        # Peak GPU VRAM measured on 512×512 thumbnails in FP16 at
         # _VARIANT_BATCH_SIZE (16 for musiq/topiq_nr, 32 for niqe):
-        #   musiq    ~2,860 MiB
-        #   topiq_nr ~1,590 MiB
-        #   niqe       ~200 MiB
-        return {"musiq": 2900, "topiq_nr": 1600, "niqe": 200}.get(vid, 1600)
+        #   musiq    ~2,870 MiB
+        #   topiq_nr ~1,860 MiB
+        #   niqe     ~1,430 MiB (FP32 statistical ops)
+        return {"musiq": 2900, "topiq_nr": 1900, "niqe": 1500}.get(vid, 1900)
 
     @classmethod
     def is_available(cls) -> bool:
@@ -297,9 +289,7 @@ class PyIQAScorer(BaseScorer):
         """Release the loaded pyiqa metric and free cached CUDA memory."""
         if self._metric is not None:
             self._metric = None
-            torch_mod = sys.modules.get("torch")
-            if torch_mod is not None and torch_mod.cuda.is_available():
-                torch_mod.cuda.empty_cache()
+            release_cuda_cache()
 
     # ------------------------------------------------------------------
     # Scoring
@@ -404,12 +394,11 @@ class PyIQAScorer(BaseScorer):
                             )
                         action = "per_image"
                 except (RuntimeError, ValueError) as exc:
-                    if _is_cuda_oom(exc):
+                    if is_cuda_oom(exc):
                         if len(indices) > 1:
                             action = "oom_split"
                         else:
-                            if torch.cuda.is_available():
-                                torch.cuda.empty_cache()
+                            release_cuda_cache()
                             _logger.error(
                                 "pyiqa %r hit CUDA OOM on single image %s: %s",
                                 self.variant_id,
@@ -443,8 +432,7 @@ class PyIQAScorer(BaseScorer):
                 # Handle recovery outside the except block after dropping batch/raw_out
                 # so traceback frames release CUDA allocations before retrying.
                 if action == "oom_split":
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
+                    release_cuda_cache()
                     mid = len(indices) // 2
                     _logger.warning(
                         "pyiqa %r hit CUDA OOM on batch of %d; splitting into %d + %d",

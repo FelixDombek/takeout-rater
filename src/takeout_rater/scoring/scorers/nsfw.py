@@ -31,6 +31,8 @@ from takeout_rater.scoring.scorers.base import (
     ScorerSpec,
     VariantSpec,
     _run_pipelined_batches,
+    is_cuda_oom,
+    release_cuda_cache,
 )
 from takeout_rater.scoring.shared_decode import open_rgb
 
@@ -337,11 +339,15 @@ class NSFWScorer(BaseScorer):
 
     @classmethod
     def gpu_memory_estimate_mb(cls, variant_id: str | None = None) -> int:
+        # Peak VRAM measured on 512×512 thumbnails at each variant's batch size:
+        #   freepik_eva02 ~2,440 MiB (bs=16, 448×448)
+        #   marqo_384       ~180 MiB (bs=64, 384×384)
+        #   nudenet_640m  ~4,370 MiB (bs=16, 640×640 ORT CUDA arena)
         if variant_id == "marqo_384":
             return 250
         if variant_id == "nudenet_640m":
-            return 600
-        return 1200  # freepik_eva02
+            return 4400
+        return 2500  # freepik_eva02
 
     @classmethod
     def is_available(cls) -> bool:
@@ -536,17 +542,24 @@ class NSFWScorer(BaseScorer):
         """Forward tensors, halving batch size on CUDA OOM."""
         import torch
 
+        oom = False
         try:
             return self._forward_torch_logits(tensors)
         except RuntimeError as exc:
-            if "out of memory" not in str(exc).lower() or len(tensors) <= 1:
+            if not is_cuda_oom(exc) or len(tensors) <= 1:
+                if is_cuda_oom(exc):
+                    release_cuda_cache()
                 raise
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-            mid = len(tensors) // 2
-            left = self._forward_torch_logits_safe(tensors[:mid])
-            right = self._forward_torch_logits_safe(tensors[mid:])
-            return torch.cat([left, right], dim=0)
+            oom = True
+
+        # Retry outside the except block so traceback frames release failed
+        # GPU tensors before empty_cache() runs.
+        assert oom
+        release_cuda_cache()
+        mid = len(tensors) // 2
+        left = self._forward_torch_logits_safe(tensors[:mid])
+        right = self._forward_torch_logits_safe(tensors[mid:])
+        return torch.cat([left, right], dim=0)
 
     def _score_batch_freepik(self, image_paths: list[Path]) -> list[dict[str, float]]:
         import torch

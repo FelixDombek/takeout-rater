@@ -15,6 +15,7 @@ The MLP weights (~4 MB) are downloaded from the HuggingFace Hub and cached by
 
 from __future__ import annotations
 
+import logging
 import os
 import queue
 import threading
@@ -29,9 +30,13 @@ from takeout_rater.scoring.scorers.base import (
     VariantSpec,
     _current_cancel_check,
     check_scoring_cancelled,
+    is_cuda_oom,
+    release_cuda_cache,
     scoring_cancel_scope,
 )
 from takeout_rater.scoring.shared_decode import open_rgb
+
+_logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     import torch
@@ -200,8 +205,9 @@ class AestheticScorer(BaseScorer):
 
     @classmethod
     def gpu_memory_estimate_mb(cls, variant_id: str | None = None) -> int:
-        # CLIP ViT-L/14 in fp32 (shared with CLIP-IQA) plus the tiny MLP.
-        return 1750
+        # CLIP ViT-L/14 (shared with CLIP-IQA) plus the tiny MLP (~1.7 GiB
+        # resident weights, ~2.38 GiB peak at batch size 64).
+        return 2400
 
     @classmethod
     def gpu_memory_share_key(cls, variant_id: str | None = None) -> str | None:
@@ -458,6 +464,59 @@ class AestheticScorer(BaseScorer):
         producer = threading.Thread(target=_producer, daemon=True)
         producer.start()
 
+        def _score_indices(
+            indices: list[int],
+            batch_tensor: Any,
+            chunk: list[Path],
+            sub_scores: list[float],
+        ) -> None:
+            check_scoring_cancelled()
+            oom = False
+            batch: Any = None
+            embedding: Any = None
+            try:
+                batch = batch_tensor[indices].to(self._device)
+                with torch.no_grad():
+                    embedding = self._clip_model.encode_image(batch)
+                    embedding = embedding / embedding.norm(dim=-1, keepdim=True)
+                    raw_scores: list[float] = self._mlp(embedding.float()).reshape(-1).tolist()
+                for j, idx in enumerate(indices):
+                    sub_scores[idx] = max(0.0, min(10.0, float(raw_scores[j])))
+            except RuntimeError as exc:
+                if is_cuda_oom(exc):
+                    if len(indices) > 1:
+                        oom = True
+                    else:
+                        release_cuda_cache()
+                        _logger.error(
+                            "LAION aesthetic scorer hit CUDA OOM on single image %s: %s",
+                            chunk[indices[0]],
+                            exc,
+                        )
+                        raise
+                else:
+                    _logger.error(
+                        "LAION aesthetic scorer inference failed on %d image(s) (first: %s): %s",
+                        len(indices),
+                        chunk[indices[0]],
+                        exc,
+                    )
+                    raise
+            finally:
+                del batch, embedding
+
+            if oom:
+                release_cuda_cache()
+                mid = len(indices) // 2
+                _logger.warning(
+                    "LAION aesthetic scorer hit CUDA OOM on batch of %d; splitting into %d + %d",
+                    len(indices),
+                    mid,
+                    len(indices) - mid,
+                )
+                _score_indices(indices[:mid], batch_tensor, chunk, sub_scores)
+                _score_indices(indices[mid:], batch_tensor, chunk, sub_scores)
+
         results: list[dict[str, float]] = []
         try:
             while True:
@@ -478,37 +537,10 @@ class AestheticScorer(BaseScorer):
                     results.extend({"aesthetic": 0.0} for _ in chunk)
                     continue
 
-                try:
-                    batch = tensor.to(self._device)
-                    with torch.no_grad():
-                        embedding = self._clip_model.encode_image(batch)
-                        embedding = embedding / embedding.norm(dim=-1, keepdim=True)
-                        raw_scores: list[float] = self._mlp(embedding.float()).reshape(-1).tolist()
-
-                    for i, raw in enumerate(raw_scores):
-                        if i in failed:
-                            results.append({"aesthetic": 0.0})
-                        else:
-                            results.append({"aesthetic": max(0.0, min(10.0, float(raw)))})
-
-                except RuntimeError:
-                    # Fallback: score each image individually (e.g. on VRAM OOM).
-                    for i, path in enumerate(chunk):
-                        check_scoring_cancelled()
-                        if i in failed:
-                            results.append({"aesthetic": 0.0})
-                            continue
-                        try:
-                            img = open_rgb(path)
-                            tensor = self._preprocess(img).unsqueeze(0).to(self._device)
-                            with torch.no_grad():
-                                embedding = self._clip_model.encode_image(tensor)
-                                embedding = embedding / embedding.norm(dim=-1, keepdim=True)
-                                raw_single: float = self._mlp(embedding.float()).item()
-                            score = max(0.0, min(10.0, float(raw_single)))
-                        except (OSError, ValueError, RuntimeError):
-                            score = 0.0
-                        results.append({"aesthetic": score})
+                sub_scores = [0.0] * len(chunk)
+                valid_indices = [i for i in range(len(chunk)) if i not in failed]
+                _score_indices(valid_indices, tensor, chunk, sub_scores)
+                results.extend({"aesthetic": s} for s in sub_scores)
             if _is_cancelled():
                 raise ScoringCancelled
         except BaseException:
