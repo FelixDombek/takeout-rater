@@ -375,11 +375,13 @@ def test_siglip2_torch_model_honors_requested_precision(
         monkeypatch.setattr(siglip2_backbone, name, None)
     monkeypatch.setattr(siglip2_backbone, "_model_fp16", False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(
-        open_clip,
-        "create_model_and_transforms",
-        lambda *_a, **_k: (_FakeModel(), None, object()),
-    )
+
+    def _create(*_a: Any, **_k: Any) -> tuple[_FakeModel, None, object]:
+        # A cached model of the other precision must be released before loading.
+        assert siglip2_backbone._model is None
+        return _FakeModel(), None, object()
+
+    monkeypatch.setattr(open_clip, "create_model_and_transforms", _create)
     monkeypatch.setattr(open_clip, "get_tokenizer", lambda _name: object())
     monkeypatch.setattr(trt_utils, "use_fp16", lambda: fp16)
 

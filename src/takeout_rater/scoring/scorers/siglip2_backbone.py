@@ -106,11 +106,17 @@ def get_siglip2_model(fp16: bool | None = None) -> tuple[Any, Any, Any, Any]:
         if _model is not None and (_device.type != "cuda" or _model_fp16 == want_fp16):
             return _model, _preprocess, _tokenizer, _device
 
-        from takeout_rater.scoring.scorers.base import ml_import_lock
+        from takeout_rater.scoring.scorers.base import ml_import_lock, release_cuda_cache
 
         with ml_import_lock():
             import open_clip
             import torch
+
+        if _model is not None:
+            # Free the other precision first: both may not fit on the GPU at once.
+            _model = None
+            gc.collect()
+            release_cuda_cache()
 
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         model, _, preprocess = open_clip.create_model_and_transforms(
