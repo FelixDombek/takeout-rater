@@ -238,8 +238,6 @@ def test_siglip2_trt_session_does_not_deadlock_when_singleton_uninitialized(
     onnx_dir = tmp_path / "onnxruntime-siglip2"
     onnx_dir.mkdir(parents=True, exist_ok=True)
     (onnx_dir / siglip2_backbone.SIGLIP2_ONNX_FILENAME).write_bytes(b"fake-onnx")
-    legacy_onnx = onnx_dir / siglip2_backbone._LEGACY_SIGLIP2_ONNX_FILENAME
-    legacy_onnx.write_bytes(b"broken-onnx")
     monkeypatch.setattr("takeout_rater.config.get_model_cache_dir", lambda _sub: onnx_dir)
 
     seen_fp16: list[bool | None] = []
@@ -257,7 +255,6 @@ def test_siglip2_trt_session_does_not_deadlock_when_singleton_uninitialized(
     )
     res_fp16 = siglip2_backbone.get_siglip2_trt_session(max_batch_size=16)
     assert res_fp16 is not None
-    assert not legacy_onnx.exists()
 
     # Toggling FP16 off in Setup must NOT reuse the FP16 session and must fall
     # back to PyTorch (returning None) to avoid TensorRT 10.16's FP32 dynamic-batch

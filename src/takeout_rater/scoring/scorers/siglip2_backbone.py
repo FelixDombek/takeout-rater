@@ -27,7 +27,6 @@ SIGLIP2_IMAGE_SIZE = 256
 SIGLIP2_IMAGE_INPUT_NAME = "image"
 SIGLIP2_IMAGE_OUTPUT_NAME = "embedding"
 SIGLIP2_ONNX_FILENAME = "siglip2_so400m_256_image_encoder_v2_opset18.onnx"
-_LEGACY_SIGLIP2_ONNX_FILENAME = "siglip2_so400m_256_image_encoder_opset18.onnx"
 
 _log = logging.getLogger(__name__)
 _lock = threading.Lock()
@@ -292,10 +291,6 @@ def get_siglip2_trt_session(
                     exc_info=True,
                 )
                 return None
-
-        # Remove the legacy v1 ONNX (5D QKV permute, corrupts TensorRT batches) so we
-        # don't keep a broken graph on disk, also when v2 was already exported.
-        (cache_dir / _LEGACY_SIGLIP2_ONNX_FILENAME).unlink(missing_ok=True)
 
         session_info = create_trt_session(
             onnx_path,
