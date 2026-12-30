@@ -13,10 +13,12 @@ Sub-commands:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import socket
 import sys
 from pathlib import Path
+from typing import Any
 
 # Exit code returned by `serve` when the on-disk database was built by an
 # incompatible schema version.  The launcher script checks this code and
@@ -399,10 +401,23 @@ def _cmd_score(args: argparse.Namespace) -> int:
     return exit_code
 
 
+def _run_server(app: Any, *, host: str, port: int, log_level: str) -> None:
+    """Serve *app* until Ctrl+C or the Quit button on the Setup page."""
+    import uvicorn
+
+    server = uvicorn.Server(
+        uvicorn.Config(app, host=host, port=port, log_level=log_level, timeout_graceful_shutdown=5)
+    )
+    app.state.request_shutdown = lambda: setattr(server, "should_exit", True)
+    # Like uvicorn.run(), exit quietly on Ctrl+C.
+    with contextlib.suppress(KeyboardInterrupt):
+        server.run()
+
+
 def _cmd_browse(args: argparse.Namespace) -> int:
     """Execute the ``browse`` sub-command."""
     try:
-        import uvicorn
+        import uvicorn  # noqa: F401 - fail early with a clear message
     except ImportError:
         print(
             "error: uvicorn is required for the browse command.\n"
@@ -441,7 +456,7 @@ def _cmd_browse(args: argparse.Namespace) -> int:
     print(f"Starting takeout-rater UI at {url}")
     print("Press Ctrl+C to stop.")
 
-    uvicorn.run(app, host=args.host, port=port, log_level="warning")
+    _run_server(app, host=args.host, port=port, log_level="warning")
     conn.close()
     return 0
 
@@ -565,7 +580,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     _serve_log(f"Server CLI started (host={args.host}, port={args.port}, pid={os.getpid()}).")
     _serve_log("Importing server framework (uvicorn) ...", end="")
     try:
-        import uvicorn
+        import uvicorn  # noqa: F401 - fail early with a clear message
     except ImportError:
         _serve_done("failed.")
         print(
@@ -650,8 +665,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         print(f"Starting takeout-rater UI at http://{args.host}:{port}/setup", flush=True)
     print("Press Ctrl+C to stop.", flush=True)
 
-    _serve_log("Handing off to uvicorn.run() ...")
-    uvicorn.run(app, host=args.host, port=port, log_level="info")
+    _serve_log("Handing off to uvicorn ...")
+    _run_server(app, host=args.host, port=port, log_level="info")
     if conn is not None:
         _serve_log("Closing library database connection ...", end="")
         conn.close()

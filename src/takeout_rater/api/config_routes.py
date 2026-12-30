@@ -14,7 +14,7 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
@@ -411,6 +411,31 @@ def switch_library(body: _SwitchLibraryBody, request: Request) -> JSONResponse:
 # ---------------------------------------------------------------------------
 # Config write – native directory picker
 # ---------------------------------------------------------------------------
+
+
+@router.post("/api/server/shutdown")
+def shutdown_server(
+    request: Request,
+    background: BackgroundTasks,
+    x_takeout_rater: str | None = Header(default=None),
+) -> JSONResponse:
+    """Cancel running jobs and stop the server process.
+
+    Requires the ``X-Takeout-Rater: shutdown`` header: other web sites open in
+    the same browser cannot send it without a CORS preflight, which fails.
+    Returns ``501`` when the app was not started by ``serve`` or ``browse``.
+    """
+    if x_takeout_rater != "shutdown":
+        raise HTTPException(status_code=403, detail="Missing shutdown header.")
+    stop = getattr(request.app.state, "request_shutdown", None)
+    if stop is None:
+        raise HTTPException(status_code=501, detail="This server cannot be stopped from the UI.")
+
+    from takeout_rater.api.jobs import cancel_all_jobs
+
+    cancelled = cancel_all_jobs(request.app)
+    background.add_task(stop)
+    return JSONResponse({"status": "stopping", "cancelled_jobs": cancelled})
 
 
 @router.post("/api/config/open-picker")
