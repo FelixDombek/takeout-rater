@@ -23,6 +23,7 @@ may have accumulated in their archive.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -32,8 +33,12 @@ from takeout_rater.scoring.scorers.base import (
     ScorerSpec,
     VariantSpec,
     check_scoring_cancelled,
+    is_cuda_oom,
+    release_cuda_cache,
 )
 from takeout_rater.scoring.shared_decode import open_rgb
+
+_logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Model identifier
@@ -235,6 +240,7 @@ class CafeStyleScorer(BaseScorer):
         """Release the TensorRT session or HuggingFace pipeline."""
         self._trt = None
         self._pipeline = None
+        release_cuda_cache()
 
     # ------------------------------------------------------------------
     # Scoring
@@ -285,37 +291,57 @@ class CafeStyleScorer(BaseScorer):
 
         results: list[dict[str, float]] = [_empty_result() for _ in image_paths]
 
-        for start in range(0, len(valid_indices), _SCORE_BATCH_SIZE):
+        def _score_indices(indices: list[int]) -> None:
             check_scoring_cancelled()
-            chunk_indices = valid_indices[start : start + _SCORE_BATCH_SIZE]
-            chunk_imgs = [imgs[i] for i in chunk_indices]
+            oom = False
+            chunk_imgs = [imgs[i] for i in indices]
+            all_preds: Any = None
             try:
                 if self._trt is not None:
                     from takeout_rater.scoring.scorers.trt_utils import predict_hf_classifier_trt
 
-                    all_preds: list[list[dict[str, Any]]] = predict_hf_classifier_trt(
-                        self._trt, chunk_imgs
-                    )
+                    all_preds = predict_hf_classifier_trt(self._trt, chunk_imgs)
                 else:
-                    all_preds = self._pipeline(chunk_imgs, batch_size=_SCORE_BATCH_SIZE)
-                for j, idx in enumerate(chunk_indices):
+                    all_preds = self._pipeline(chunk_imgs, batch_size=len(chunk_imgs))
+                for j, idx in enumerate(indices):
                     results[idx] = _preds_to_scores(all_preds[j])
-            except RuntimeError:  # noqa: BLE001
-                # Fallback: score each image individually if bulk call fails.
-                for idx in chunk_indices:
-                    check_scoring_cancelled()
-                    try:
-                        if self._trt is not None:
-                            from takeout_rater.scoring.scorers.trt_utils import (
-                                predict_hf_classifier_trt,
-                            )
+            except RuntimeError as exc:
+                if is_cuda_oom(exc):
+                    if len(indices) > 1:
+                        oom = True
+                    else:
+                        release_cuda_cache()
+                        _logger.error(
+                            "CafeStyle scorer hit CUDA OOM on single image %s: %s",
+                            image_paths[indices[0]],
+                            exc,
+                        )
+                        raise
+                else:
+                    _logger.error(
+                        "CafeStyle scorer inference failed on %d image(s) (first: %s): %s",
+                        len(indices),
+                        image_paths[indices[0]],
+                        exc,
+                    )
+                    raise
+            finally:
+                del chunk_imgs, all_preds
 
-                            preds = predict_hf_classifier_trt(self._trt, [imgs[idx]])[0]
-                        else:
-                            preds = self._pipeline(imgs[idx])
-                        results[idx] = _preds_to_scores(preds)
-                    except (OSError, ValueError, RuntimeError):
-                        pass
+            if oom:
+                release_cuda_cache()
+                mid = len(indices) // 2
+                _logger.warning(
+                    "CafeStyle scorer hit CUDA OOM on batch of %d; splitting into %d + %d",
+                    len(indices),
+                    mid,
+                    len(indices) - mid,
+                )
+                _score_indices(indices[:mid])
+                _score_indices(indices[mid:])
+
+        for start in range(0, len(valid_indices), _SCORE_BATCH_SIZE):
+            _score_indices(valid_indices[start : start + _SCORE_BATCH_SIZE])
 
         return results
 

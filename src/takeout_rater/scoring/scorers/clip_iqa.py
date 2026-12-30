@@ -13,6 +13,7 @@ cached by ``open_clip`` in the standard Torch hub cache (``~/.cache/torch/hub``)
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -23,8 +24,12 @@ from takeout_rater.scoring.scorers.base import (
     VariantSpec,
     _run_pipelined_batches,
     check_scoring_cancelled,
+    is_cuda_oom,
+    release_cuda_cache,
 )
 from takeout_rater.scoring.shared_decode import open_rgb
+
+_logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     pass
@@ -175,9 +180,10 @@ class CLIPIQAScorer(BaseScorer):
     @classmethod
     def gpu_memory_estimate_mb(cls, variant_id: str | None = None) -> int:
         if variant_id == _VARIANT_SIGLIP2:
-            return 1800
-        # The CLIP ViT-L/14 singleton in fp32 (shared with LAION).
-        return 1750
+            # SigLIP 2 so400m singleton (~2.26 GiB resident, ~2.55 GiB peak).
+            return 2600
+        # CLIP ViT-L/14 singleton (shared with LAION; ~1.7 GiB resident, ~2.38 GiB peak).
+        return 2400
 
     @classmethod
     def gpu_memory_share_key(cls, variant_id: str | None = None) -> str | None:
@@ -373,29 +379,60 @@ class CLIPIQAScorer(BaseScorer):
         def _infer(
             tensors: list[Any], failed: set[int], chunk: list[Path]
         ) -> list[dict[str, float]]:
-            valid_tensors = [t for t in tensors if t is not None]
             valid_indices = [i for i, t in enumerate(tensors) if t is not None]
             sub_scores = [0.0] * len(chunk)
 
-            if valid_tensors:
+            def _score_indices(indices: list[int]) -> None:
+                check_scoring_cancelled()
+                oom = False
+                batch: Any = None
+                img_features: Any = None
                 try:
-                    batch = torch.stack(valid_tensors)
+                    batch = torch.stack([tensors[i] for i in indices])
                     img_features = self._encode_image_batch(batch)
                     quality_values = self._probabilities(img_features)
-                    for j, idx in enumerate(valid_indices):
+                    for j, idx in enumerate(indices):
                         sub_scores[idx] = quality_values[j]
-                except RuntimeError:
-                    # Fallback: score each valid image individually (e.g. VRAM OOM)
-                    for _j, idx in enumerate(valid_indices):
-                        check_scoring_cancelled()
-                        path = chunk[idx]
-                        try:
-                            img = open_rgb(path)
-                            tensor = self._preprocess(img).unsqueeze(0)
-                            img_feat = self._encode_image_batch(tensor)
-                            sub_scores[idx] = self._probabilities(img_feat)[0]
-                        except (OSError, ValueError, RuntimeError):
-                            pass
+                except RuntimeError as exc:
+                    if is_cuda_oom(exc):
+                        if len(indices) > 1:
+                            oom = True
+                        else:
+                            release_cuda_cache()
+                            _logger.error(
+                                "CLIP-IQA %r hit CUDA OOM on single image %s: %s",
+                                self.variant_id,
+                                chunk[indices[0]],
+                                exc,
+                            )
+                            raise
+                    else:
+                        _logger.error(
+                            "CLIP-IQA %r inference failed on %d image(s) (first: %s): %s",
+                            self.variant_id,
+                            len(indices),
+                            chunk[indices[0]],
+                            exc,
+                        )
+                        raise
+                finally:
+                    del batch, img_features
+
+                if oom:
+                    release_cuda_cache()
+                    mid = len(indices) // 2
+                    _logger.warning(
+                        "CLIP-IQA %r hit CUDA OOM on batch of %d; splitting into %d + %d",
+                        self.variant_id,
+                        len(indices),
+                        mid,
+                        len(indices) - mid,
+                    )
+                    _score_indices(indices[:mid])
+                    _score_indices(indices[mid:])
+
+            if valid_indices:
+                _score_indices(valid_indices)
 
             return [{"clip_quality": s} for s in sub_scores]
 

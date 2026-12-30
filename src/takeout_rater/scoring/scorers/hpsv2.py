@@ -91,6 +91,8 @@ class HPSv2Scorer(BaseScorer):
 
     @classmethod
     def gpu_memory_estimate_mb(cls, variant_id: str | None = None) -> int:
+        # OpenCLIP ViT-H-14 in FP16 (~2.0 GiB weights + activations); loading
+        # state_dict on CPU before moving to CUDA avoids a ~4 GiB FP32 spike.
         return 2800
 
     @classmethod
@@ -124,13 +126,14 @@ class HPSv2Scorer(BaseScorer):
             _OPENCLIP_MODEL_NAME,
             pretrained=None,
             precision="fp16" if self._use_fp16 else "fp32",
-            device=self._device,
+            device="cpu",
         )
         checkpoint = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         state_dict = (
             checkpoint.get("state_dict", checkpoint) if isinstance(checkpoint, dict) else checkpoint
         )
         model.load_state_dict(state_dict)
+        del checkpoint, state_dict
         model.to(self._device)
         model.eval()
 

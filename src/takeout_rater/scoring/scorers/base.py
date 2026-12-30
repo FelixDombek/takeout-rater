@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import queue
+import sys
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator
@@ -185,6 +186,23 @@ def modules_available(*module_names: str) -> bool:
         return all(importlib.util.find_spec(name) is not None for name in module_names)
     except (ImportError, ValueError):
         return False
+
+
+def is_cuda_oom(exc: BaseException) -> bool:
+    """Return ``True`` when *exc* represents a CUDA out-of-memory error."""
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        oom_cls = getattr(getattr(torch_mod, "cuda", None), "OutOfMemoryError", None)
+        if oom_cls is not None and isinstance(exc, oom_cls):
+            return True
+    return "out of memory" in str(exc).lower()
+
+
+def release_cuda_cache() -> None:
+    """Clear PyTorch's CUDA caching allocator if ``torch`` is loaded and CUDA is active."""
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None and torch_mod.cuda.is_available():
+        torch_mod.cuda.empty_cache()
 
 
 def group_indices_by_shape(tensors: list[Any]) -> list[list[int]]:
@@ -369,13 +387,14 @@ class BaseScorer(ABC):
 
     @classmethod
     def gpu_memory_estimate_mb(cls, variant_id: str | None = None) -> int:
-        """Rough GPU memory held by this variant's loaded model(s), in MiB.
+        """Rough peak GPU memory held by this variant during inference, in MiB.
 
-        Used only to decide which scorer variants can stay loaded together
-        in one shared-decode pass (see
+        Used to decide which scorer variants can stay loaded together in one
+        shared-decode pass (see
         :func:`takeout_rater.scoring.pipeline.plan_scorer_groups`).  It should
-        cover the weights (activations are freed between scorers).  CPU-only
-        scorers return ``0``.  The default is deliberately conservative.
+        cover both loaded weights and peak batch workspace/activations (or
+        reserved ONNX Runtime CUDA arena).  CPU-only scorers return ``0``.
+        The default is deliberately conservative.
         """
         return 1024
 

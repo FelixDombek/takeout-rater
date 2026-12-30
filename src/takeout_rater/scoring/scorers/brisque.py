@@ -27,6 +27,8 @@ from takeout_rater.scoring.scorers.base import (
     _run_pipelined_batches,
     check_scoring_cancelled,
     group_indices_by_shape,
+    is_cuda_oom,
+    release_cuda_cache,
 )
 from takeout_rater.scoring.shared_decode import open_rgb
 
@@ -104,7 +106,8 @@ class BRISQUEScorer(BaseScorer):
 
     @classmethod
     def gpu_memory_estimate_mb(cls, variant_id: str | None = None) -> int:
-        return 150  # batched piq.brisque on CUDA tensors (small activation footprint)
+        # Peak VRAM measured at batch size 32 on 512×512 thumbnails in FP32 (~1,086 MiB).
+        return 1100
 
     @classmethod
     def is_available(cls) -> bool:
@@ -202,44 +205,104 @@ class BRISQUEScorer(BaseScorer):
         def _infer(
             tensors: list[Any], failed: set[int], chunk: list[Path]
         ) -> list[dict[str, float]]:
-            sub_scores = [0.0] * len(chunk)
+            sub_scores: list[float | None] = [
+                0.0 if i in failed else None for i in range(len(chunk))
+            ]
 
-            for group in group_indices_by_shape(tensors):
+            def _score_group(indices: list[int]) -> None:
                 check_scoring_cancelled()
+                action: str | None = None
+                values: list[float] | None = None
+                batch: Any = None
+                raw_out: Any = None
                 try:
-                    batch = torch.stack([tensors[i] for i in group]).to(
+                    batch = torch.stack([tensors[i] for i in indices]).to(
                         device, non_blocking=non_blocking
                     )
                     with torch.inference_mode():
-                        raw_out = piq.brisque(batch, data_range=1.0, reduction="none")
-                    if raw_out.dim() == 0 or raw_out.numel() != len(group):
-                        raise RuntimeError("unexpected batched BRISQUE shape — fall back per-image")
-                    values: list[float] = raw_out.float().reshape(-1).tolist()
-                    for j, idx in enumerate(group):
-                        sub_scores[idx] = _invert_raw(float(values[j]))
-                except (OSError, ValueError, RuntimeError, AssertionError, IndexError):
-                    for idx in group:
-                        check_scoring_cancelled()
-                        try:
-                            single = tensors[idx].unsqueeze(0).to(device, non_blocking=non_blocking)
-                            with torch.inference_mode():
-                                raw = float(piq.brisque(single, data_range=1.0).item())
-                            sub_scores[idx] = _invert_raw(raw)
-                        except (
-                            OSError,
-                            ValueError,
-                            RuntimeError,
-                            AssertionError,
-                            IndexError,
-                        ) as exc:
-                            _logger.warning(
-                                "Scorer %r failed on %s: %s",
+                        if len(indices) == 1:
+                            raw_out = piq.brisque(batch, data_range=1.0)
+                        else:
+                            raw_out = piq.brisque(batch, data_range=1.0, reduction="none")
+                    if raw_out.dim() == 0:
+                        if len(indices) == 1:
+                            values = [float(raw_out.item())]
+                        else:
+                            action = "per_image"
+                    else:
+                        extracted: list[float] = raw_out.float().reshape(-1).tolist()
+                        if len(extracted) != len(indices):
+                            if len(indices) == 1:
+                                raise RuntimeError(
+                                    f"BRISQUE returned unexpected output shape "
+                                    f"{tuple(raw_out.shape)} for {chunk[indices[0]]}"
+                                )
+                            action = "per_image"
+                        else:
+                            values = extracted
+                except (AssertionError, ValueError, IndexError) as exc:
+                    if len(indices) > 1:
+                        action = "per_image"
+                    else:
+                        _logger.warning(
+                            "Scorer %r failed on %s: %s",
+                            self.spec().scorer_id,
+                            chunk[indices[0]],
+                            exc,
+                        )
+                        sub_scores[indices[0]] = 0.0
+                        return
+                except RuntimeError as exc:
+                    if is_cuda_oom(exc):
+                        if len(indices) > 1:
+                            action = "oom_split"
+                        else:
+                            release_cuda_cache()
+                            _logger.error(
+                                "Scorer %r hit CUDA OOM on single image %s: %s",
                                 self.spec().scorer_id,
-                                chunk[idx],
+                                chunk[indices[0]],
                                 exc,
                             )
-                            sub_scores[idx] = 0.0
+                            raise
+                    else:
+                        _logger.error(
+                            "Scorer %r inference failed on %d image(s) (first: %s): %s",
+                            self.spec().scorer_id,
+                            len(indices),
+                            chunk[indices[0]],
+                            exc,
+                        )
+                        raise
+                finally:
+                    del batch, raw_out
 
-            return [{"brisque_quality": s} for s in sub_scores]
+                if action == "oom_split":
+                    release_cuda_cache()
+                    mid = len(indices) // 2
+                    _logger.warning(
+                        "Scorer %r hit CUDA OOM on batch of %d; splitting into %d + %d",
+                        self.spec().scorer_id,
+                        len(indices),
+                        mid,
+                        len(indices) - mid,
+                    )
+                    _score_group(indices[:mid])
+                    _score_group(indices[mid:])
+                    return
+
+                if action == "per_image":
+                    for idx in indices:
+                        _score_group([idx])
+                    return
+
+                assert values is not None
+                for j, idx in enumerate(indices):
+                    sub_scores[idx] = _invert_raw(float(values[j]))
+
+            for group in group_indices_by_shape(tensors):
+                _score_group(group)
+
+            return [{"brisque_quality": s} if s is not None else {} for s in sub_scores]
 
         return _run_pipelined_batches(chunks, _preprocess, _infer, prefetch=_PREFETCH_BATCHES)

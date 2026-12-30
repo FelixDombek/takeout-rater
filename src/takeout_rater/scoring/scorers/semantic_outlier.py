@@ -113,6 +113,10 @@ class SemanticOutlierScorer(LibraryScorer):
         )
 
     @classmethod
+    def gpu_memory_estimate_mb(cls, variant_id: str | None = None) -> int:
+        return 200  # transient FP16 blocked matmul workspace (no loaded model weights)
+
+    @classmethod
     def is_available(cls) -> bool:
         return True  # numpy (and torch, if present) are core dependencies
 

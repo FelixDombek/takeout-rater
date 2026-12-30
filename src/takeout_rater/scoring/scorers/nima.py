@@ -24,6 +24,8 @@ Four variants are available:
 
 from __future__ import annotations
 
+import logging
+import math
 from pathlib import Path
 from typing import Any
 
@@ -35,8 +37,12 @@ from takeout_rater.scoring.scorers.base import (
     _run_pipelined_batches,
     check_scoring_cancelled,
     group_indices_by_shape,
+    is_cuda_oom,
+    release_cuda_cache,
 )
 from takeout_rater.scoring.shared_decode import open_rgb
+
+_logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Variant definitions
@@ -231,8 +237,10 @@ class NIMAScorer(BaseScorer):
 
     @classmethod
     def gpu_memory_estimate_mb(cls, variant_id: str | None = None) -> int:
-        # vgg16 is ~530 MB of weights; inception_resnet_v2 ~220 MB.
-        return 600 if (variant_id or cls.spec().default_variant_id) == "aesthetic-vgg16" else 300
+        # Peak VRAM measured at batch size 32 on 512×512 thumbnails in FP16:
+        #   vgg16              ~1,030 MiB
+        #   inception_resnet_v2  ~910 MiB
+        return 1100 if (variant_id or cls.spec().default_variant_id) == "aesthetic-vgg16" else 950
 
     @classmethod
     def is_available(cls) -> bool:
@@ -269,6 +277,12 @@ class NIMAScorer(BaseScorer):
 
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self._model = pyiqa.create_metric(metric_name, device=str(device))
+
+    def close(self) -> None:
+        """Release the loaded pyiqa NIMA metric and free cached CUDA memory."""
+        if self._model is not None:
+            self._model = None
+            release_cuda_cache()
 
     # ------------------------------------------------------------------
     # Scoring
@@ -347,44 +361,112 @@ class NIMAScorer(BaseScorer):
         ) -> list[dict[str, float]]:
             from takeout_rater.scoring.scorers.trt_utils import use_fp16
 
-            sub_scores = [_MIN_SCORE] * len(chunk)
+            sub_scores: list[float | None] = [
+                _MIN_SCORE if i in failed else None for i in range(len(chunk))
+            ]
             use_amp = torch.cuda.is_available() and use_fp16()
+
+            def _score_group(indices: list[int], *, amp: bool) -> None:
+                check_scoring_cancelled()
+                action: str | None = None
+                values: list[float] | None = None
+                batch: Any = None
+                raw_out: Any = None
+                try:
+                    batch = torch.stack([tensors[i] for i in indices])
+                    with (
+                        torch.inference_mode(),
+                        torch.autocast(device_type="cuda", dtype=torch.float16, enabled=amp),
+                    ):
+                        raw_out = self._model(batch)
+                    if raw_out.dim() == 0:
+                        if len(indices) == 1:
+                            values = [float(raw_out.float().item())]
+                        else:
+                            action = "per_image"
+                    else:
+                        extracted: list[float] = raw_out.float().reshape(-1).tolist()
+                        if len(extracted) != len(indices):
+                            if len(indices) == 1:
+                                raise RuntimeError(
+                                    f"NIMA {self.variant_id!r} returned unexpected output shape "
+                                    f"{tuple(raw_out.shape)} for {chunk[indices[0]]}"
+                                )
+                            action = "per_image"
+                        else:
+                            values = extracted
+                except RuntimeError as exc:
+                    if is_cuda_oom(exc):
+                        if len(indices) > 1:
+                            action = "oom_split"
+                        else:
+                            release_cuda_cache()
+                            _logger.error(
+                                "NIMA %r hit CUDA OOM on single image %s: %s",
+                                self.variant_id,
+                                chunk[indices[0]],
+                                exc,
+                            )
+                            raise
+                    else:
+                        _logger.error(
+                            "NIMA %r inference failed on %d image(s) (first: %s): %s",
+                            self.variant_id,
+                            len(indices),
+                            chunk[indices[0]],
+                            exc,
+                        )
+                        raise
+                finally:
+                    del batch, raw_out
+
+                if action == "oom_split":
+                    release_cuda_cache()
+                    mid = len(indices) // 2
+                    _logger.warning(
+                        "NIMA %r hit CUDA OOM on batch of %d; splitting into %d + %d",
+                        self.variant_id,
+                        len(indices),
+                        mid,
+                        len(indices) - mid,
+                    )
+                    _score_group(indices[:mid], amp=amp)
+                    _score_group(indices[mid:], amp=amp)
+                    return
+
+                if action == "per_image":
+                    for idx in indices:
+                        _score_group([idx], amp=amp)
+                    return
+
+                assert values is not None
+                if any(not math.isfinite(v) for v in values):
+                    if amp:
+                        _logger.warning(
+                            "NIMA %r produced non-finite FP16 output on %d image(s); retrying in FP32",
+                            self.variant_id,
+                            len(indices),
+                        )
+                        _score_group(indices, amp=False)
+                        return
+                    if len(indices) > 1:
+                        for idx in indices:
+                            _score_group([idx], amp=False)
+                        return
+                    idx = indices[0]
+                    raise RuntimeError(
+                        f"NIMA {self.variant_id!r} produced non-finite score "
+                        f"{values[0]!r} for {chunk[idx]}"
+                    )
+
+                for j, idx in enumerate(indices):
+                    sub_scores[idx] = _rescale(float(values[j]))
 
             # Batch images of equal size together (thumbnails differ in
             # aspect ratio, so one stack over the whole chunk would fail).
             for group in group_indices_by_shape(tensors):
-                check_scoring_cancelled()
-                try:
-                    batch = torch.stack([tensors[i] for i in group])
-                    with (
-                        torch.inference_mode(),
-                        torch.autocast(device_type="cuda", dtype=torch.float16, enabled=use_amp),
-                    ):
-                        raw_out = self._model(batch)
-                    # pyiqa metrics return (N,) or (N, 1); fall back if scalar.
-                    if raw_out.dim() == 0:
-                        raise RuntimeError("scalar output — fall back to per-image")
-                    values: list[float] = raw_out.float().reshape(-1).tolist()
-                    if len(values) != len(group):
-                        raise RuntimeError("unexpected output shape — fall back to per-image")
-                    for j, idx in enumerate(group):
-                        sub_scores[idx] = _rescale(float(values[j]))
-                except RuntimeError:
-                    # Fallback: score each image of the group individually.
-                    for idx in group:
-                        check_scoring_cancelled()
-                        try:
-                            with (
-                                torch.inference_mode(),
-                                torch.autocast(
-                                    device_type="cuda", dtype=torch.float16, enabled=use_amp
-                                ),
-                            ):
-                                raw = float(self._model(tensors[idx].unsqueeze(0)).float().item())
-                            sub_scores[idx] = _rescale(raw)
-                        except (OSError, ValueError, RuntimeError):
-                            pass
+                _score_group(group, amp=use_amp)
 
-            return [{"nima_score": s} for s in sub_scores]
+            return [{"nima_score": s} if s is not None else {} for s in sub_scores]
 
         return _run_pipelined_batches(chunks, _preprocess, _infer, prefetch=_PREFETCH_BATCHES)
