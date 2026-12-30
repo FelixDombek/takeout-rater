@@ -94,9 +94,8 @@ def test_predict_hf_classifier_trt_softmax_and_labels() -> None:
     assert preds[1][0]["score"] > 0.90
 
 
-def test_cafe_style_and_nsfw_scorers_use_trt_when_loaded(tmp_path: Path) -> None:
+def test_cafe_style_scorer_uses_trt_when_loaded(tmp_path: Path) -> None:
     from takeout_rater.scoring.scorers.cafe_style import CafeStyleScorer
-    from takeout_rater.scoring.scorers.nsfw import NSFWScorer
 
     img_path = tmp_path / "photo.jpg"
     Image.new("RGB", (64, 64), (120, 130, 140)).save(img_path, "JPEG")
@@ -124,30 +123,6 @@ def test_cafe_style_and_nsfw_scorers_use_trt_when_loaded(tmp_path: Path) -> None
     assert style_out[0]["real_life"] > 0.95
     style_scorer.close()
     assert style_scorer._trt is None
-
-    class _FakeNsfwSession:
-        def run(self, _outputs: Any, feed: dict[str, Any]) -> list[np.ndarray]:
-            n = feed["pixel_values"].shape[0]
-            return [np.tile(np.array([[4.0, 0.0]], dtype=np.float32), (n, 1))]
-
-    nsfw_scorer = NSFWScorer()
-    nsfw_scorer._trt = trt_utils.HfClassifierTrt(
-        session=_FakeNsfwSession(),
-        input_name="pixel_values",
-        output_name="logits",
-        id2label={0: "normal", 1: "nsfw"},
-        width=224,
-        height=224,
-        do_center_crop=False,
-        rescale_factor=1.0 / 255.0,
-        mean=(0.5, 0.5, 0.5),
-        std=(0.5, 0.5, 0.5),
-    )
-    nsfw_out = nsfw_scorer.score_batch([img_path])
-    assert len(nsfw_out) == 1
-    assert nsfw_out[0]["nsfw"] < 0.05
-    nsfw_scorer.close()
-    assert nsfw_scorer._trt is None
 
 
 def test_face_quality_onnx_providers_prefers_tensorrt(

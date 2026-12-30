@@ -1,7 +1,6 @@
--- Consolidated schema (schema version 6).
--- This is a breaking-change release: existing databases at any prior version
--- (1-5) are not migrated.  The application will refuse to open them and will
--- require a complete re-scan of the Takeout folder to rebuild the library.
+-- Consolidated schema (schema version 30).
+-- Databases at any other version are not migrated automatically and must be
+-- rebuilt via a full re-scan.
 --
 -- All tables use CREATE TABLE IF NOT EXISTS for idempotency on fresh installs.
 

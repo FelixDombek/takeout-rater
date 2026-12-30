@@ -134,10 +134,14 @@ class TestSiglip2TagCloudAndEmbedding:
             app = create_app(tmp_path, conn, db_root=tmp_path)
 
             # Seed both vocab caches so no model weights are loaded
+            from takeout_rater.db.queries import CLIP_L14_MODEL_KEY
+
             clip_vocab = np.stack([_unit_vec(768, 0), _unit_vec(768, 1)])
             s2_vocab = np.stack([_unit_vec(1152, 0), _unit_vec(1152, 1)])
-            app.state.clip_vocab_matrix = (clip_vocab, ["clip-match", "clip-other"])
-            app.state.siglip2_vocab_matrix = (s2_vocab, ["siglip2-match", "siglip2-other"])
+            app.state.vocab_matrices = {
+                ("small", CLIP_L14_MODEL_KEY): (clip_vocab, ["clip-match", "clip-other"]),
+                ("small", SIGLIP2_MODEL_KEY): (s2_vocab, ["siglip2-match", "siglip2-other"]),
+            }
 
             client = TestClient(app)
 

@@ -5,7 +5,6 @@ Exposes endpoints to trigger and monitor long-running operations:
 - Scoring (run available scorers over indexed assets)
 - Clustering (group near-duplicates by pHash)
 - Export (copy best-of-cluster assets to the export folder)
-- Rehash (compute SHA-256 for already-indexed assets)
 - Rescan (re-process assets through the indexing pipeline, updating indexer_version)
 
 Each operation runs in a background thread.  Progress is stored in
@@ -320,8 +319,8 @@ def jobs_status(request: Request, job_type: str | None = None) -> JSONResponse:
     Query params
     ------------
     job_type : str, optional
-        One of ``score``, ``cluster``, ``export``, ``rehash``.  When omitted
-        all job statuses are returned as a list.
+        Specific job type (e.g. ``score``, ``cluster``, ``export``, ``rescan``).
+        When omitted all job statuses are returned as a list.
     """
     jobs = _get_jobs(request.app)
     if job_type is not None:
@@ -455,6 +454,7 @@ def _start_index_job(app: Any, photos_root: Path, db_root: Path) -> None:
         worker_conn = _open(_db_root)
         try:
             perf: dict[str, Any] = get_performance_settings()
+            clip_accel = "tensorrt" if perf["accelerator"] == "tensorrt" else "torch"
             result = run_index(
                 photos_root,
                 worker_conn,
@@ -462,7 +462,7 @@ def _start_index_job(app: Any, photos_root: Path, db_root: Path) -> None:
                 on_progress=_cb,
                 cancel_check=progress.cancel_event.is_set,
                 clip_batch_size=int(perf["clip_batch_size"]),
-                clip_accelerator=str(perf["clip_accelerator"]),
+                clip_accelerator=clip_accel,
                 clip_fp16=bool(perf["clip_fp16"]),
             )
             progress.diagnostics = dict(result.diagnostics)
@@ -1872,7 +1872,7 @@ def start_rescan_job(body: _RescanStartBody, request: Request) -> JSONResponse:
                 }
 
             _perf = get_performance_settings()
-            _rescan_accel = str(_perf["clip_accelerator"])
+            _rescan_accel = "tensorrt" if _perf["accelerator"] == "tensorrt" else "torch"
             _rescan_fp16 = bool(_perf["clip_fp16"])
             _clip_bundle = None
             _siglip2_available: bool | None = None

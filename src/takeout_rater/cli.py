@@ -123,7 +123,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="SCORER_ID",
         default=None,
         help=(
-            "ID of the scorer to run (e.g. 'blur').  "
+            "ID of the scorer to run (e.g. 'simple').  "
             "If not specified, all available scorers are run."
         ),
     )
@@ -198,7 +198,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="SCORER_ID",
         default=None,
         help=(
-            "Scorer ID to rank cluster members by (e.g. 'blur').  "
+            "Scorer ID to rank cluster members by (e.g. 'simple').  "
             "The representative with the highest score is exported."
             "  If omitted, the cluster representative (lowest asset ID) is used."
         ),

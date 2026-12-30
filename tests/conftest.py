@@ -21,6 +21,14 @@ Path(".pytest-tmp").mkdir(exist_ok=True)
 
 
 @pytest.fixture(autouse=True)
+def _isolate_user_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent tests from reading or modifying ~/.takeout_rater/config.json."""
+    import takeout_rater.config as cfg_mod
+
+    monkeypatch.setattr(cfg_mod, "_CONFIG_FILE", tmp_path / ".takeout_rater" / "config.json")
+
+
+@pytest.fixture(autouse=True)
 def _reset_clip_backbone_singleton():
     """Keep shared CLIP model state from leaking across tests."""
     with clip_backbone._lock:  # noqa: SLF001

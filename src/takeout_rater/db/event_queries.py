@@ -25,13 +25,6 @@ _EVENT_COLUMNS = """
 """
 
 
-def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
-    row = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
-    ).fetchone()
-    return row is not None
-
-
 def load_detection_points(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     """Return ``id, taken_at, lat, lon, favorited`` for every dated, non-trashed asset.
 
@@ -71,14 +64,8 @@ def load_aesthetic_scores(conn: sqlite3.Connection) -> dict[int, float]:
 
 def load_asset_places(
     conn: sqlite3.Connection,
-) -> dict[int, tuple[str | None, str | None, str | None]] | None:
-    """Return ``{asset_id: (city, admin1, country)}`` from ``asset_places``.
-
-    ``asset_places`` is written by the reverse-geocoding feature; returns
-    ``None`` when that table does not exist in this library.
-    """
-    if not _table_exists(conn, "asset_places"):
-        return None
+) -> dict[int, tuple[str | None, str | None, str | None]]:
+    """Return ``{asset_id: (city, admin1, country)}`` from ``asset_places``."""
     rows = conn.execute(
         "SELECT asset_id, city, admin1, country FROM asset_places WHERE country_code IS NOT NULL"
     ).fetchall()

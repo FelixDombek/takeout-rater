@@ -1096,7 +1096,7 @@ def upsert_asset_scores(
     Args:
         conn: Open database connection.
         scorer_id: Scorer identifier (e.g. ``"simple"``).
-        variant_id: Variant identifier (e.g. ``"blur"``).
+        variant_id: Variant identifier (e.g. ``"default"``).
         scores: Iterable of ``(asset_id, metric_key, value)`` triples.
         scorer_version: Optional version string stored for auditability.
     """
@@ -2132,51 +2132,19 @@ def list_asset_ids_without_score(
     scorer_id: str,
     variant_id: str,
     metric_key: str,
-    scorer_version: str | None = None,
+    scorer_version: str,
 ) -> list[int]:
-    """Return IDs of assets that need scoring (no score, or score is stale).
-
-    An asset is considered *needing a score* when it either has no score row
-    for the given ``scorer_id`` + ``variant_id`` + ``metric_key``, **or** its
-    existing score was produced by a different (older) ``scorer_version``.
-
-    When *scorer_version* is ``None`` any existing score counts — backward
-    compatible with callers that do not track versions.
-
-    Args:
-        conn: Open database connection.
-        scorer_id: Scorer ID.
-        variant_id: Variant ID.
-        metric_key: Metric key.
-        scorer_version: Current scorer version string.  When provided, only
-            scores whose ``scorer_version`` exactly matches are considered
-            up-to-date.  Assets scored by a different version are treated as
-            un-scored.
-
-    Returns:
-        List of integer asset IDs ordered by ``assets.id``.
-    """
-    if scorer_version is not None:
-        rows = conn.execute(
-            "SELECT a.id FROM assets a"
-            " WHERE a.id NOT IN ("
-            "   SELECT s.asset_id FROM asset_scores s"
-            "   WHERE s.scorer_id = ? AND s.variant_id = ? AND s.metric_key = ?"
-            "     AND s.scorer_version = ?"
-            " )"
-            " ORDER BY a.id",
-            (scorer_id, variant_id, metric_key, scorer_version),
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            "SELECT a.id FROM assets a"
-            " WHERE a.id NOT IN ("
-            "   SELECT s.asset_id FROM asset_scores s"
-            "   WHERE s.scorer_id = ? AND s.variant_id = ? AND s.metric_key = ?"
-            " )"
-            " ORDER BY a.id",
-            (scorer_id, variant_id, metric_key),
-        ).fetchall()
+    """Return IDs of assets lacking a current-version score for this variant."""
+    rows = conn.execute(
+        "SELECT a.id FROM assets a"
+        " WHERE a.id NOT IN ("
+        "   SELECT s.asset_id FROM asset_scores s"
+        "   WHERE s.scorer_id = ? AND s.variant_id = ? AND s.metric_key = ?"
+        "     AND s.scorer_version = ?"
+        " )"
+        " ORDER BY a.id",
+        (scorer_id, variant_id, metric_key, scorer_version),
+    ).fetchall()
     return [row[0] for row in rows]
 
 
@@ -2185,7 +2153,7 @@ def count_unscored_assets(
     scorer_id: str,
     variant_id: str,
     metric_key: str,
-    scorer_version: str | None = None,
+    scorer_version: str,
     *,
     total_assets: int | None = None,
 ) -> int:
@@ -2195,19 +2163,12 @@ def count_unscored_assets(
         total_assets = int(row_t[0]) if row_t is not None and row_t[0] is not None else 0
     if total_assets <= 0:
         return 0
-    if scorer_version is not None:
-        row = conn.execute(
-            "SELECT COUNT(*) FROM asset_scores"
-            " WHERE scorer_id = ? AND variant_id = ? AND metric_key = ?"
-            "   AND scorer_version = ?",
-            (scorer_id, variant_id, metric_key, scorer_version),
-        ).fetchone()
-    else:
-        row = conn.execute(
-            "SELECT COUNT(*) FROM asset_scores"
-            " WHERE scorer_id = ? AND variant_id = ? AND metric_key = ?",
-            (scorer_id, variant_id, metric_key),
-        ).fetchone()
+    row = conn.execute(
+        "SELECT COUNT(*) FROM asset_scores"
+        " WHERE scorer_id = ? AND variant_id = ? AND metric_key = ?"
+        "   AND scorer_version = ?",
+        (scorer_id, variant_id, metric_key, scorer_version),
+    ).fetchone()
     scored = int(row[0]) if row is not None and row[0] is not None else 0
     return max(0, total_assets - scored)
 
@@ -2217,31 +2178,19 @@ def has_unscored_assets(
     scorer_id: str,
     variant_id: str,
     metric_key: str,
-    scorer_version: str | None = None,
+    scorer_version: str,
 ) -> bool:
     """Return ``True`` if at least one asset lacks a current-version score."""
-    if scorer_version is not None:
-        row = conn.execute(
-            "SELECT 1 FROM assets a"
-            " WHERE NOT EXISTS ("
-            "   SELECT 1 FROM asset_scores s"
-            "   WHERE s.asset_id = a.id AND s.scorer_id = ? AND s.variant_id = ?"
-            "     AND s.metric_key = ? AND s.scorer_version = ?"
-            " )"
-            " LIMIT 1",
-            (scorer_id, variant_id, metric_key, scorer_version),
-        ).fetchone()
-    else:
-        row = conn.execute(
-            "SELECT 1 FROM assets a"
-            " WHERE NOT EXISTS ("
-            "   SELECT 1 FROM asset_scores s"
-            "   WHERE s.asset_id = a.id AND s.scorer_id = ? AND s.variant_id = ?"
-            "     AND s.metric_key = ?"
-            " )"
-            " LIMIT 1",
-            (scorer_id, variant_id, metric_key),
-        ).fetchone()
+    row = conn.execute(
+        "SELECT 1 FROM assets a"
+        " WHERE NOT EXISTS ("
+        "   SELECT 1 FROM asset_scores s"
+        "   WHERE s.asset_id = a.id AND s.scorer_id = ? AND s.variant_id = ?"
+        "     AND s.metric_key = ? AND s.scorer_version = ?"
+        " )"
+        " LIMIT 1",
+        (scorer_id, variant_id, metric_key, scorer_version),
+    ).fetchone()
     return row is not None
 
 
@@ -5336,13 +5285,10 @@ def get_asset_tags(
     """Return stored multi-label tags for *asset_id*, or ``None`` if not tagged yet."""
     import json
 
-    try:
-        row = conn.execute(
-            "SELECT tags_json FROM asset_tags WHERE asset_id = ? AND model_id = ?",
-            (asset_id, model_id),
-        ).fetchone()
-    except sqlite3.OperationalError:
-        return None
+    row = conn.execute(
+        "SELECT tags_json FROM asset_tags WHERE asset_id = ? AND model_id = ?",
+        (asset_id, model_id),
+    ).fetchone()
     if row is None:
         return None
     try:
@@ -5365,15 +5311,12 @@ def get_asset_tags(
 def get_asset_tagger_stats(conn: sqlite3.Connection, model_id: str) -> dict[str, int]:
     """Return ``{"total_assets": int, "tagged": int}`` for *model_id*."""
     total = int(conn.execute("SELECT COUNT(*) FROM assets").fetchone()[0])
-    try:
-        tagged = int(
-            conn.execute(
-                "SELECT COUNT(*) FROM asset_tags WHERE model_id = ?",
-                (model_id,),
-            ).fetchone()[0]
-        )
-    except sqlite3.OperationalError:
-        tagged = 0
+    tagged = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM asset_tags WHERE model_id = ?",
+            (model_id,),
+        ).fetchone()[0]
+    )
     return {"total_assets": total, "tagged": tagged}
 
 
@@ -5402,19 +5345,11 @@ def list_harvestable_corpus_rows(
 ) -> list[tuple[str | None, str | None, str | None]]:
     """Return ``(caption, pnginfo_json, exif_json)`` rows for library vocabulary harvesting."""
     rows: list[tuple[str | None, str | None, str | None]] = []
-    try:
-        cap_rows = conn.execute("SELECT caption FROM asset_captions WHERE caption != ''").fetchall()
-        for r in cap_rows:
-            rows.append((str(r[0]), None, None))
-    except sqlite3.OperationalError:
-        pass
-    try:
-        meta_rows = conn.execute(
-            "SELECT pnginfo_json, exif_json FROM asset_metadata"
-            " WHERE pnginfo_json IS NOT NULL OR exif_json IS NOT NULL"
-        ).fetchall()
-        for r in meta_rows:
-            rows.append((None, r[0], r[1]))
-    except sqlite3.OperationalError:
-        pass
+    for r in conn.execute("SELECT caption FROM asset_captions WHERE caption != ''").fetchall():
+        rows.append((str(r[0]), None, None))
+    for r in conn.execute(
+        "SELECT pnginfo_json, exif_json FROM asset_metadata"
+        " WHERE pnginfo_json IS NOT NULL OR exif_json IS NOT NULL"
+    ).fetchall():
+        rows.append((None, r[0], r[1]))
     return rows

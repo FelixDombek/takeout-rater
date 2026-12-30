@@ -109,52 +109,43 @@ def resolve_asset_prompts(
 
 def list_promptable_asset_ids(conn: sqlite3.Connection) -> set[int]:
     """Return the set of asset IDs that have either a stored caption or an embedded prompt."""
-    ids: set[int] = set()
-    try:
-        for r in conn.execute("SELECT asset_id FROM asset_captions WHERE caption != ''"):
-            ids.add(int(r[0]))
-    except sqlite3.OperationalError:
-        pass
+    ids: set[int] = {
+        int(r[0]) for r in conn.execute("SELECT asset_id FROM asset_captions WHERE caption != ''")
+    }
 
     # Fast path: when every indexed asset already has a stored caption, there
     # is no need to scan asset_metadata (which can hold gigabytes of JSON).
-    try:
-        total_row = conn.execute("SELECT COUNT(*) FROM assets").fetchone()
-        total_assets = int(total_row[0]) if total_row and total_row[0] is not None else 0
-    except sqlite3.OperationalError:
-        total_assets = 0
+    total_row = conn.execute("SELECT COUNT(*) FROM assets").fetchone()
+    total_assets = int(total_row[0]) if total_row and total_row[0] is not None else 0
     if total_assets > 0 and len(ids) >= total_assets:
         return ids
 
-    try:
-        if ids:
-            rows = conn.execute(
-                "SELECT m.asset_id, m.exif_json, m.pnginfo_json FROM asset_metadata m"
-                " WHERE NOT EXISTS ("
-                "     SELECT 1 FROM asset_captions c"
-                "     WHERE c.asset_id = m.asset_id AND c.caption != ''"
-                "   )"
-                "   AND ((m.pnginfo_json IS NOT NULL AND m.pnginfo_json != '')"
-                "    OR (m.exif_json IS NOT NULL AND ("
-                "        m.exif_json LIKE '%Steps:%'"
-                "        OR m.exif_json LIKE '%CFG scale:%'"
-                "        OR m.exif_json LIKE '%Sampler:%'"
-                "        OR m.exif_json LIKE '%sui_image_params%'"
-                "    )))"
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT asset_id, exif_json, pnginfo_json FROM asset_metadata"
-                " WHERE (pnginfo_json IS NOT NULL AND pnginfo_json != '')"
-                "    OR (exif_json IS NOT NULL AND ("
-                "        exif_json LIKE '%Steps:%'"
-                "        OR exif_json LIKE '%CFG scale:%'"
-                "        OR exif_json LIKE '%Sampler:%'"
-                "        OR exif_json LIKE '%sui_image_params%'"
-                "    ))"
-            ).fetchall()
-    except sqlite3.OperationalError:
-        rows = []
+    if ids:
+        rows = conn.execute(
+            "SELECT m.asset_id, m.exif_json, m.pnginfo_json FROM asset_metadata m"
+            " WHERE NOT EXISTS ("
+            "     SELECT 1 FROM asset_captions c"
+            "     WHERE c.asset_id = m.asset_id AND c.caption != ''"
+            "   )"
+            "   AND ((m.pnginfo_json IS NOT NULL AND m.pnginfo_json != '')"
+            "    OR (m.exif_json IS NOT NULL AND ("
+            "        m.exif_json LIKE '%Steps:%'"
+            "        OR m.exif_json LIKE '%CFG scale:%'"
+            "        OR m.exif_json LIKE '%Sampler:%'"
+            "        OR m.exif_json LIKE '%sui_image_params%'"
+            "    )))"
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT asset_id, exif_json, pnginfo_json FROM asset_metadata"
+            " WHERE (pnginfo_json IS NOT NULL AND pnginfo_json != '')"
+            "    OR (exif_json IS NOT NULL AND ("
+            "        exif_json LIKE '%Steps:%'"
+            "        OR exif_json LIKE '%CFG scale:%'"
+            "        OR exif_json LIKE '%Sampler:%'"
+            "        OR exif_json LIKE '%sui_image_params%'"
+            "    ))"
+        ).fetchall()
 
     for r in rows:
         aid = int(r[0])

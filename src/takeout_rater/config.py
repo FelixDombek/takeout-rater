@@ -17,13 +17,11 @@ _APP_DIR = Path.home() / ".takeout_rater"
 _CONFIG_FILE = _APP_DIR / "config.json"
 _PERFORMANCE_DEFAULTS: dict[str, object] = {
     "accelerator": "tensorrt",
-    "clip_accelerator": "tensorrt",
     "clip_batch_size": 128,
     "score_batch_size": 128,
     "clip_fp16": True,
 }
 _ACCELERATORS = {"tensorrt", "cuda"}
-_CLIP_ACCELERATORS = {"auto", "onnx", "torch", "tensorrt"}
 _CLIP_BATCH_SIZES = {64, 96, 128, 160}
 _SCORE_BATCH_SIZES = {64, 128, 256}
 
@@ -91,14 +89,8 @@ def _normalize_performance_settings(raw: object) -> dict[str, object]:
         return settings
 
     raw_accel = raw.get("accelerator")
-    raw_clip_accel = raw.get("clip_accelerator")
     if isinstance(raw_accel, str) and raw_accel in _ACCELERATORS:
         settings["accelerator"] = raw_accel
-        settings["clip_accelerator"] = "tensorrt" if raw_accel == "tensorrt" else "torch"
-    elif isinstance(raw_clip_accel, str) and raw_clip_accel in _CLIP_ACCELERATORS:
-        # Migrate legacy config files that only stored ``clip_accelerator``.
-        settings["clip_accelerator"] = raw_clip_accel
-        settings["accelerator"] = "tensorrt" if raw_clip_accel == "tensorrt" else "cuda"
 
     batch_size = raw.get("clip_batch_size")
     if isinstance(batch_size, int) and batch_size in _CLIP_BATCH_SIZES:
@@ -123,7 +115,6 @@ def get_performance_settings() -> dict[str, object]:
 def set_performance_settings(
     *,
     accelerator: str | None = None,
-    clip_accelerator: str | None = None,
     clip_batch_size: int = 128,
     score_batch_size: int | None = None,
     clip_fp16: bool = True,
@@ -131,8 +122,6 @@ def set_performance_settings(
     """Persist performance settings and return the normalised values."""
     if accelerator is not None and accelerator not in _ACCELERATORS:
         raise ValueError(f"Unsupported accelerator: {accelerator}")
-    if clip_accelerator is not None and clip_accelerator not in _CLIP_ACCELERATORS:
-        raise ValueError(f"Unsupported CLIP accelerator: {clip_accelerator}")
     if clip_batch_size not in _CLIP_BATCH_SIZES:
         raise ValueError(f"Unsupported CLIP batch size: {clip_batch_size}")
     if score_batch_size is not None and score_batch_size not in _SCORE_BATCH_SIZES:
@@ -141,18 +130,13 @@ def set_performance_settings(
     data = _load()
     existing = _normalize_performance_settings(data.get("performance"))
     payload: dict[str, object] = {
+        "accelerator": accelerator if accelerator is not None else existing["accelerator"],
         "clip_batch_size": clip_batch_size,
         "score_batch_size": (
             score_batch_size if score_batch_size is not None else existing["score_batch_size"]
         ),
         "clip_fp16": clip_fp16,
     }
-    if accelerator is not None:
-        payload["accelerator"] = accelerator
-    elif clip_accelerator is not None:
-        payload["clip_accelerator"] = clip_accelerator
-    else:
-        payload["accelerator"] = existing["accelerator"]
 
     data["performance"] = _normalize_performance_settings(payload)
     _save(data)
@@ -270,11 +254,6 @@ def get_photos_root() -> Path | None:
     return Path(raw) if raw else None
 
 
-def set_photos_root(path: Path) -> None:
-    """Persist *path* as the photos root directory."""
-    set_current_library(path)
-
-
 def get_db_root() -> Path | None:
     """Return the directory where the ``takeout-rater/`` state dir lives."""
     data = _load()
@@ -285,19 +264,3 @@ def get_db_root() -> Path | None:
     if photos_root is None:
         return None
     return default_db_root_for_photos_root(photos_root)
-
-
-def set_db_root(path: Path | None) -> None:
-    """Persist *path* as the DB root directory (``None`` clears the setting)."""
-    data = _load()
-    if path is None:
-        data.pop("db_root", None)
-    else:
-        db_root = path.expanduser().resolve()
-        db_root.mkdir(parents=True, exist_ok=True)
-        data["db_root"] = str(db_root)
-        raw_photos_root = data.get("photos_root")
-        if raw_photos_root:
-            record = _upsert_library(data, Path(raw_photos_root).expanduser().resolve(), db_root)
-            data["current_library_id"] = record["id"]
-    _save(data)

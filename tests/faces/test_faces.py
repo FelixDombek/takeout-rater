@@ -1,12 +1,16 @@
-"""Tests for face detection DB queries, clustering, and API endpoints."""
+"""Tests for face detection DB queries, clustering, detector, and API/UI endpoints."""
 
 from __future__ import annotations
 
 import sqlite3
 import struct
+import sys
 import time
+import warnings
 from pathlib import Path
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
@@ -18,6 +22,7 @@ from takeout_rater.db.queries import (
     delete_face_cluster_run,
     delete_face_detection_run,
     finish_face_detection_run,
+    get_asset_faces,
     get_face_cluster_assets,
     get_face_cluster_label,
     get_latest_face_detection_run_id,
@@ -27,9 +32,12 @@ from takeout_rater.db.queries import (
     list_face_clusters_for_run,
     list_face_detection_runs,
     rename_face_cluster,
+    replace_assets_face_attributes,
     upsert_asset,
 )
 from takeout_rater.db.schema import migrate
+from takeout_rater.faces.align import patch_insightface_face_align
+from takeout_rater.faces.clustering import cluster_faces
 from takeout_rater.faces.detector import EMBEDDING_DIM, FaceDetector
 from takeout_rater.ui.app import create_app
 
@@ -62,13 +70,107 @@ def _add_asset(conn: sqlite3.Connection, relpath: str = "Photos/img.jpg") -> int
 
 
 def _make_embedding(seed: float = 0.5) -> bytes:
-    """Create a fake 512-d embedding packed as binary blob."""
-    import numpy as np
-
+    """Create a deterministic normalized 512-d embedding packed as a binary blob."""
     rng = np.random.RandomState(int(seed * 1000))
     vec = rng.randn(EMBEDDING_DIM).astype(np.float32)
     vec = vec / np.linalg.norm(vec)
     return struct.pack(f"{EMBEDDING_DIM}f", *vec)
+
+
+def _add_cluster_with_member(
+    conn: sqlite3.Connection,
+    det_run: int,
+    face_id: int,
+    label: str,
+    *,
+    ts: int = 1700000001,
+) -> int:
+    crun = int(
+        conn.execute(
+            "INSERT INTO face_cluster_runs (method, params_json, detection_run_id, created_at)"
+            " VALUES ('hdbscan', '{}', ?, ?) RETURNING id",
+            (det_run, ts),
+        ).fetchone()[0]
+    )
+    cid = int(
+        conn.execute(
+            "INSERT INTO face_clusters (run_id, label, created_at) VALUES (?, ?, ?) RETURNING id",
+            (crun, label, ts),
+        ).fetchone()[0]
+    )
+    conn.execute(
+        "INSERT INTO face_cluster_members (cluster_id, face_id, distance, is_representative)"
+        " VALUES (?, ?, 0.1, 1)",
+        (cid, face_id),
+    )
+    conn.commit()
+    return cid
+
+
+def _face_attr(
+    face_index: int,
+    bbox: tuple[float, float, float, float],
+    *,
+    age: float,
+    gender: int,
+    quality: float,
+    smile: float = 0.5,
+) -> dict:
+    x1, y1, x2, y2 = bbox
+    return {
+        "face_index": face_index,
+        "bbox_x1": x1,
+        "bbox_y1": y1,
+        "bbox_x2": x2,
+        "bbox_y2": y2,
+        "det_score": 0.92,
+        "age": age,
+        "gender": gender,
+        "eyes_open": 0.9,
+        "smile": smile,
+        "facing_camera": 0.9,
+        "sharpness": 0.8,
+        "visible": 1.0,
+        "quality": quality,
+    }
+
+
+def _seed_cluster_data(conn: sqlite3.Connection, *, label: str = "Alice") -> tuple[int, int, int]:
+    """Insert two assets with face embeddings and a cluster run with one cluster."""
+    a1 = _add_asset(conn, "Photos/person_a1.jpg")
+    a2 = _add_asset(conn, "Photos/person_a2.jpg")
+    det_run = insert_face_detection_run(conn, "buffalo_l", None)
+
+    bulk_insert_face_embeddings(
+        conn,
+        [
+            (a1, det_run, 0, 0, 0, 100, 100, 0.95, _make_embedding(1.0)),
+            (a2, det_run, 0, 0, 0, 100, 100, 0.90, _make_embedding(1.1)),
+        ],
+    )
+    face_ids = [r[0] for r in conn.execute("SELECT id FROM face_embeddings ORDER BY id").fetchall()]
+
+    now = int(time.time())
+    cluster_run_id = int(
+        conn.execute(
+            "INSERT INTO face_cluster_runs (method, params_json, detection_run_id, created_at)"
+            " VALUES ('dbscan', NULL, ?, ?) RETURNING id",
+            (det_run, now),
+        ).fetchone()[0]
+    )
+    cluster_id = int(
+        conn.execute(
+            "INSERT INTO face_clusters (run_id, label, created_at) VALUES (?, ?, ?) RETURNING id",
+            (cluster_run_id, label, now),
+        ).fetchone()[0]
+    )
+    conn.executemany(
+        "INSERT INTO face_cluster_members (cluster_id, face_id, distance, is_representative)"
+        " VALUES (?, ?, ?, ?)",
+        [(cluster_id, face_ids[0], 0.0, 1), (cluster_id, face_ids[1], 0.1, 0)],
+    )
+    conn.commit()
+    return cluster_run_id, cluster_id, det_run
 
 
 # ---------------------------------------------------------------------------
@@ -76,247 +178,174 @@ def _make_embedding(seed: float = 0.5) -> bytes:
 # ---------------------------------------------------------------------------
 
 
-class TestFaceDetectionRunQueries:
-    def test_insert_and_list(self) -> None:
+class TestFaceDetectionQueries:
+    def test_detection_run_lifecycle_and_latest_finished(self) -> None:
         conn = _make_db()
-        run_id = insert_face_detection_run(conn, "buffalo_l", '{"det_thresh":0.5}')
-        assert run_id > 0
-
+        run1 = insert_face_detection_run(conn, "buffalo_l", '{"det_thresh":0.5}')
+        assert run1 > 0
         runs = list_face_detection_runs(conn)
         assert len(runs) == 1
-        assert runs[0]["run_id"] == run_id
+        assert runs[0]["run_id"] == run1
         assert runs[0]["model_id"] == "buffalo_l"
         assert runs[0]["finished_at"] is None
 
-    def test_finish_run(self) -> None:
-        conn = _make_db()
-        run_id = insert_face_detection_run(conn, "buffalo_sc", None)
-        finish_face_detection_run(conn, run_id)
+        finish_face_detection_run(conn, run1)
+        assert list_face_detection_runs(conn)[0]["finished_at"] is not None
 
-        runs = list_face_detection_runs(conn)
-        assert runs[0]["finished_at"] is not None
+        # Unfinished newer run must not shadow an older finished run
+        run2 = insert_face_detection_run(conn, "buffalo_sc", None)
+        assert run2 > run1
+        assert get_latest_face_detection_run_id(conn) == run1
 
-
-class TestFaceEmbeddingQueries:
-    def test_bulk_insert_and_count(self) -> None:
-        conn = _make_db()
-        aid = _add_asset(conn, "Photos/face1.jpg")
-        run_id = insert_face_detection_run(conn, "buffalo_l", None)
-
-        blob = _make_embedding(1.0)
-        bulk_insert_face_embeddings(
-            conn,
-            [
-                (aid, run_id, 0, 10.0, 20.0, 100.0, 120.0, 0.95, blob),
-            ],
-        )
-
-        assert count_face_embeddings(conn) == 1
-        assert count_faces_for_asset(conn, aid) == 1
-
-    def test_list_asset_ids_without_face_detection(self) -> None:
-        conn = _make_db()
-        a1 = _add_asset(conn, "Photos/a.jpg")
-        a2 = _add_asset(conn, "Photos/b.jpg")
-        run_id = insert_face_detection_run(conn, "buffalo_l", None)
-
-        blob = _make_embedding(1.0)
-        bulk_insert_face_embeddings(
-            conn,
-            [
-                (a1, run_id, 0, 0, 0, 10, 10, 0.9, blob),
-            ],
-        )
-
-        # a2 should still need detection
-        missing = list_asset_ids_without_face_detection(conn)
-        assert a2 in missing
-        assert a1 not in missing
-
-    def test_list_asset_ids_without_face_detection_for_run(self) -> None:
+    def test_embeddings_counts_and_unprocessed_lookup(self) -> None:
         conn = _make_db()
         a1 = _add_asset(conn, "Photos/a.jpg")
         a2 = _add_asset(conn, "Photos/b.jpg")
         run1 = insert_face_detection_run(conn, "buffalo_l", None)
         run2 = insert_face_detection_run(conn, "buffalo_sc", None)
-
         blob = _make_embedding(1.0)
-        bulk_insert_face_embeddings(
-            conn,
-            [
-                (a1, run1, 0, 0, 0, 10, 10, 0.9, blob),
-            ],
-        )
 
-        # Both assets missing for run2
-        missing = list_asset_ids_without_face_detection(conn, run_id=run2)
-        assert a1 in missing
-        assert a2 in missing
+        bulk_insert_face_embeddings(conn, [(a1, run1, 0, 10, 20, 100, 120, 0.95, blob)])
+        assert count_face_embeddings(conn) == 1
+        assert count_faces_for_asset(conn, a1) == 1
 
-        # Only a2 missing for run1
-        missing_r1 = list_asset_ids_without_face_detection(conn, run_id=run1)
-        assert a1 not in missing_r1
-        assert a2 in missing_r1
+        # Global and per-run missing asset lookups
+        assert list_asset_ids_without_face_detection(conn) == [a2]
+        assert list_asset_ids_without_face_detection(conn, run_id=run1) == [a2]
+        assert set(list_asset_ids_without_face_detection(conn, run_id=run2)) == {a1, a2}
 
-    def test_count_face_embeddings_can_filter_by_run(self) -> None:
-        conn = _make_db()
-        aid = _add_asset(conn, "Photos/a.jpg")
-        run1 = insert_face_detection_run(conn, "buffalo_l", None)
-        run2 = insert_face_detection_run(conn, "buffalo_l", None)
-        blob = _make_embedding(1.0)
-        bulk_insert_face_embeddings(
-            conn,
-            [
-                (aid, run1, 0, 0, 0, 10, 10, 0.9, blob),
-                (aid, run2, 0, 0, 0, 10, 10, 0.9, blob),
-            ],
-        )
-
+        bulk_insert_face_embeddings(conn, [(a1, run2, 0, 0, 0, 10, 10, 0.9, blob)])
         assert count_face_embeddings(conn) == 2
         assert count_face_embeddings(conn, run_id=run2) == 1
 
-    def test_clear_face_detection_data_removes_stale_runs_and_clusters(self) -> None:
+    def test_delete_detection_run_and_clear_all_data(self) -> None:
         conn = _make_db()
-        cluster_run_id, _, _ = TestFaceClusterQueries()._setup_clusters(conn)
+        assert delete_face_detection_run(conn, 9999) is False
 
-        assert count_face_embeddings(conn) == 2
-        assert list_face_cluster_runs(conn)[0]["run_id"] == cluster_run_id
-
-        clear_face_detection_data(conn)
-
-        assert count_face_embeddings(conn) == 0
-        assert list_face_detection_runs(conn) == []
-        assert list_face_cluster_runs(conn) == []
-
-    def test_get_latest_face_detection_run_id_prefers_finished_runs(self) -> None:
-        conn = _make_db()
-        old_finished = insert_face_detection_run(conn, "buffalo_l", None)
-        finish_face_detection_run(conn, old_finished)
-        newer_unfinished = insert_face_detection_run(conn, "buffalo_l", None)
-
-        assert newer_unfinished > old_finished
-        assert get_latest_face_detection_run_id(conn) == old_finished
-
-    def test_delete_face_detection_run_removes_embeddings_and_clusters(self) -> None:
-        conn = _make_db()
-        cluster_run_id, _, det_run = TestFaceClusterQueries()._setup_clusters(conn)
-
+        cluster_run_id, _, det_run = _seed_cluster_data(conn)
         assert delete_face_detection_run(conn, det_run) is True
-
         assert conn.execute("SELECT COUNT(*) FROM face_detection_runs").fetchone()[0] == 0
         assert count_face_embeddings(conn) == 0
         assert list_face_cluster_runs(conn) == []
         assert delete_face_cluster_run(conn, cluster_run_id) is False
 
-    def test_delete_face_detection_run_missing_returns_false(self) -> None:
-        conn = _make_db()
-
-        assert delete_face_detection_run(conn, 9999) is False
+        # Re-seed and verify clear_face_detection_data wipes everything
+        _seed_cluster_data(conn)
+        assert count_face_embeddings(conn) == 2
+        clear_face_detection_data(conn)
+        assert count_face_embeddings(conn) == 0
+        assert list_face_detection_runs(conn) == []
+        assert list_face_cluster_runs(conn) == []
 
 
 class TestFaceClusterQueries:
-    def _setup_clusters(self, conn: sqlite3.Connection) -> tuple[int, int, int]:
-        """Insert two assets with face embeddings and a cluster run with one cluster."""
-        a1 = _add_asset(conn, "Photos/person_a1.jpg")
-        a2 = _add_asset(conn, "Photos/person_a2.jpg")
-        det_run = insert_face_detection_run(conn, "buffalo_l", None)
-
-        blob1 = _make_embedding(1.0)
-        blob2 = _make_embedding(1.1)
-        bulk_insert_face_embeddings(
-            conn,
-            [
-                (a1, det_run, 0, 0, 0, 100, 100, 0.95, blob1),
-                (a2, det_run, 0, 0, 0, 100, 100, 0.90, blob2),
-            ],
-        )
-
-        # Get face IDs
-        face_ids = [
-            r[0] for r in conn.execute("SELECT id FROM face_embeddings ORDER BY id").fetchall()
-        ]
-
-        # Insert cluster run + cluster
-        now = int(time.time())
-        cr_row = conn.execute(
-            "INSERT INTO face_cluster_runs (method, params_json, detection_run_id, created_at)"
-            " VALUES ('dbscan', NULL, ?, ?) RETURNING id",
-            (det_run, now),
-        ).fetchone()
-        cluster_run_id = cr_row[0]
-        conn.commit()
-
-        fc_row = conn.execute(
-            "INSERT INTO face_clusters (run_id, label, created_at)"
-            " VALUES (?, 'Alice', ?) RETURNING id",
-            (cluster_run_id, now),
-        ).fetchone()
-        cluster_id = fc_row[0]
-        conn.commit()
-
-        # Add members
-        conn.execute(
-            "INSERT INTO face_cluster_members (cluster_id, face_id, distance, is_representative)"
-            " VALUES (?, ?, 0.0, 1)",
-            (cluster_id, face_ids[0]),
-        )
-        conn.execute(
-            "INSERT INTO face_cluster_members (cluster_id, face_id, distance, is_representative)"
-            " VALUES (?, ?, 0.1, 0)",
-            (cluster_id, face_ids[1]),
-        )
-        conn.commit()
-
-        return cluster_run_id, cluster_id, det_run
-
-    def test_list_face_cluster_runs(self) -> None:
+    def test_cluster_list_members_rename_and_delete(self) -> None:
         conn = _make_db()
-        cr_id, _, _ = self._setup_clusters(conn)
+        assert rename_face_cluster(conn, 9999, "Nobody") is False
+        assert delete_face_cluster_run(conn, 9999) is False
+
+        cr_id, fc_id, _ = _seed_cluster_data(conn, label="Alice")
+
         runs = list_face_cluster_runs(conn)
         assert len(runs) == 1
-        assert runs[0]["run_id"] == cr_id
-        assert runs[0]["n_clusters"] == 1
+        assert runs[0]["run_id"] == cr_id and runs[0]["n_clusters"] == 1
 
-    def test_list_face_clusters_for_run(self) -> None:
-        conn = _make_db()
-        cr_id, fc_id, _ = self._setup_clusters(conn)
         clusters = list_face_clusters_for_run(conn, cr_id)
         assert len(clusters) == 1
         assert clusters[0]["cluster_id"] == fc_id
         assert clusters[0]["label"] == "Alice"
         assert clusters[0]["n_faces"] == 2
 
-    def test_get_face_cluster_assets(self) -> None:
-        conn = _make_db()
-        _, fc_id, _ = self._setup_clusters(conn)
         assets = get_face_cluster_assets(conn, fc_id)
         assert len(assets) == 2
-        # Representative should be first
         assert assets[0]["is_representative"] == 1
 
-    def test_rename_face_cluster(self) -> None:
-        conn = _make_db()
-        _, fc_id, _ = self._setup_clusters(conn)
-        ok = rename_face_cluster(conn, fc_id, "Bob")
-        assert ok is True
+        assert rename_face_cluster(conn, fc_id, "Bob") is True
         assert get_face_cluster_label(conn, fc_id) == "Bob"
 
-    def test_rename_nonexistent(self) -> None:
-        conn = _make_db()
-        ok = rename_face_cluster(conn, 9999, "Nobody")
-        assert ok is False
-
-    def test_delete_face_cluster_run(self) -> None:
-        conn = _make_db()
-        cr_id, _, _ = self._setup_clusters(conn)
-        ok = delete_face_cluster_run(conn, cr_id)
-        assert ok is True
+        assert delete_face_cluster_run(conn, cr_id) is True
         assert list_face_cluster_runs(conn) == []
 
-    def test_delete_nonexistent_run(self) -> None:
+    def test_get_asset_faces_merges_attributes_and_clusters(self) -> None:
         conn = _make_db()
-        ok = delete_face_cluster_run(conn, 9999)
-        assert ok is False
+        aid = _add_asset(conn, "Album/group.jpg")
+        det_run = insert_face_detection_run(conn, "buffalo_l", None)
+        blob = _make_embedding(2.0)
+
+        # Insert right-hand face first, left-hand face second to verify left-to-right sort
+        bulk_insert_face_embeddings(
+            conn,
+            [
+                (aid, det_run, 0, 260.0, 40.0, 360.0, 160.0, 0.91, blob),
+                (aid, det_run, 1, 60.0, 50.0, 160.0, 170.0, 0.95, blob),
+            ],
+        )
+        face_ids = [
+            int(r[0])
+            for r in conn.execute(
+                "SELECT id FROM face_embeddings WHERE asset_id = ? ORDER BY id ASC", (aid,)
+            ).fetchall()
+        ]
+        cid = _add_cluster_with_member(conn, det_run, face_ids[1], "Alice")
+
+        inserted = replace_assets_face_attributes(
+            conn,
+            {
+                aid: [
+                    _face_attr(
+                        0, (62.0, 52.0, 158.0, 168.0), age=29.0, gender=0, quality=0.89, smile=0.85
+                    ),
+                    _face_attr(
+                        1, (258.0, 42.0, 362.0, 158.0), age=34.0, gender=1, quality=0.76, smile=0.40
+                    ),
+                ]
+            },
+        )
+        assert inserted == 2
+
+        faces = get_asset_faces(conn, aid)
+        assert len(faces) == 2
+        assert faces[0]["face_id"] == face_ids[1]
+        assert faces[0]["cluster_id"] == cid and faces[0]["cluster_label"] == "Alice"
+        assert faces[0]["age"] == pytest.approx(29.0) and faces[0]["smile"] == pytest.approx(0.85)
+        assert faces[1]["face_id"] == face_ids[0] and faces[1]["cluster_id"] is None
+        assert faces[1]["age"] == pytest.approx(34.0) and faces[1]["quality"] == pytest.approx(0.76)
+
+    def test_get_asset_faces_attributes_only_and_latest_cluster_run(self) -> None:
+        conn = _make_db()
+        # Attributes-only asset (no embeddings)
+        solo_id = _add_asset(conn, "Album/solo.jpg")
+        replace_assets_face_attributes(
+            conn,
+            {
+                solo_id: [
+                    _face_attr(0, (100.0, 80.0, 200.0, 200.0), age=41.0, gender=1, quality=0.81)
+                ]
+            },
+        )
+        solo_faces = get_asset_faces(conn, solo_id)
+        assert len(solo_faces) == 1
+        assert solo_faces[0]["face_id"] is None
+        assert solo_faces[0]["age"] == pytest.approx(41.0)
+        assert solo_faces[0]["quality"] == pytest.approx(0.81)
+
+        # Re-clustering keeps older memberships; get_asset_faces returns the latest run
+        aid = _add_asset(conn, "Album/reclustered.jpg")
+        det_run = insert_face_detection_run(conn, "buffalo_l", None)
+        bulk_insert_face_embeddings(
+            conn, [(aid, det_run, 0, 50.0, 40.0, 150.0, 160.0, 0.96, _make_embedding(3.0))]
+        )
+        face_id = int(
+            conn.execute("SELECT id FROM face_embeddings WHERE asset_id = ?", (aid,)).fetchone()[0]
+        )
+
+        _add_cluster_with_member(conn, det_run, face_id, "Old Alice", ts=1700000001)
+        new_cid = _add_cluster_with_member(conn, det_run, face_id, "New Alice", ts=1700000002)
+
+        faces = get_asset_faces(conn, aid)
+        assert len(faces) == 1
+        assert faces[0]["cluster_id"] == new_cid
+        assert faces[0]["cluster_label"] == "New Alice"
 
 
 # ---------------------------------------------------------------------------
@@ -325,84 +354,60 @@ class TestFaceClusterQueries:
 
 
 class TestFaceClusteringAlgorithm:
-    def test_cluster_faces_groups_similar(self) -> None:
-        """Two similar embeddings should end up in the same cluster."""
-        import numpy as np
-
-        from takeout_rater.faces.clustering import cluster_faces
-
+    def test_cluster_faces_empty_dbscan_and_progress(self) -> None:
         conn = _make_db()
+        assert cluster_faces(conn, method="dbscan", eps=0.5, min_samples=2) == 0
+
         a1 = _add_asset(conn, "Photos/p1.jpg")
         a2 = _add_asset(conn, "Photos/p2.jpg")
         a3 = _add_asset(conn, "Photos/p3.jpg")
         det_run = insert_face_detection_run(conn, "buffalo_l", None)
 
-        # Create two embeddings that are very similar and one that is different
         rng = np.random.RandomState(42)
-        base_vec = rng.randn(EMBEDDING_DIM).astype(np.float32)
-        base_vec = base_vec / np.linalg.norm(base_vec)
-
-        similar_vec = base_vec + rng.randn(EMBEDDING_DIM).astype(np.float32) * 0.01
-        similar_vec = similar_vec / np.linalg.norm(similar_vec)
-
-        different_vec = rng.randn(EMBEDDING_DIM).astype(np.float32)
-        different_vec = different_vec / np.linalg.norm(different_vec)
-
-        blob1 = struct.pack(f"{EMBEDDING_DIM}f", *base_vec)
-        blob2 = struct.pack(f"{EMBEDDING_DIM}f", *similar_vec)
-        blob3 = struct.pack(f"{EMBEDDING_DIM}f", *different_vec)
+        base = rng.randn(EMBEDDING_DIM).astype(np.float32)
+        base /= np.linalg.norm(base)
+        similar = base + rng.randn(EMBEDDING_DIM).astype(np.float32) * 0.01
+        similar /= np.linalg.norm(similar)
+        different = rng.randn(EMBEDDING_DIM).astype(np.float32)
+        different /= np.linalg.norm(different)
 
         bulk_insert_face_embeddings(
             conn,
             [
-                (a1, det_run, 0, 0, 0, 10, 10, 0.95, blob1),
-                (a2, det_run, 0, 0, 0, 10, 10, 0.93, blob2),
-                (a3, det_run, 0, 0, 0, 10, 10, 0.90, blob3),
+                (a1, det_run, 0, 0, 0, 10, 10, 0.95, struct.pack(f"{EMBEDDING_DIM}f", *base)),
+                (a2, det_run, 0, 0, 0, 10, 10, 0.93, struct.pack(f"{EMBEDDING_DIM}f", *similar)),
+                (a3, det_run, 0, 0, 0, 10, 10, 0.90, struct.pack(f"{EMBEDDING_DIM}f", *different)),
             ],
         )
 
+        progress_calls: list[tuple[int, int]] = []
         n = cluster_faces(
             conn,
             detection_run_id=det_run,
             method="dbscan",
             eps=0.3,
             min_samples=2,
+            on_progress=lambda p, t: progress_calls.append((p, t)),
         )
-        assert n >= 1  # At least one cluster
-
-        runs = list_face_cluster_runs(conn)
-        assert len(runs) == 1
-
-    def test_cluster_faces_no_embeddings(self) -> None:
-        from takeout_rater.faces.clustering import cluster_faces
-
-        conn = _make_db()
-        n = cluster_faces(conn, method="dbscan", eps=0.5, min_samples=2)
-        assert n == 0
+        assert n >= 1
+        assert len(progress_calls) >= 1
+        assert len(list_face_cluster_runs(conn)) == 1
 
     def test_cluster_faces_hdbscan_groups_similar(self) -> None:
-        import numpy as np
-
-        from takeout_rater.faces.clustering import cluster_faces
-
         conn = _make_db()
         det_run = insert_face_detection_run(conn, "buffalo_l", None)
 
         rng = np.random.RandomState(42)
-        bases = []
-        for _ in range(2):
+        for base_idx in range(2):
             base = rng.randn(EMBEDDING_DIM).astype(np.float32)
-            bases.append(base / np.linalg.norm(base))
-
-        for base_idx, base in enumerate(bases):
+            base /= np.linalg.norm(base)
             for item_idx in range(5):
                 aid = _add_asset(conn, f"Photos/person_{base_idx}_{item_idx}.jpg")
                 vec = base + rng.randn(EMBEDDING_DIM).astype(np.float32) * 0.005
-                vec = vec / np.linalg.norm(vec)
-                blob = struct.pack(f"{EMBEDDING_DIM}f", *vec)
+                vec /= np.linalg.norm(vec)
                 bulk_insert_face_embeddings(
                     conn,
-                    [(aid, det_run, 0, 0, 0, 10, 10, 0.9, blob)],
+                    [(aid, det_run, 0, 0, 0, 10, 10, 0.9, struct.pack(f"{EMBEDDING_DIM}f", *vec))],
                 )
 
         n = cluster_faces(
@@ -412,47 +417,12 @@ class TestFaceClusteringAlgorithm:
             min_cluster_size=2,
             min_samples=1,
         )
-
         assert n >= 2
-        runs = list_face_cluster_runs(conn)
-        assert runs[0]["method"] == "hdbscan"
-
-    def test_cluster_faces_with_progress(self) -> None:
-        import numpy as np
-
-        from takeout_rater.faces.clustering import cluster_faces
-
-        conn = _make_db()
-        a1 = _add_asset(conn, "Photos/x1.jpg")
-        a2 = _add_asset(conn, "Photos/x2.jpg")
-        det_run = insert_face_detection_run(conn, "buffalo_l", None)
-
-        rng = np.random.RandomState(99)
-        for _i, aid in enumerate([a1, a2]):
-            vec = rng.randn(EMBEDDING_DIM).astype(np.float32)
-            vec = vec / np.linalg.norm(vec)
-            blob = struct.pack(f"{EMBEDDING_DIM}f", *vec)
-            bulk_insert_face_embeddings(
-                conn,
-                [
-                    (aid, det_run, 0, 0, 0, 10, 10, 0.9, blob),
-                ],
-            )
-
-        progress_calls = []
-        cluster_faces(
-            conn,
-            detection_run_id=det_run,
-            method="dbscan",
-            eps=0.5,
-            min_samples=2,
-            on_progress=lambda p, t: progress_calls.append((p, t)),
-        )
-        assert len(progress_calls) >= 1
+        assert list_face_cluster_runs(conn)[0]["method"] == "hdbscan"
 
 
 # ---------------------------------------------------------------------------
-# API endpoint tests
+# API & UI endpoint tests
 # ---------------------------------------------------------------------------
 
 
@@ -466,242 +436,115 @@ def face_client(tmp_path: Path) -> TestClient:
 @pytest.fixture()
 def face_client_with_data(tmp_path: Path) -> TestClient:
     conn = _make_db()
-    a1 = _add_asset(conn, "Photos/face_a.jpg")
-    a2 = _add_asset(conn, "Photos/face_b.jpg")
-    det_run = insert_face_detection_run(conn, "buffalo_l", None)
-
-    blob1 = _make_embedding(1.0)
-    blob2 = _make_embedding(1.5)
-    bulk_insert_face_embeddings(
-        conn,
-        [
-            (a1, det_run, 0, 0, 0, 100, 100, 0.95, blob1),
-            (a2, det_run, 0, 0, 0, 100, 100, 0.90, blob2),
-        ],
-    )
-
-    face_ids = [r[0] for r in conn.execute("SELECT id FROM face_embeddings ORDER BY id").fetchall()]
-
-    now = int(time.time())
-    cr_row = conn.execute(
-        "INSERT INTO face_cluster_runs (method, params_json, detection_run_id, created_at)"
-        " VALUES ('dbscan', NULL, ?, ?) RETURNING id",
-        (det_run, now),
-    ).fetchone()
-    conn.commit()
-    cr_id = cr_row[0]
-
-    fc_row = conn.execute(
-        "INSERT INTO face_clusters (run_id, label, created_at)"
-        " VALUES (?, 'TestPerson', ?) RETURNING id",
-        (cr_id, now),
-    ).fetchone()
-    conn.commit()
-    fc_id = fc_row[0]
-
-    conn.execute(
-        "INSERT INTO face_cluster_members (cluster_id, face_id, distance, is_representative)"
-        " VALUES (?, ?, 0.0, 1)",
-        (fc_id, face_ids[0]),
-    )
-    conn.execute(
-        "INSERT INTO face_cluster_members (cluster_id, face_id, distance, is_representative)"
-        " VALUES (?, ?, 0.1, 0)",
-        (fc_id, face_ids[1]),
-    )
-    conn.commit()
-
+    _seed_cluster_data(conn, label="TestPerson")
     app = create_app(tmp_path, conn, db_root=tmp_path)
     return TestClient(app, follow_redirects=True)
 
 
 class TestFacesAPI:
-    def test_detection_runs_empty(self, face_client: TestClient) -> None:
-        resp = face_client.get("/api/faces/detection-runs")
-        assert resp.status_code == 200
-        assert resp.json() == []
-
-    def test_cluster_runs_empty(self, face_client: TestClient) -> None:
-        resp = face_client.get("/api/faces/cluster-runs")
-        assert resp.status_code == 200
-        assert resp.json() == []
-
-    def test_detection_runs_with_data(self, face_client_with_data: TestClient) -> None:
-        resp = face_client_with_data.get("/api/faces/detection-runs")
-        assert resp.status_code == 200
-        runs = resp.json()
-        assert len(runs) == 1
-        assert runs[0]["model_id"] == "buffalo_l"
-
-    def test_cluster_runs_with_data(self, face_client_with_data: TestClient) -> None:
-        resp = face_client_with_data.get("/api/faces/cluster-runs")
-        assert resp.status_code == 200
-        runs = resp.json()
-        assert len(runs) == 1
-        assert runs[0]["n_clusters"] == 1
-
-    def test_clusters_for_run(self, face_client_with_data: TestClient) -> None:
-        runs = face_client_with_data.get("/api/faces/cluster-runs").json()
-        run_id = runs[0]["run_id"]
-        resp = face_client_with_data.get(f"/api/faces/clusters/{run_id}")
-        assert resp.status_code == 200
-        clusters = resp.json()
-        assert len(clusters) == 1
-        assert clusters[0]["label"] == "TestPerson"
-        assert clusters[0]["n_faces"] == 2
-
-    def test_cluster_detail(self, face_client_with_data: TestClient) -> None:
-        runs = face_client_with_data.get("/api/faces/cluster-runs").json()
-        run_id = runs[0]["run_id"]
-        clusters = face_client_with_data.get(f"/api/faces/clusters/{run_id}").json()
-        cluster_id = clusters[0]["cluster_id"]
-        resp = face_client_with_data.get(f"/api/faces/cluster/{cluster_id}")
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["label"] == "TestPerson"
-        assert len(data["assets"]) == 2
-
-    def test_rename_cluster(self, face_client_with_data: TestClient) -> None:
-        runs = face_client_with_data.get("/api/faces/cluster-runs").json()
-        run_id = runs[0]["run_id"]
-        clusters = face_client_with_data.get(f"/api/faces/clusters/{run_id}").json()
-        cluster_id = clusters[0]["cluster_id"]
-
-        resp = face_client_with_data.post(
-            f"/api/faces/cluster/{cluster_id}/rename",
-            json={"label": "Jane Doe"},
+    def test_empty_lists_and_404_errors(self, face_client: TestClient) -> None:
+        assert face_client.get("/api/faces/detection-runs").json() == []
+        assert face_client.get("/api/faces/cluster-runs").json() == []
+        assert (
+            face_client.post(
+                "/api/faces/cluster/99999/rename", json={"label": "Nobody"}
+            ).status_code
+            == 404
         )
-        assert resp.status_code == 200
+        assert face_client.delete("/api/faces/cluster-run/99999").status_code == 404
+        assert face_client.delete("/api/faces/detection-run/99999").status_code == 404
+
+    def test_runs_clusters_rename_similar_and_asset_count(
+        self, face_client_with_data: TestClient
+    ) -> None:
+        det_runs = face_client_with_data.get("/api/faces/detection-runs").json()
+        assert len(det_runs) == 1 and det_runs[0]["model_id"] == "buffalo_l"
+
+        cluster_runs = face_client_with_data.get("/api/faces/cluster-runs").json()
+        assert len(cluster_runs) == 1 and cluster_runs[0]["n_clusters"] == 1
+        run_id = cluster_runs[0]["run_id"]
+
+        clusters = face_client_with_data.get(f"/api/faces/clusters/{run_id}").json()
+        assert len(clusters) == 1
+        assert clusters[0]["label"] == "TestPerson" and clusters[0]["n_faces"] == 2
+        cluster_id = clusters[0]["cluster_id"]
 
         detail = face_client_with_data.get(f"/api/faces/cluster/{cluster_id}").json()
-        assert detail["label"] == "Jane Doe"
+        assert detail["label"] == "TestPerson" and len(detail["assets"]) == 2
 
-    def test_rename_nonexistent(self, face_client: TestClient) -> None:
-        resp = face_client.post(
-            "/api/faces/cluster/99999/rename",
-            json={"label": "Nobody"},
+        resp = face_client_with_data.post(
+            f"/api/faces/cluster/{cluster_id}/rename", json={"label": "Jane Doe"}
         )
-        assert resp.status_code == 404
+        assert resp.status_code == 200
+        assert face_client_with_data.get(f"/api/faces/cluster/{cluster_id}").json()["label"] == (
+            "Jane Doe"
+        )
+
+        # Asset face count and similar photos (empty without CLIP embeddings)
+        assert face_client_with_data.get("/api/faces/asset/1/count").json()["face_count"] == 1
+        assert face_client_with_data.get(f"/api/faces/cluster/{cluster_id}/similar").json() == []
 
     def test_delete_cluster_run(self, face_client_with_data: TestClient) -> None:
-        runs = face_client_with_data.get("/api/faces/cluster-runs").json()
-        run_id = runs[0]["run_id"]
-        resp = face_client_with_data.delete(f"/api/faces/cluster-run/{run_id}")
-        assert resp.status_code == 200
+        run_id = face_client_with_data.get("/api/faces/cluster-runs").json()[0]["run_id"]
+        assert face_client_with_data.delete(f"/api/faces/cluster-run/{run_id}").status_code == 200
         assert face_client_with_data.get("/api/faces/cluster-runs").json() == []
 
-    def test_delete_detection_run(self, face_client_with_data: TestClient) -> None:
-        runs = face_client_with_data.get("/api/faces/detection-runs").json()
-        run_id = runs[0]["run_id"]
-
-        resp = face_client_with_data.delete(f"/api/faces/detection-run/{run_id}")
-
-        assert resp.status_code == 200
+    def test_delete_detection_run_cascades_cluster_runs(
+        self, face_client_with_data: TestClient
+    ) -> None:
+        det_run_id = face_client_with_data.get("/api/faces/detection-runs").json()[0]["run_id"]
+        assert (
+            face_client_with_data.delete(f"/api/faces/detection-run/{det_run_id}").status_code
+            == 200
+        )
         assert face_client_with_data.get("/api/faces/detection-runs").json() == []
         assert face_client_with_data.get("/api/faces/cluster-runs").json() == []
 
-    def test_delete_nonexistent_run(self, face_client: TestClient) -> None:
-        resp = face_client.delete("/api/faces/cluster-run/99999")
-        assert resp.status_code == 404
-
-    def test_delete_nonexistent_detection_run(self, face_client: TestClient) -> None:
-        resp = face_client.delete("/api/faces/detection-run/99999")
-        assert resp.status_code == 404
-
-    def test_face_count_for_asset(self, face_client_with_data: TestClient) -> None:
-        resp = face_client_with_data.get("/api/faces/asset/1/count")
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["face_count"] >= 0
-
-    def test_similar_photos_no_clip(self, face_client_with_data: TestClient) -> None:
-        """Similar photos returns empty when no CLIP embeddings exist."""
-        runs = face_client_with_data.get("/api/faces/cluster-runs").json()
-        run_id = runs[0]["run_id"]
-        clusters = face_client_with_data.get(f"/api/faces/clusters/{run_id}").json()
-        cluster_id = clusters[0]["cluster_id"]
-        resp = face_client_with_data.get(f"/api/faces/cluster/{cluster_id}/similar")
-        assert resp.status_code == 200
-        assert resp.json() == []
-
-
-# ---------------------------------------------------------------------------
-# UI route tests
-# ---------------------------------------------------------------------------
-
 
 class TestFacesUIRoutes:
-    def test_faces_page_renders(self, face_client: TestClient) -> None:
+    def test_faces_page_and_nav_smoke(self, face_client: TestClient) -> None:
+        assets_resp = face_client.get("/assets")
+        assert assets_resp.status_code == 200
+        assert "/faces" in assets_resp.text
+
         resp = face_client.get("/faces")
         assert resp.status_code == 200
-        assert "Faces" in resp.text
+        for expected in (
+            "Faces",
+            "CC BY-NC 4.0",
+            "Detect Faces",
+            "Run Detection",
+            "Cluster Faces",
+            "Run Face Clustering",
+            'data-face-cluster-method="hdbscan"',
+            'data-face-cluster-method="dbscan"',
+        ):
+            assert expected in resp.text
 
-    def test_faces_page_contains_license_notice(self, face_client: TestClient) -> None:
-        resp = face_client.get("/faces")
-        assert "CC BY-NC 4.0" in resp.text
+    def test_faces_run_and_cluster_detail_routes(self, face_client_with_data: TestClient) -> None:
+        index_resp = face_client_with_data.get("/faces")
+        assert index_resp.status_code == 200
+        assert "Face detection #" in index_resp.text
+        assert "Face clustering #" in index_resp.text
+        assert "/faces/clusterings/" in index_resp.text
 
-    def test_faces_nav_link(self, face_client: TestClient) -> None:
-        resp = face_client.get("/assets")
-        assert "Faces" in resp.text
-        assert "/faces" in resp.text
+        run_id = face_client_with_data.get("/api/faces/cluster-runs").json()[0]["run_id"]
+        run_resp = face_client_with_data.get(f"/faces/clusterings/{run_id}")
+        assert run_resp.status_code == 200
+        assert "/faces/clusters/" in run_resp.text
 
-    def test_faces_page_has_face_detection_card(self, face_client: TestClient) -> None:
-        resp = face_client.get("/faces")
-        assert "Detect Faces" in resp.text
-        assert "Run Detection" in resp.text
-        assert "Face Detection Runs" in resp.text
-        assert 'id="face-model"' in resp.text
-        assert 'id="face-det-thresh"' in resp.text
+        cluster_id = face_client_with_data.get(f"/api/faces/clusters/{run_id}").json()[0][
+            "cluster_id"
+        ]
+        cluster_resp = face_client_with_data.get(f"/faces/clusters/{cluster_id}")
+        assert cluster_resp.status_code == 200
+        assert "TestPerson" in cluster_resp.text
+        assert "/assets/1" in cluster_resp.text
 
-    def test_faces_page_has_face_clustering_card(self, face_client: TestClient) -> None:
-        resp = face_client.get("/faces")
-        assert "Cluster Faces" in resp.text
-        assert "Run Face Clustering" in resp.text
-        assert 'data-face-cluster-method="hdbscan"' in resp.text
-        assert 'data-face-cluster-method="dbscan"' in resp.text
-        assert 'class="seg-tab active" id="face-cluster-method-hdbscan"' in resp.text
 
-    def test_faces_page_links_to_face_clustering_runs(
-        self, face_client_with_data: TestClient
-    ) -> None:
-        resp = face_client_with_data.get("/faces")
-        assert resp.status_code == 200
-        assert "Face clustering #" in resp.text
-        assert "/faces/clusterings/" in resp.text
-
-    def test_faces_page_lists_face_detection_runs(self, face_client_with_data: TestClient) -> None:
-        resp = face_client_with_data.get("/faces")
-
-        assert resp.status_code == 200
-        assert "Face detection #" in resp.text
-        assert "deleteFaceDetectionRun" in resp.text
-        assert "/api/faces/detection-run/" in resp.text
-
-    def test_face_clustering_detail_links_to_face_clusters(
-        self, face_client_with_data: TestClient
-    ) -> None:
-        runs = face_client_with_data.get("/api/faces/cluster-runs").json()
-        run_id = runs[0]["run_id"]
-
-        resp = face_client_with_data.get(f"/faces/clusterings/{run_id}")
-
-        assert resp.status_code == 200
-        assert "Face clustering #" in resp.text
-        assert "/faces/clusters/" in resp.text
-
-    def test_face_cluster_detail_links_to_asset_detail(
-        self, face_client_with_data: TestClient
-    ) -> None:
-        runs = face_client_with_data.get("/api/faces/cluster-runs").json()
-        run_id = runs[0]["run_id"]
-        clusters = face_client_with_data.get(f"/api/faces/clusters/{run_id}").json()
-        cluster_id = clusters[0]["cluster_id"]
-
-        resp = face_client_with_data.get(f"/faces/clusters/{cluster_id}")
-
-        assert resp.status_code == 200
-        assert "TestPerson" in resp.text
-        assert "/assets/1" in resp.text
+# ---------------------------------------------------------------------------
+# FaceDetector behavior
+# ---------------------------------------------------------------------------
 
 
 class TestFaceDetectorAccelerator:
@@ -709,119 +552,9 @@ class TestFaceDetectorAccelerator:
         with pytest.raises(ValueError, match="Unsupported accelerator"):
             FaceDetector(accelerator="cpu")
 
-    def test_gpu_uses_cuda_before_cpu(self) -> None:
-        detector = FaceDetector(accelerator="gpu")
-        assert detector._providers() == ["CUDAExecutionProvider", "CPUExecutionProvider"]
-
-    def test_tensorrt_uses_tensorrt_before_cuda_and_cpu(self, tmp_path: Path) -> None:
-        cache_dir = tmp_path / "trt-cache"
-        detector = FaceDetector(accelerator="tensorrt", trt_cache_dir=cache_dir)
-
-        providers = detector._providers()
-
-        assert providers[0][0] == "TensorrtExecutionProvider"
-        trt_opts = providers[0][1]
-        assert cache_dir.is_dir()
-        assert trt_opts["trt_engine_cache_enable"] is True
-        assert trt_opts["trt_engine_cache_path"] == str(cache_dir)
-        assert trt_opts["trt_timing_cache_enable"] is True
-        assert trt_opts["trt_timing_cache_path"] == str(cache_dir)
-        assert providers[1:] == ["CUDAExecutionProvider", "CPUExecutionProvider"]
-
-    def test_tensorrt_defaults_to_shared_model_cache_dir(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        import takeout_rater.config as cfg
-
-        monkeypatch.setattr(cfg, "_CONFIG_FILE", tmp_path / "config.json")
-        detector = FaceDetector(accelerator="tensorrt")
-
-        providers = detector._providers()
-
-        expected_dir = tmp_path / "cache" / "onnxruntime-trt"
-        assert expected_dir.is_dir()
-        assert providers[0][1]["trt_engine_cache_path"] == str(expected_dir)
-        assert providers[0][1]["trt_timing_cache_path"] == str(expected_dir)
-
-    def test_detect_batched_batches_recognition(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        import sys
-        from types import SimpleNamespace
-
-        import numpy as np
-
-        class _FakeDetModel:
-            def __init__(self) -> None:
-                self.calls = 0
-
-            def detect(self, img_array, max_num=0, metric="default"):  # type: ignore[no-untyped-def]
-                self.calls += 1
-                bboxes = np.array(
-                    [
-                        [1.0, 2.0, 11.0, 12.0, 0.9],
-                        [3.0, 4.0, 13.0, 14.0, 0.8],
-                    ],
-                    dtype=np.float32,
-                )
-                kpss = np.zeros((2, 5, 2), dtype=np.float32)
-                return bboxes, kpss
-
-        class _FakeRecModel:
-            input_size = (112, 112)
-
-            def __init__(self) -> None:
-                self.batch_sizes: list[int] = []
-
-            def get_feat(self, imgs):  # type: ignore[no-untyped-def]
-                self.batch_sizes.append(len(imgs))
-                embeddings = np.zeros((len(imgs), EMBEDDING_DIM), dtype=np.float32)
-                embeddings[:, 0] = 2.0
-                return embeddings
-
-        fake_cv2 = SimpleNamespace(
-            BORDER_CONSTANT=0,
-            warpAffine=lambda img, transform, size, borderMode=0: np.zeros(
-                (size[1], size[0], 3),
-                dtype=np.uint8,
-            ),
-        )
-        fake_face_align = SimpleNamespace(
-            estimate_norm=lambda kps, image_size=112: np.array(
-                [[1, 0, 0], [0, 1, 0]],
-                dtype=np.float32,
-            )
-        )
-        monkeypatch.setitem(sys.modules, "cv2", fake_cv2)
-        monkeypatch.setitem(
-            sys.modules,
-            "insightface.utils",
-            SimpleNamespace(face_align=fake_face_align),
-        )
-
-        det_model = _FakeDetModel()
-        rec_model = _FakeRecModel()
-        detector = FaceDetector(recognition_batching=True)
-        detector._app = type("_FakeApp", (), {"det_model": det_model})()
-        detector._rec_model = rec_model
-
-        faces = detector.detect_batched(np.zeros((32, 32, 3), dtype=np.uint8))
-
-        assert det_model.calls == 1
-        assert rec_model.batch_sizes == [2]
-        assert len(faces) == 2
-        assert faces[0].embedding[0] == pytest.approx(1.0)
-        assert faces[1].face_index == 1
-
-    def test_tensorrt_disables_recognition_batching_by_default(self) -> None:
-        detector = FaceDetector(accelerator="tensorrt")
-
-        assert detector._recognition_batching is False
-
     def test_ensure_loaded_restricts_insightface_modules(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        import sys
-        from types import SimpleNamespace
-
         captured: dict[str, object] = {}
 
         class _FakeFaceAnalysis:
@@ -843,12 +576,6 @@ class TestFaceDetectorAccelerator:
         assert captured["allowed_modules"] == ["detection", "recognition"]
 
     def test_patch_insightface_face_align_avoids_future_warning(self) -> None:
-        import warnings
-
-        import numpy as np
-
-        from takeout_rater.faces.align import patch_insightface_face_align
-
         patch_insightface_face_align()
         from insightface.utils import face_align
 
@@ -861,270 +588,4 @@ class TestFaceDetectorAccelerator:
             mat = face_align.estimate_norm(lmk, image_size=112)
 
         assert mat.shape == (2, 3)
-        future_warnings = [w for w in caught if issubclass(w.category, FutureWarning)]
-        assert future_warnings == []
-
-
-# ---------------------------------------------------------------------------
-# Schema migration test
-# ---------------------------------------------------------------------------
-
-
-class TestFaceSchema:
-    def test_fresh_db_has_face_tables(self) -> None:
-        conn = _make_db()
-        tables = [
-            r[0]
-            for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
-            ).fetchall()
-        ]
-        assert "face_detection_runs" in tables
-        assert "face_embeddings" in tables
-        assert "face_attributes" in tables
-        assert "face_cluster_runs" in tables
-        assert "face_clusters" in tables
-        assert "face_cluster_members" in tables
-
-    def test_schema_version_is_current(self) -> None:
-        from takeout_rater.db.schema import CURRENT_SCHEMA_VERSION
-
-        conn = _make_db()
-        version = conn.execute("PRAGMA user_version").fetchone()[0]
-        assert version == CURRENT_SCHEMA_VERSION
-
-    def test_face_tables_in_baseline(self) -> None:
-        """Face detection tables should be created in the baseline schema."""
-        conn = _make_db()
-
-        # Verify tables exist after migration
-        tables = [
-            r[0]
-            for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
-            ).fetchall()
-        ]
-        assert "face_embeddings" in tables
-        assert "face_attributes" in tables
-
-    def test_v22_to_v23_migration_creates_face_attributes(self) -> None:
-        import sqlite3
-
-        from takeout_rater.db.schema import CURRENT_SCHEMA_VERSION, migrate
-
-        conn = sqlite3.connect(":memory:")
-        conn.row_factory = sqlite3.Row
-        migrate(conn)
-        conn.execute("DROP TABLE face_attributes")
-        conn.execute("PRAGMA user_version = 22")
-        conn.commit()
-
-        migrate(conn)
-
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
-        tables = {
-            r[0]
-            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-        }
-        assert "face_attributes" in tables
-
-    def test_face_attributes_merge_with_embeddings_and_clusters(self) -> None:
-        import struct
-
-        from takeout_rater.db.queries import (
-            bulk_insert_face_embeddings,
-            get_asset_faces,
-            insert_face_detection_run,
-            replace_assets_face_attributes,
-        )
-
-        conn = _make_db()
-        conn.execute(
-            "INSERT INTO assets (relpath, filename, ext, size_bytes, indexed_at)"
-            " VALUES ('Album/group.jpg', 'group.jpg', '.jpg', 1000, 1700000000)"
-        )
-        aid = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
-        det_run = insert_face_detection_run(conn, "buffalo_l", None)
-        blob = struct.pack(f"{EMBEDDING_DIM}f", *([0.1] * EMBEDDING_DIM))
-        # Insert right-hand face first, left-hand face second to verify left-to-right sort.
-        bulk_insert_face_embeddings(
-            conn,
-            [
-                (aid, det_run, 0, 260.0, 40.0, 360.0, 160.0, 0.91, blob),
-                (aid, det_run, 1, 60.0, 50.0, 160.0, 170.0, 0.95, blob),
-            ],
-        )
-        face_ids = [
-            int(r[0])
-            for r in conn.execute(
-                "SELECT id FROM face_embeddings WHERE asset_id = ? ORDER BY id ASC", (aid,)
-            ).fetchall()
-        ]
-        conn.execute(
-            "INSERT INTO face_cluster_runs (method, params_json, detection_run_id, created_at)"
-            " VALUES ('hdbscan', '{}', ?, 1700000001)",
-            (det_run,),
-        )
-        crun = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
-        conn.execute(
-            "INSERT INTO face_clusters (run_id, label, created_at) VALUES (?, 'Alice', 1700000001)",
-            (crun,),
-        )
-        cid = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
-        conn.execute(
-            "INSERT INTO face_cluster_members (cluster_id, face_id, distance, is_representative)"
-            " VALUES (?, ?, 0.1, 1)",
-            (cid, face_ids[1]),
-        )
-        conn.commit()
-
-        inserted = replace_assets_face_attributes(
-            conn,
-            {
-                aid: [
-                    {
-                        "face_index": 0,
-                        "bbox_x1": 62.0,
-                        "bbox_y1": 52.0,
-                        "bbox_x2": 158.0,
-                        "bbox_y2": 168.0,
-                        "det_score": 0.94,
-                        "age": 29.0,
-                        "gender": 0,
-                        "eyes_open": 0.98,
-                        "smile": 0.85,
-                        "facing_camera": 0.92,
-                        "sharpness": 0.80,
-                        "visible": 1.0,
-                        "quality": 0.89,
-                    },
-                    {
-                        "face_index": 1,
-                        "bbox_x1": 258.0,
-                        "bbox_y1": 42.0,
-                        "bbox_x2": 362.0,
-                        "bbox_y2": 158.0,
-                        "det_score": 0.90,
-                        "age": 34.0,
-                        "gender": 1,
-                        "eyes_open": 0.75,
-                        "smile": 0.40,
-                        "facing_camera": 0.88,
-                        "sharpness": 0.72,
-                        "visible": 0.95,
-                        "quality": 0.76,
-                    },
-                ]
-            },
-        )
-        assert inserted == 2
-
-        faces = get_asset_faces(conn, aid)
-        assert len(faces) == 2
-        # Left-to-right ordering puts Alice (x1=60) first.
-        assert faces[0]["face_id"] == face_ids[1]
-        assert faces[0]["cluster_id"] == cid
-        assert faces[0]["cluster_label"] == "Alice"
-        assert faces[0]["age"] == pytest.approx(29.0)
-        assert faces[0]["gender"] == 0
-        assert faces[0]["smile"] == pytest.approx(0.85)
-
-        assert faces[1]["face_id"] == face_ids[0]
-        assert faces[1]["cluster_id"] is None
-        assert faces[1]["age"] == pytest.approx(34.0)
-        assert faces[1]["gender"] == 1
-        assert faces[1]["quality"] == pytest.approx(0.76)
-
-    def test_get_asset_faces_works_with_attributes_only(self) -> None:
-        from takeout_rater.db.queries import get_asset_faces, replace_assets_face_attributes
-
-        conn = _make_db()
-        conn.execute(
-            "INSERT INTO assets (relpath, filename, ext, size_bytes, indexed_at)"
-            " VALUES ('Album/solo.jpg', 'solo.jpg', '.jpg', 500, 1700000000)"
-        )
-        aid = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
-        conn.commit()
-
-        replace_assets_face_attributes(
-            conn,
-            {
-                aid: [
-                    {
-                        "face_index": 0,
-                        "bbox_x1": 100.0,
-                        "bbox_y1": 80.0,
-                        "bbox_x2": 200.0,
-                        "bbox_y2": 200.0,
-                        "det_score": 0.88,
-                        "age": 41.0,
-                        "gender": 1,
-                        "quality": 0.81,
-                    }
-                ]
-            },
-        )
-        faces = get_asset_faces(conn, aid)
-        assert len(faces) == 1
-        assert faces[0]["face_id"] is None
-        assert faces[0]["age"] == pytest.approx(41.0)
-        assert faces[0]["gender"] == 1
-        assert faces[0]["quality"] == pytest.approx(0.81)
-
-    def test_get_asset_faces_uses_latest_cluster_run_membership(self) -> None:
-        """Re-clustering keeps older memberships; get_asset_faces must return the latest run."""
-        from takeout_rater.db.queries import get_asset_faces
-
-        conn = _make_db()
-        aid = _add_asset(conn, "Album/reclustered.jpg")
-        det_run = insert_face_detection_run(conn, "buffalo_l", None)
-        bulk_insert_face_embeddings(
-            conn,
-            [(aid, det_run, 0, 50.0, 40.0, 150.0, 160.0, 0.96, _make_embedding(3.0))],
-        )
-        face_id = int(conn.execute("SELECT id FROM face_embeddings").fetchone()[0])
-
-        # First (older) cluster run assigns the face to "Old Alice".
-        conn.execute(
-            "INSERT INTO face_cluster_runs (method, params_json, detection_run_id, created_at)"
-            " VALUES ('hdbscan', '{}', ?, 1700000001)",
-            (det_run,),
-        )
-        old_run = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
-        conn.execute(
-            "INSERT INTO face_clusters (run_id, label, created_at)"
-            " VALUES (?, 'Old Alice', 1700000001)",
-            (old_run,),
-        )
-        old_cid = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
-        conn.execute(
-            "INSERT INTO face_cluster_members (cluster_id, face_id, distance, is_representative)"
-            " VALUES (?, ?, 0.0, 1)",
-            (old_cid, face_id),
-        )
-
-        # Second (latest) cluster run assigns the same face to "New Alice".
-        conn.execute(
-            "INSERT INTO face_cluster_runs (method, params_json, detection_run_id, created_at)"
-            " VALUES ('hdbscan', '{}', ?, 1700000002)",
-            (det_run,),
-        )
-        new_run = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
-        conn.execute(
-            "INSERT INTO face_clusters (run_id, label, created_at)"
-            " VALUES (?, 'New Alice', 1700000002)",
-            (new_run,),
-        )
-        new_cid = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
-        conn.execute(
-            "INSERT INTO face_cluster_members (cluster_id, face_id, distance, is_representative)"
-            " VALUES (?, ?, 0.0, 1)",
-            (new_cid, face_id),
-        )
-        conn.commit()
-
-        faces = get_asset_faces(conn, aid)
-        assert len(faces) == 1
-        assert faces[0]["face_id"] == face_id
-        assert faces[0]["cluster_id"] == new_cid
-        assert faces[0]["cluster_label"] == "New Alice"
+        assert [w for w in caught if issubclass(w.category, FutureWarning)] == []

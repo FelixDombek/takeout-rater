@@ -107,7 +107,6 @@ def compute_phash_all(
     thumbs_dir: Path,
     *,
     asset_ids: list[int] | None = None,
-    batch_size: int = 64,
     on_progress: Callable[[int, int], None] | None = None,
     on_item: Callable[[int, int, int], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
@@ -119,9 +118,6 @@ def compute_phash_all(
         thumbs_dir: Directory containing thumbnail files.
         asset_ids: Explicit list of asset IDs to process.  When ``None``
             (default), all assets without a stored hash are processed.
-        batch_size: Number of images to process before committing (default 64).
-            No longer affects the frequency of ``on_progress`` calls (which
-            now fire once per item), but retained for backward compatibility.
         on_progress: Optional callback invoked after **each item** with
             ``(processed_so_far, total)`` integers.
         on_item: Optional callback invoked before processing each item with

@@ -268,8 +268,6 @@ def _load_category_vectors(
 ) -> dict[int, np.ndarray]:
     vectors: dict[int, np.ndarray] = {}
     if use_siglip2:
-        if not _table_exists(conn, "image_embeddings"):
-            return vectors
         from takeout_rater.embeddings.search_backbones import SIGLIP2_MODEL_KEY
 
         for chunk in _chunks(list(asset_ids), 500):
@@ -310,7 +308,7 @@ def _resolve_category_backbone(
     from takeout_rater.embeddings.search_backbones import AUTO_MIN_COVERAGE, SIGLIP2_MODEL_KEY
     from takeout_rater.scoring.scorers.siglip2_backbone import is_available as siglip2_available
 
-    if not siglip2_available() or not _table_exists(conn, "image_embeddings"):
+    if not siglip2_available():
         return "clip"
     s2_count = 0
     clip_count = 0
@@ -379,13 +377,6 @@ def category_folders(
 # ---------------------------------------------------------------------------
 
 
-def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
-    row = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
-    ).fetchone()
-    return row is not None
-
-
 def _date(ts: int | None, fmt: str) -> str | None:
     if ts is None:
         return None
@@ -412,18 +403,17 @@ def trip_folders(conn: sqlite3.Connection, asset_ids: Sequence[int]) -> dict[int
     """
     groups: dict[int, dict[str, Any]] = {}
     membership: dict[int, list[int]] = {}
-    if _table_exists(conn, "events"):
-        for row in conn.execute(
-            "SELECT id, parent_id, COALESCE(custom_name, auto_name), start_ts FROM events"
+    for row in conn.execute(
+        "SELECT id, parent_id, COALESCE(custom_name, auto_name), start_ts FROM events"
+    ):
+        groups[row[0]] = {"parent": row[1], "name": row[2], "start": row[3]}
+    for chunk in _chunks(list(asset_ids), 500):
+        placeholders = ",".join("?" * len(chunk))
+        for aid, eid in conn.execute(
+            f"SELECT asset_id, event_id FROM event_assets WHERE asset_id IN ({placeholders})",
+            chunk,
         ):
-            groups[row[0]] = {"parent": row[1], "name": row[2], "start": row[3]}
-        for chunk in _chunks(list(asset_ids), 500):
-            placeholders = ",".join("?" * len(chunk))
-            for aid, eid in conn.execute(
-                f"SELECT asset_id, event_id FROM event_assets WHERE asset_id IN ({placeholders})",
-                chunk,
-            ):
-                membership.setdefault(aid, []).append(eid)
+            membership.setdefault(aid, []).append(eid)
 
     def _label(eid: int) -> str:
         g = groups[eid]
@@ -450,15 +440,14 @@ def trip_folders(conn: sqlite3.Connection, asset_ids: Sequence[int]) -> dict[int
 def place_folders(conn: sqlite3.Connection, asset_ids: Sequence[int]) -> dict[int, str]:
     """Map each asset to ``<Country>/<City>`` from the reverse-geocoded places."""
     places: dict[int, tuple[str | None, str | None, str | None]] = {}
-    if _table_exists(conn, "asset_places"):
-        for chunk in _chunks(list(asset_ids), 500):
-            placeholders = ",".join("?" * len(chunk))
-            for aid, country, admin1, city in conn.execute(
-                "SELECT asset_id, country, admin1, city FROM asset_places"
-                f" WHERE country IS NOT NULL AND asset_id IN ({placeholders})",
-                chunk,
-            ):
-                places[aid] = (country, admin1, city)
+    for chunk in _chunks(list(asset_ids), 500):
+        placeholders = ",".join("?" * len(chunk))
+        for aid, country, admin1, city in conn.execute(
+            "SELECT asset_id, country, admin1, city FROM asset_places"
+            f" WHERE country IS NOT NULL AND asset_id IN ({placeholders})",
+            chunk,
+        ):
+            places[aid] = (country, admin1, city)
     out: dict[int, str] = {}
     for aid in asset_ids:
         place = places.get(aid)

@@ -168,9 +168,7 @@ def create_app(
         The expression is now known to be slow, so the second attempt ignores
         it and the page says why.  Any other database error is passed on.
         """
-        raw_pattern = (request.query_params.get("q") or request.query_params.get("name") or "")[
-            :500
-        ]
+        raw_pattern = (request.query_params.get("q") or "")[:500]
         timed_out = "user-defined function" in str(exc) and (
             is_slow_name_regex(raw_pattern) or is_slow_name_regex(raw_pattern.strip())
         )
@@ -227,37 +225,6 @@ def create_app(
         templates = request.app.state.templates
         return templates.TemplateResponse("scoring.html", {"request": request})
 
-    @app.get("/search", response_model=None)
-    def search_page(
-        request: Request,
-        q: str = "",
-        mode: str = "visual",
-        model: str = "",
-    ) -> RedirectResponse:
-        if request.app.state.db_conn is None:
-            return RedirectResponse(url="/setup")
-        from urllib.parse import urlencode
-
-        raw_mode = (mode or "visual").strip().lower()
-        params: dict[str, str] = {}
-        if q:
-            params["q"] = q
-        if raw_mode == "text":
-            # Legacy /search?mode=text links refer to OCR text search.
-            params["search_mode"] = "text"
-            params["search_fields"] = "ocr"
-        elif raw_mode in ("ocr", "captions", "metadata", "filename"):
-            params["search_mode"] = "text"
-            params["search_fields"] = raw_mode
-        elif raw_mode == "all":
-            params["search_mode"] = "text"
-        elif q:
-            params["search_mode"] = "visual"
-        if model:
-            params["search_model"] = model
-        target = f"/assets?{urlencode(params)}" if params else "/assets"
-        return RedirectResponse(url=target, status_code=307)
-
     @app.get("/semantics", response_class=HTMLResponse)
     def semantics_page(request: Request) -> HTMLResponse:
         if request.app.state.db_conn is None:
@@ -266,11 +233,6 @@ def create_app(
             return _RR(url="/setup")  # type: ignore[return-value]
         templates = request.app.state.templates
         return templates.TemplateResponse("clip.html", {"request": request})
-
-    @app.get("/clip")
-    def clip_page_redirect() -> RedirectResponse:
-        """Legacy redirect: the CLIP page was renamed to /semantics."""
-        return RedirectResponse(url="/semantics", status_code=307)
 
     @app.exception_handler(StarletteHTTPException)
     async def _http_exception_handler(

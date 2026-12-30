@@ -128,9 +128,10 @@ def _chapter_labels(request: Request, story: ch.StoryResult) -> list[str] | None
     if not any(c.centroid is not None for c in story.chapters):
         return None
     try:
-        from takeout_rater.api.assets import _get_clip_vocab_matrix
+        from takeout_rater.api.assets import _get_vocab_matrix
+        from takeout_rater.db.queries import CLIP_L14_MODEL_KEY
 
-        vocab = _get_clip_vocab_matrix(request)
+        vocab = _get_vocab_matrix(request, CLIP_L14_MODEL_KEY)
     except Exception:  # noqa: BLE001 - labels are a nice-to-have
         _log.warning("Could not load the CLIP vocabulary for chapter titles", exc_info=True)
         return None

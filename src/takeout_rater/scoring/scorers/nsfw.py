@@ -2,9 +2,7 @@
 
 Variants:
 
-- ``falconsai_vit`` (default): ``Falconsai/nsfw_image_detection`` ViT-base
-  binary classifier (224x224, ~330 MB).
-- ``freepik_eva02``: ``Freepik/nsfw_image_detector`` EVA-02-base classifier
+- ``freepik_eva02`` (default): ``Freepik/nsfw_image_detector`` EVA-02-base classifier
   (448x448, MIT, ~350 MB) trained on both real photos and AI-generated art with
   4 severity tiers (``neutral``, ``low``, ``medium``, ``high``). Outputs a
   weighted severity ``nsfw`` score plus Freepik's cumulative ``nsfw_low``,
@@ -41,9 +39,6 @@ _log = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Model identifiers & batch sizes
 # ---------------------------------------------------------------------------
-
-#: HuggingFace model identifier for the legacy Falconsai ViT classifier.
-_HF_MODEL = "Falconsai/nsfw_image_detection"
 
 #: HuggingFace model identifier for the Freepik EVA-02 448px 4-tier classifier.
 _FREEPIK_HF_MODEL = "Freepik/nsfw_image_detector"
@@ -189,8 +184,6 @@ class NSFWScorer(BaseScorer):
     def __init__(self, variant_id: str | None = None, **kwargs: Any) -> None:
         super().__init__(variant_id=variant_id, **kwargs)
         # Lazy-loaded state — populated by _ensure_loaded()
-        self._pipeline: Any = None
-        self._trt: Any = None
         self._torch_model: Any = None
         self._transform: Any = None
         self._device: Any = None
@@ -215,40 +208,16 @@ class NSFWScorer(BaseScorer):
                 "using neural models trained for safety detection. Scores close to 0 are safe; "
                 "scores close to 1 suggest mature or explicit content. Includes Freepik EVA-02 "
                 "(448px, 4 severity tiers, strongest on photos & AI art), Marqo (384px, fast), "
-                "NudeNet v3 (640px anatomy detector, lowest false-negative rate on small subjects), "
-                "and legacy Falconsai ViT."
+                "and NudeNet v3 (640px anatomy detector, lowest false-negative rate on small subjects)."
             ),
             technical_description=(
                 "Multi-variant NSFW image classification and nudity detection: "
                 "Freepik/nsfw_image_detector (EVA-02 448px, neutral/low/medium/high), "
-                "Marqo/nsfw-image-detection-384 (ViT-tiny 384px), NudeNet v3 640m "
-                "(YOLOv8m ONNX 18-class anatomy detector), and Falconsai/nsfw_image_detection "
-                "(ViT-base 224px). Lower is safer across all metrics."
+                "Marqo/nsfw-image-detection-384 (ViT-tiny 384px), and NudeNet v3 640m "
+                "(YOLOv8m ONNX 18-class anatomy detector). Lower is safer across all metrics."
             ),
             version="1",
             variants=(
-                VariantSpec(
-                    variant_id="falconsai_vit",
-                    display_name="Falconsai ViT (224px)",
-                    description=(
-                        "Legacy ViT-base 224px binary NSFW classifier "
-                        "(Falconsai/nsfw_image_detection, ~330 MB)."
-                    ),
-                    primary_metric_key="nsfw",
-                    metrics=(
-                        MetricSpec(
-                            key="nsfw",
-                            display_name="NSFW Score",
-                            description=(
-                                "Probability that the image is NSFW (0 = safe, 1 = NSFW). "
-                                "Lower is better / safer."
-                            ),
-                            min_value=0.0,
-                            max_value=1.0,
-                            higher_is_better=False,
-                        ),
-                    ),
-                ),
                 VariantSpec(
                     variant_id="freepik_eva02",
                     display_name="Freepik EVA-02 (448px)",
@@ -362,19 +331,17 @@ class NSFWScorer(BaseScorer):
                     ),
                 ),
             ),
-            default_variant_id="falconsai_vit",
+            default_variant_id="freepik_eva02",
             requires_extras=(),
         )
 
     @classmethod
     def gpu_memory_estimate_mb(cls, variant_id: str | None = None) -> int:
-        if variant_id == "freepik_eva02":
-            return 1200
         if variant_id == "marqo_384":
             return 250
         if variant_id == "nudenet_640m":
             return 600
-        return 400  # falconsai_vit
+        return 1200  # freepik_eva02
 
     @classmethod
     def is_available(cls) -> bool:
@@ -389,48 +356,13 @@ class NSFWScorer(BaseScorer):
 
     def _ensure_loaded(self) -> None:
         """Load the selected variant's model weights lazily on first call."""
-        vid = self.variant_id or "falconsai_vit"
-        if vid == "freepik_eva02":
-            self._ensure_freepik_loaded()
-        elif vid == "marqo_384":
+        vid = self.variant_id or "freepik_eva02"
+        if vid == "marqo_384":
             self._ensure_marqo_loaded()
         elif vid == "nudenet_640m":
             self._ensure_nudenet_loaded()
         else:
-            self._ensure_falconsai_loaded()
-
-    def _ensure_falconsai_loaded(self) -> None:
-        if self._pipeline is not None or self._trt is not None:
-            return
-
-        from takeout_rater.config import get_model_cache_dir
-        from takeout_rater.scoring.scorers.trt_utils import load_hf_classifier_trt, use_fp16
-
-        trt = load_hf_classifier_trt(
-            _HF_MODEL,
-            get_model_cache_dir("onnxruntime-nsfw"),
-            max_batch_size=_SCORE_BATCH_SIZE,
-        )
-        if trt is not None:
-            self._trt = trt
-            return
-
-        from takeout_rater.scoring.scorers.base import ml_import_lock
-
-        with ml_import_lock():
-            import torch
-            from transformers import pipeline
-
-        use_cuda = torch.cuda.is_available()
-        device = 0 if use_cuda else -1
-        kwargs: dict[str, Any] = {"model": _HF_MODEL, "device": device}
-        if use_cuda and use_fp16():
-            kwargs["dtype"] = torch.float16
-        try:
-            self._pipeline = pipeline("image-classification", **kwargs)
-        except TypeError:
-            kwargs.pop("dtype", None)
-            self._pipeline = pipeline("image-classification", **kwargs)
+            self._ensure_freepik_loaded()
 
     def _ensure_freepik_loaded(self) -> None:
         if self._torch_model is not None and self._transform is not None:
@@ -557,8 +489,6 @@ class NSFWScorer(BaseScorer):
 
     def close(self) -> None:
         """Release all loaded model handles and free GPU memory."""
-        self._trt = None
-        self._pipeline = None
         self._torch_model = None
         self._transform = None
         self._ort_session = None
@@ -583,80 +513,14 @@ class NSFWScorer(BaseScorer):
         if not image_paths:
             return []
 
-        vid = variant_id or self.variant_id or "falconsai_vit"
+        vid = variant_id or self.variant_id or "freepik_eva02"
         self._ensure_loaded()
 
-        if vid == "freepik_eva02":
-            return self._score_batch_freepik(image_paths)
         if vid == "marqo_384":
             return self._score_batch_marqo(image_paths)
         if vid == "nudenet_640m":
             return self._score_batch_nudenet(image_paths)
-        return self._score_batch_falconsai(image_paths)
-
-    def _score_batch_falconsai(self, image_paths: list[Path]) -> list[dict[str, float]]:
-        chunks = [
-            image_paths[start : start + _SCORE_BATCH_SIZE]
-            for start in range(0, len(image_paths), _SCORE_BATCH_SIZE)
-        ]
-
-        def _preprocess(chunk: list[Path]) -> tuple[list[Any], set[int]]:
-            images: list[Any] = []
-            failed: set[int] = set()
-            for i, path in enumerate(chunk):
-                try:
-                    images.append(open_rgb(path))
-                except (OSError, ValueError, RuntimeError):
-                    failed.add(i)
-                    images.append(None)
-            return images, failed
-
-        def _infer(
-            images: list[Any], failed: set[int], chunk: list[Path]
-        ) -> list[dict[str, float]]:
-            valid_imgs = [img for img in images if img is not None]
-            valid_indices = [i for i, img in enumerate(images) if img is not None]
-            nsfw_scores = [0.0] * len(chunk)
-
-            if valid_imgs:
-                try:
-                    if self._trt is not None:
-                        from takeout_rater.scoring.scorers.trt_utils import (
-                            predict_hf_classifier_trt,
-                        )
-
-                        all_preds: list[list[dict[str, Any]]] = predict_hf_classifier_trt(
-                            self._trt, valid_imgs
-                        )
-                    else:
-                        all_preds = self._pipeline(valid_imgs, batch_size=_SCORE_BATCH_SIZE)
-                    for j, idx in enumerate(valid_indices):
-                        preds = all_preds[j]
-                        nsfw_scores[idx] = next(
-                            (float(p["score"]) for p in preds if p["label"].lower() == "nsfw"),
-                            0.0,
-                        )
-                except RuntimeError:  # noqa: BLE001
-                    for j, idx in enumerate(valid_indices):
-                        try:
-                            if self._trt is not None:
-                                from takeout_rater.scoring.scorers.trt_utils import (
-                                    predict_hf_classifier_trt,
-                                )
-
-                                preds = predict_hf_classifier_trt(self._trt, [valid_imgs[j]])[0]
-                            else:
-                                preds = self._pipeline(valid_imgs[j])
-                            nsfw_scores[idx] = next(
-                                (float(p["score"]) for p in preds if p["label"].lower() == "nsfw"),
-                                0.0,
-                            )
-                        except (OSError, ValueError, RuntimeError):
-                            pass
-
-            return [{"nsfw": s} for s in nsfw_scores]
-
-        return _run_pipelined_batches(chunks, _preprocess, _infer, prefetch=_PREFETCH_BATCHES)
+        return self._score_batch_freepik(image_paths)
 
     def _forward_torch_logits(self, tensors: list[Any]) -> Any:
         """Forward preprocessed image tensors with automatic OOM sub-batching."""
