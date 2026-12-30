@@ -17,8 +17,50 @@
   faces_json      : str         – compact JSON array for the bounding-box overlay
   pnginfo_entries    : list | None – list of {key, value, is_json} dicts from PNG text chunks
   exif_parsed_params : list | None – list of {source, rows} dicts parsed from EXIF text
+  score_tree         : dict | None – hierarchical score tree built by build_score_tree()
 #}
-{% macro info_tabs(scores, sidecar_json, exif_data, asset_id, clip_job_url='/semantics', ocr=None, faces=None, faces_json='[]', pnginfo_entries=None, exif_parsed_params=None) %}
+{% macro _render_score_node(node) %}
+  {% if node.children %}
+  <details class="st-branch st-branch--{{ node.kind }}"
+           data-node-key="{{ node.key }}"
+           data-default-open="{{ '1' if node.default_open else '0' }}"{% if node.default_open %} open{% endif %}>
+    <summary class="st-row st-row--{{ node.kind }}" title="{{ node.tooltip }}">
+      <span class="st-caret" aria-hidden="true">▸</span>
+      <span class="st-label">{{ node.label }}</span>
+      {% if node.summary_text %}
+      <span class="st-summary-val{% if node.summary_tone %} st-tone--{{ node.summary_tone }}{% endif %}">{{ node.summary_text }}</span>
+      {% endif %}
+    </summary>
+    <div class="st-children">
+      {% for child in node.children %}
+        {{ _render_score_node(child) }}
+      {% endfor %}
+      {% if node.kind == 'unscored' %}
+      <div class="st-unscored-footer"><a href="/scoring">Run scorers in Scoring →</a></div>
+      {% endif %}
+    </div>
+  </details>
+  {% elif node.kind == 'unscored_item' %}
+  <div class="st-row st-row--leaf st-row--unscored-item" title="{{ node.tooltip }}">
+    <span class="st-caret st-caret--spacer" aria-hidden="true"></span>
+    <span class="st-label">{{ node.label }}{% if node.meta %} <span class="st-meta">({{ node.meta }})</span>{% endif %}</span>
+    <span class="st-val st-val--muted">{{ node.value_text }}</span>
+  </div>
+  {% else %}
+  <div class="st-row st-row--leaf" data-metric-key="{{ node.key }}" title="{{ node.tooltip }}">
+    <span class="st-caret st-caret--spacer" aria-hidden="true"></span>
+    <span class="st-label">{{ node.label }}</span>
+    {% if node.bar_pct is not none %}
+    <span class="st-bar" aria-hidden="true">
+      <span class="st-bar-fill st-bar-fill--{{ node.bar_tone }}" style="width:{{ node.bar_pct }}%;"></span>
+    </span>
+    {% endif %}
+    <span class="st-val">{{ node.value_text }}</span>
+  </div>
+  {% endif %}
+{% endmacro %}
+
+{% macro info_tabs(scores, sidecar_json, exif_data, asset_id, clip_job_url='/semantics', ocr=None, faces=None, faces_json='[]', pnginfo_entries=None, exif_parsed_params=None, score_tree=None) %}
 <div class="lb-info-tabs">
   <div class="lb-tab-bar" role="tablist">
     <button class="lb-tab-btn active" role="tab" aria-selected="true"
@@ -45,7 +87,33 @@
 
   {# SCORES tab #}
   <div class="lb-tab-panel active" data-panel="scores">
-    {% if scores %}
+    {% if score_tree %}
+      {% if score_tree.has_scores %}
+      <div class="st-toolbar">
+        <span class="st-toolbar-count">{{ score_tree.total_metrics }} metric{{ 's' if score_tree.total_metrics != 1 else '' }}</span>
+        <div class="st-toolbar-actions">
+          <button type="button" class="st-toolbar-btn" data-st-action="expand-all">Expand all</button>
+          <span class="st-toolbar-sep" aria-hidden="true">·</span>
+          <button type="button" class="st-toolbar-btn" data-st-action="collapse-all">Collapse all</button>
+        </div>
+      </div>
+      <div class="st-tree" data-score-tree>
+        {% for cat in score_tree.categories %}
+          {{ _render_score_node(cat) }}
+        {% endfor %}
+        {% if score_tree.unscored %}
+          {{ _render_score_node(score_tree.unscored) }}
+        {% endif %}
+      </div>
+      {% else %}
+      <p class="lb-empty-note">No scores recorded yet.</p>
+      {% if score_tree.unscored %}
+      <div class="st-tree" data-score-tree>
+        {{ _render_score_node(score_tree.unscored) }}
+      </div>
+      {% endif %}
+      {% endif %}
+    {% elif scores %}
     <table class="lb-detail-table lb-scores-table">
       {% for score in scores %}
       <tr>
