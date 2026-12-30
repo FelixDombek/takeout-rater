@@ -19,6 +19,8 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from takeout_rater import gpu_idle
+
 # ---------------------------------------------------------------------------
 # Model identifiers — must match the values used by the scorers.
 # ---------------------------------------------------------------------------
@@ -64,13 +66,15 @@ _clip_model: Any = None
 _preprocess: Any = None
 _tokenizer: Any = None
 _device: Any = None
+_offloaded = False
 
 
 def get_clip_model() -> tuple[Any, Any, Any, Any]:
     """Return ``(model, preprocess, tokenizer, device)`` for CLIP ViT-L/14.
 
     The model is loaded lazily on the first call and cached for the lifetime
-    of the process.  Subsequent calls return the cached objects immediately.
+    of the process.  Subsequent calls return the cached objects immediately,
+    after moving the model back to the GPU if it was released while idle.
 
     Returns:
         A 4-tuple of ``(clip_model, preprocess, tokenizer, device)`` where
@@ -80,14 +84,18 @@ def get_clip_model() -> tuple[Any, Any, Any, Any]:
         - *tokenizer* is the text tokenizer callable, and
         - *device* is the :class:`torch.device` the model lives on.
     """
-    global _clip_model, _preprocess, _tokenizer, _device  # noqa: PLW0603
+    global _clip_model, _preprocess, _tokenizer, _device, _offloaded  # noqa: PLW0603
 
-    if _clip_model is not None:
+    gpu_idle.mark_used()
+    if _clip_model is not None and not _offloaded:
         return _clip_model, _preprocess, _tokenizer, _device
 
     with _lock:
         # Double-check after acquiring the lock.
         if _clip_model is not None:
+            if _offloaded:
+                _clip_model.to(_device)
+                _offloaded = False
             return _clip_model, _preprocess, _tokenizer, _device
 
         from takeout_rater.scoring.scorers.base import ml_import_lock
@@ -107,11 +115,21 @@ def get_clip_model() -> tuple[Any, Any, Any, Any]:
         tokenizer = open_clip.get_tokenizer(CLIP_MODEL_NAME)
 
         _clip_model = model
+        _offloaded = False
         _preprocess = preprocess
         _tokenizer = tokenizer
         _device = device
 
     return _clip_model, _preprocess, _tokenizer, _device
+
+
+def release_gpu_memory() -> None:
+    """Move the cached model to system RAM until it is next requested."""
+    global _offloaded  # noqa: PLW0603
+    with _lock:
+        if _clip_model is not None and _device.type == "cuda" and not _offloaded:
+            _clip_model.cpu()
+            _offloaded = True
 
 
 def export_clip_image_onnx(cache_dir: Path) -> Path:

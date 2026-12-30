@@ -20,6 +20,8 @@ import logging
 import threading
 from typing import Any
 
+from takeout_rater import gpu_idle
+
 SIGLIP2_MODEL_NAME = "ViT-SO400M-16-SigLIP2-256"
 SIGLIP2_PRETRAINED = "webli"
 SIGLIP2_EMBEDDING_DIM = 1152
@@ -35,6 +37,7 @@ _preprocess: Any = None
 _tokenizer: Any = None
 _device: Any = None
 _model_fp16: bool = False
+_offloaded = False
 _trt_sessions: dict[tuple[int, bool], tuple[Any, Any]] = {}
 
 
@@ -96,7 +99,9 @@ def get_siglip2_model(fp16: bool | None = None) -> tuple[Any, Any, Any, Any]:
     Setup setting.  A cached CUDA model of the other precision is reloaded, so
     FP32 really uses the original weights.
     """
-    global _model, _preprocess, _tokenizer, _device, _model_fp16  # noqa: PLW0603
+    global _model, _preprocess, _tokenizer, _device, _model_fp16, _offloaded  # noqa: PLW0603
+
+    gpu_idle.mark_used()
 
     from takeout_rater.scoring.scorers.trt_utils import use_fp16
 
@@ -104,6 +109,9 @@ def get_siglip2_model(fp16: bool | None = None) -> tuple[Any, Any, Any, Any]:
 
     with _lock:
         if _model is not None and (_device.type != "cuda" or _model_fp16 == want_fp16):
+            if _offloaded:
+                _model.to(_device)
+                _offloaded = False
             return _model, _preprocess, _tokenizer, _device
 
         from takeout_rater.scoring.scorers.base import ml_import_lock, release_cuda_cache
@@ -130,6 +138,7 @@ def get_siglip2_model(fp16: bool | None = None) -> tuple[Any, Any, Any, Any]:
 
         _model, _preprocess, _tokenizer, _device = model, preprocess, tokenizer, device
         _model_fp16 = want_fp16
+        _offloaded = False
 
         return _model, _preprocess, _tokenizer, _device
 
@@ -257,6 +266,7 @@ def get_siglip2_trt_session(
         # QKV splitting and opt_level=0).  In FP16, the 4D wrapper fuses onto
         # the clean FP16 MHA path; for explicit FP32, fall back to PyTorch.
         return None
+    gpu_idle.mark_used()
     cache_key = (max_bs, use_half)
     if cache_key in _trt_sessions:
         return _trt_sessions[cache_key]
@@ -385,6 +395,16 @@ def encode_siglip2_uint8_batch(
         raise AssertionError("unreachable")
 
     return _run_pt(batch_uint8)
+
+
+def release_gpu_memory() -> None:
+    """Drop TensorRT sessions and move the cached model to system RAM."""
+    global _offloaded  # noqa: PLW0603
+    with _lock:
+        _trt_sessions.clear()
+        if _model is not None and _device.type == "cuda" and not _offloaded:
+            _model.cpu()
+            _offloaded = True
 
 
 def clear_siglip2_trt_sessions() -> None:
