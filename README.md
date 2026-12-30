@@ -2,7 +2,7 @@
 
 Local-first photo library explorer, aesthetics scorer, and smart organizer for image folders (such as Google Photos Takeout exports).
 
-Point it at your photo directory (e.g. `Takeout/Google Photos`) and choose a separate location for its state directory (`takeout-rater/`, holding the SQLite database, thumbnail cache, and exports). Your original photo folder stays untouched unless you explicitly queue photos for safe removal to the OS Trash.
+Point it at your photo directory (e.g. `Takeout/Google Photos`) and it automatically stores its SQLite library database, thumbnail cache, and exports under `~/.takeout_rater/`. Your original photo folder stays untouched unless you explicitly queue photos for safe removal to the OS Trash.
 
 ---
 
@@ -50,7 +50,7 @@ On Windows, run `run.bat` (or `.\run.ps1`).
 
 The launcher creates a local `.venv/`, installs dependencies on first run, starts the local web server, and opens your browser automatically.
 
-**First run:** the browser opens **📁 Setup** (`http://127.0.0.1:8765/setup`). Select your **photos folder** and a separate **database folder**, then click **Save & continue** to index your library. You can return to **📁 Setup** anytime to switch libraries, tune GPU/batch performance settings, or quit the server cleanly.
+**First run:** the browser opens **📁 Setup** (`http://127.0.0.1:8765/setup`). Select your **photos folder** and click **Save & continue** to index your library (databases are stored automatically under `~/.takeout_rater/`). You can return to **📁 Setup** anytime to switch between known libraries, tune GPU/batch performance settings, or quit the server cleanly.
 
 ---
 
