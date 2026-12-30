@@ -1152,9 +1152,6 @@ def asset_detail(
         raise HTTPException(status_code=404, detail=f"Asset {asset_id} not found")
 
     scores = get_asset_scores(conn, asset_id)
-    from takeout_rater.scoring.score_tree import build_score_tree
-
-    score_tree = build_score_tree(scores)
 
     # Collect alias paths — other locations in the Takeout archive where this
     # exact binary file also appears (stored in asset_paths after dedup).
@@ -1205,7 +1202,6 @@ def asset_detail(
         "request": request,
         "asset": asset,
         "scores": scores,
-        "score_tree": score_tree,
         "alias_paths": alias_paths,
         "sidecar_json": sidecar_json,
         "exif_data": exif_data,

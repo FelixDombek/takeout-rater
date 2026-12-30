@@ -635,76 +635,7 @@ window.SharedLightbox = (function () {
       }
     }
 
-    var SCORE_TREE_STORAGE_KEY = 'takeout-rater-score-tree-v1';
-
-    function loadScoreTreeState() {
-      try {
-        var raw = localStorage.getItem(SCORE_TREE_STORAGE_KEY);
-        if (raw) {
-          var parsed = JSON.parse(raw);
-          if (parsed && typeof parsed === 'object') return parsed;
-        }
-      } catch (e) { /* ignore storage errors */ }
-      return {};
-    }
-
-    function saveScoreTreeState(state) {
-      try {
-        localStorage.setItem(SCORE_TREE_STORAGE_KEY, JSON.stringify(state));
-      } catch (e) { /* ignore storage errors */ }
-    }
-
-    function initScoreTree(container) {
-      var panel = container.querySelector('[data-panel="scores"]');
-      if (!panel) return;
-      var branches = Array.prototype.slice.call(panel.querySelectorAll('details.st-branch[data-node-key]'));
-      if (!branches.length) return;
-
-      var state = loadScoreTreeState();
-
-      branches.forEach(function (det) {
-        var key = det.dataset.nodeKey;
-        var wantOpen = Object.prototype.hasOwnProperty.call(state, key)
-          ? !!state[key]
-          : (det.dataset.defaultOpen === '1');
-        det.open = wantOpen;
-        det._stLastOpen = wantOpen;
-
-        det.addEventListener('toggle', function () {
-          var isOpenNow = !!det.open;
-          if (isOpenNow === det._stLastOpen) return;
-          det._stLastOpen = isOpenNow;
-          var cur = loadScoreTreeState();
-          cur[key] = isOpenNow;
-          saveScoreTreeState(cur);
-        });
-      });
-
-      panel.querySelectorAll('[data-st-action]').forEach(function (btn) {
-        btn.addEventListener('click', function () {
-          var action = btn.dataset.stAction;
-          var cur = loadScoreTreeState();
-          branches.forEach(function (det) {
-            var isUnscored = det.classList.contains('st-branch--unscored');
-            if (action === 'expand-all') {
-              if (!isUnscored) {
-                det.open = true;
-                det._stLastOpen = true;
-                cur[det.dataset.nodeKey] = true;
-              }
-            } else if (action === 'collapse-all') {
-              det.open = false;
-              det._stLastOpen = false;
-              cur[det.dataset.nodeKey] = false;
-            }
-          });
-          saveScoreTreeState(cur);
-        });
-      });
-    }
-
     function hydrateDetailDom(skipTabReset) {
-      initScoreTree(lbDetails);
       lbDetails.querySelectorAll('.json-highlight').forEach(highlightJson);
 
       lbDetails.querySelectorAll('.lb-phash-canvas[data-phash]').forEach(function (canvas) {

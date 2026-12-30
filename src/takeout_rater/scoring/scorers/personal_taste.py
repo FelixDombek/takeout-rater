@@ -147,7 +147,8 @@ class PersonalTasteScorer(LibraryScorer):
         if n_pos < MIN_POSITIVES:
             return (
                 f"Personal taste needs at least {MIN_POSITIVES} favourite photos with "
-                f"embeddings; found {n_pos}."
+                f"embeddings; found {n_pos}. Mark favourites in Google Photos before "
+                "exporting your Takeout, then re-index."
             )
         if total - n_pos == 0:
             return "Personal taste needs some photos that are not favourites."
