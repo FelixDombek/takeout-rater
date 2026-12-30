@@ -12,7 +12,6 @@ POST /api/config/open-picker   – open a native OS directory picker (Tkinter)
 from __future__ import annotations
 
 import shutil
-import sqlite3
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
@@ -70,7 +69,6 @@ def get_config() -> JSONResponse:
 
 class _PerformanceSettingsBody(BaseModel):
     accelerator: str | None = None
-    clip_accelerator: str | None = None
     clip_batch_size: int
     score_batch_size: int | None = None
     clip_fp16: bool
@@ -88,7 +86,6 @@ def set_performance_config(body: _PerformanceSettingsBody) -> JSONResponse:
     try:
         settings = set_performance_settings(
             accelerator=body.accelerator,
-            clip_accelerator=body.clip_accelerator,
             clip_batch_size=body.clip_batch_size,
             score_batch_size=body.score_batch_size,
             clip_fp16=body.clip_fp16,
@@ -121,10 +118,7 @@ def library_status(request: Request) -> JSONResponse:
         conn = open_db(db_path)
         try:
             db_schema_version = conn.execute("PRAGMA user_version").fetchone()[0]
-            try:
-                deletion_candidates_count = count_deletion_candidates(conn)
-            except sqlite3.OperationalError:
-                deletion_candidates_count = 0
+            deletion_candidates_count = count_deletion_candidates(conn)
         finally:
             conn.close()
     elif request.app.state.db_conn is not None:
@@ -132,10 +126,7 @@ def library_status(request: Request) -> JSONResponse:
 
         # Fallback for in-memory databases (used in tests).
         db_schema_version = request.app.state.db_conn.execute("PRAGMA user_version").fetchone()[0]
-        try:
-            deletion_candidates_count = count_deletion_candidates(request.app.state.db_conn)
-        except sqlite3.OperationalError:
-            deletion_candidates_count = 0
+        deletion_candidates_count = count_deletion_candidates(request.app.state.db_conn)
     deletion_result_key: str | None = None
     deletion_job_running = False
     jobs = getattr(request.app.state, "jobs", None) or {}

@@ -341,7 +341,7 @@
     <p class="desc">
       Recognises text in every photo with <strong>RapidOCR</strong> (PaddleOCR models on
       ONNX Runtime) and indexes it for full-text search under
-      <a href="/assets?search_mode=text">Search → OCR</a>. Only photos that have not been
+      <a href="/assets?search_mode=text&amp;search_fields=ocr">Search → OCR</a>. Only photos that have not been
       read yet are processed, so the job can be re-run after indexing new photos.
     </p>
     <div class="job-options" style="flex-wrap:wrap;">
@@ -375,7 +375,7 @@
     <p class="desc">
       Generate factual captions for photos with <strong>Florence-2</strong> (PyTorch / Transformers).
       Stored captions are shown in the detail view, searchable under
-      <a href="/assets?search_mode=captions">Search → Captions</a>, and used automatically as fallback
+      <a href="/assets?search_mode=text&amp;search_fields=captions">Search → Captions</a>, and used automatically as fallback
       prompts by prompt-conditioned AI quality scorers when an image has no embedded PNGInfo/EXIF
       prompt.
     </p>

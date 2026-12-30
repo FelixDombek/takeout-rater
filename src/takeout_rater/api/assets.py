@@ -12,9 +12,12 @@ from pathlib import Path
 import regex
 from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
+from markupsafe import Markup, escape
 
 from takeout_rater.db.queries import (
     ALL_TEXT_SEARCH_FIELDS,
+    OCR_SNIPPET_END,
+    OCR_SNIPPET_START,
     AssetRow,
     FileFilter,
     PageCursor,
@@ -280,12 +283,6 @@ def _read_image_metadata(
     return read_image_metadata_from_path(photos_root / asset.relpath)
 
 
-def _read_exif_data(photos_root: Path | None, asset: AssetRow) -> str | None:
-    """Return a pretty-printed JSON string of all EXIF data for *asset*, or ``None``."""
-    exif_data, _ = _read_image_metadata(photos_root, asset)
-    return exif_data
-
-
 def _parse_score(raw: str | None) -> float | None:
     """Parse a score query parameter, treating blank/missing values as ``None``.
 
@@ -478,8 +475,6 @@ def browse_assets(
     search_model: str = "auto",
     min_sim: str | None = None,
     top_k: str | None = None,
-    name: str | None = None,
-    name_not: str | None = None,
     view: str = "grid",
     folder: str | None = None,
     subfolders: str = "1",
@@ -504,29 +499,16 @@ def browse_assets(
     all composable with folder tree, Favorites, Place, Excluded folders, and
     multi-level score sorting/filtering.
     """
-    # Normalize unified search query + top-level mode (Visual | Text) + text
-    # fields; preserve legacy ``name=`` and per-source ``search_mode=`` URLs so
-    # old bookmarks and tests stay valid.
+    # Normalize unified search query + top-level mode (Visual | Text) + text fields.
     raw_mode = (search_mode or "").strip().lower()
-    invert_active = search_invert == "1" or name_not == "1"
-    if q is None and name is not None:
-        effective_q = name
+    invert_active = search_invert == "1"
+    effective_q = q or ""
+    if raw_mode == "text":
         effective_mode = "text"
-        effective_fields: tuple[str, ...] = ("filename",)
+        effective_fields = _parse_search_fields(search_fields)
     else:
-        effective_q = q or ""
-        if raw_mode in ("", "visual", "clip"):
-            effective_mode = "visual"
-            effective_fields = _parse_search_fields(search_fields)
-        elif raw_mode == "text":
-            effective_mode = "text"
-            effective_fields = _parse_search_fields(search_fields)
-        elif raw_mode in ("ocr", "captions", "metadata", "filename"):
-            effective_mode = "text"
-            effective_fields = _parse_search_fields(search_fields) if search_fields else (raw_mode,)
-        else:
-            effective_mode = "visual"
-            effective_fields = ALL_TEXT_SEARCH_FIELDS
+        effective_mode = "visual"
+        effective_fields = _parse_search_fields(search_fields)
 
     search_query = effective_q.strip()
     search_active = bool(search_query)
@@ -852,7 +834,12 @@ def browse_assets(
                             count_total = lambda _t=n_cand: _t  # noqa: E731
     elif text_search_ready:
         assert text_regex is not None
-        from takeout_rater.api.search import _snippet_html
+
+        def _snippet_html(snippet: str) -> Markup:
+            escaped = str(escape(snippet.replace("\n", " · ")))
+            return Markup(
+                escaped.replace(OCR_SNIPPET_START, "<mark>").replace(OCR_SNIPPET_END, "</mark>")
+            )
 
         if (
             not invert_active
@@ -1126,13 +1113,6 @@ def browse_assets(
             "min_sim": eff_min_sim,
             "top_k": eff_top_k,
             "visual_top_k_applied": visual_top_k_applied,
-            "name_regex": (
-                effective_q
-                if (effective_mode == "text" and effective_fields == ("filename",))
-                else ""
-            ),
-            "name_not": invert_active,
-            "name_error": name_error,
             "excluded_folders": excluded_folders,
             "filters_active": bool(files or place or fav_filter or search_active or similar_active),
             "similar_active": similar_active,
@@ -1201,15 +1181,10 @@ def asset_detail(
     thumbs_dir = getattr(request.app.state, "thumbs_dir", None)
     faces, faces_json = _prepare_asset_faces(conn, asset, thumbs_dir)
 
-    try:
-        is_queued_delete = (
-            conn.execute(
-                "SELECT 1 FROM deletion_candidates WHERE asset_id = ?", (asset_id,)
-            ).fetchone()
-            is not None
-        )
-    except sqlite3.OperationalError:
-        is_queued_delete = False
+    is_queued_delete = (
+        conn.execute("SELECT 1 FROM deletion_candidates WHERE asset_id = ?", (asset_id,)).fetchone()
+        is not None
+    )
 
     lock = getattr(request.app.state, "delete_runner_lock", None)
     inflight_set = getattr(request.app.state, "delete_inflight_ids", None)
@@ -1297,16 +1272,7 @@ def _get_vocab_matrix(
     vocab: str = "small",
 ) -> tuple[__import__("numpy").ndarray, list[str]] | None:  # type: ignore[name-defined]
     """Return the cached ``(vocab_matrix, vocab_terms)`` pair for *vocab* and *model_key*."""
-    from takeout_rater.embeddings.search_backbones import SIGLIP2_MODEL_KEY
     from takeout_rater.tagging.vocabularies import get_vocab_matrix as _load_disk_vocab_matrix
-
-    # Preserve legacy app.state attributes for the default "small" vocabulary so
-    # existing callers and tests injecting mock matrices keep working.
-    if vocab == "small":
-        attr = "siglip2_vocab_matrix" if model_key == SIGLIP2_MODEL_KEY else "clip_vocab_matrix"
-        cached = getattr(request.app.state, attr, None)
-        if cached is not None:
-            return cached
 
     raw_cache = getattr(request.app.state, "vocab_matrices", None)
     cache_map: dict[tuple[str, str], tuple[object, list[str]]] = (
@@ -1317,11 +1283,6 @@ def _get_vocab_matrix(
         return cache_map[cache_key]  # type: ignore[return-value]
 
     with _VOCAB_MATRIX_LOCK:
-        if vocab == "small":
-            attr = "siglip2_vocab_matrix" if model_key == SIGLIP2_MODEL_KEY else "clip_vocab_matrix"
-            cached = getattr(request.app.state, attr, None)
-            if cached is not None:
-                return cached
         raw_cache = getattr(request.app.state, "vocab_matrices", None)
         if not isinstance(raw_cache, dict):
             raw_cache = {}
@@ -1339,9 +1300,6 @@ def _get_vocab_matrix(
         if result is None:
             return None
         cache_map[cache_key] = result
-        if vocab == "small":
-            attr = "siglip2_vocab_matrix" if model_key == SIGLIP2_MODEL_KEY else "clip_vocab_matrix"
-            setattr(request.app.state, attr, result)
         return result
 
 
@@ -1378,15 +1336,6 @@ def _get_harvested_vocab_matrix(
         result = (matrix, terms, harvested_count)
         cache_map[cache_key] = result
         return result
-
-
-def _get_clip_vocab_matrix(
-    request: Request,
-) -> tuple[__import__("numpy").ndarray, list[str]] | None:  # type: ignore[name-defined]
-    """Return the cached ``(vocab_matrix, vocab_terms)`` pair for CLIP ViT-L/14."""
-    from takeout_rater.db.queries import CLIP_L14_MODEL_KEY
-
-    return _get_vocab_matrix(request, CLIP_L14_MODEL_KEY)
 
 
 def _get_user_tags_matrix(
@@ -1465,7 +1414,11 @@ def _resolve_asset_embedding_backbone(
     # (and, when text encoding is needed, SigLIP 2 is installed or already cached).
     if siglip2_blob is not None:
         can_use_siglip2 = True
-        if require_text_model and getattr(request.app.state, "siglip2_vocab_matrix", None) is None:
+        raw_cache = getattr(request.app.state, "vocab_matrices", None)
+        has_cached_s2 = isinstance(raw_cache, dict) and any(
+            k[1] == SIGLIP2_MODEL_KEY for k in raw_cache
+        )
+        if require_text_model and not has_cached_s2:
             from takeout_rater.scoring.scorers.siglip2_backbone import is_available as _s2_avail
 
             can_use_siglip2 = _s2_avail()
@@ -1629,8 +1582,6 @@ def get_clip_words(
     if blob is None:
         return JSONResponse({"words": [], "error": "no_embedding", **meta})
 
-    from takeout_rater.embeddings.search_backbones import SIGLIP2_MODEL_KEY
-
     if eff_mode == "harvested":
         try:
             harv = _get_harvested_vocab_matrix(request, conn, model_key)
@@ -1643,10 +1594,7 @@ def get_clip_words(
         meta["mode_label"] = f"Library-harvested (+{harvested_count:,} terms)"
     else:
         try:
-            if eff_vocab == "small" and model_key != SIGLIP2_MODEL_KEY:
-                vocab_res = _get_clip_vocab_matrix(request)
-            else:
-                vocab_res = _get_vocab_matrix(request, model_key, vocab=eff_vocab)
+            vocab_res = _get_vocab_matrix(request, model_key, vocab=eff_vocab)
         except Exception as exc:  # noqa: BLE001
             return JSONResponse({"words": [], "error": f"vocab_error: {exc}", **meta})
         if vocab_res is None:
@@ -2032,7 +1980,9 @@ async def analyze_uploaded_image(
         result["clip_embedding_raw"] = [round(float(v), 5) for v in values]
 
         # CLIP words: reuse the same vocab/user-tag machinery as get_clip_words
-        vocab = _get_clip_vocab_matrix(request)
+        from takeout_rater.db.queries import CLIP_L14_MODEL_KEY
+
+        vocab = _get_vocab_matrix(request, CLIP_L14_MODEL_KEY)
         if vocab is not None:
             vocab_matrix, vocab_terms = vocab
             image_vec = np.array(vec, dtype=np.float32)
@@ -2181,8 +2131,6 @@ def timeline_seek(
     country: str | None = None,
     region: str | None = None,
     city: str | None = None,
-    name: str | None = None,
-    name_not: str | None = None,
     view: str = "grid",
     folder: str | None = None,
     subfolders: str = "1",
@@ -2198,7 +2146,6 @@ def timeline_seek(
     - ``favorited``: ``"1"`` to restrict to favorited assets.
     - ``dedupe``: ``"0"`` to include duplicate files; defaults to ``"1"``.
     - ``country`` / ``region`` / ``city``: place filters, as on ``/assets``.
-    - ``name`` / ``name_not``: filename filter, as on ``/assets``.
     - ``view`` / ``folder`` / ``subfolders``: filesystem folder filter, as on ``/assets``.
 
     Returns ``{"page": N}`` where *N* is the 1-based page that contains photos
@@ -2214,8 +2161,8 @@ def timeline_seek(
         favorited=fav_filter,
         place=_parse_place(country, region, city),
         files=_file_filter(
-            _clean_name_regex(name)[0],
-            name_not,
+            None,
+            None,
             list_excluded_folders(conn),
             folder=effective_folder,
             folder_recursive=(subfolders != "0"),

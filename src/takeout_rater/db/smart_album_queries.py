@@ -82,19 +82,16 @@ def load_embeddings(
         ).fetchall()
     else:
         expected_dim = _SIGLIP2_DIM if key == SIGLIP2_MODEL_KEY else 0
-        try:
-            rows = conn.execute(
-                """
-                SELECT ie.asset_id, ie.embedding
-                FROM image_embeddings ie
-                JOIN assets a ON a.id = ie.asset_id
-                WHERE ie.model_key = ? AND COALESCE(a.trashed, 0) = 0
-                ORDER BY ie.asset_id
-                """,
-                (key,),
-            ).fetchall()
-        except sqlite3.OperationalError:
-            rows = []
+        rows = conn.execute(
+            """
+            SELECT ie.asset_id, ie.embedding
+            FROM image_embeddings ie
+            JOIN assets a ON a.id = ie.asset_id
+            WHERE ie.model_key = ? AND COALESCE(a.trashed, 0) = 0
+            ORDER BY ie.asset_id
+            """,
+            (key,),
+        ).fetchall()
 
     if expected_dim > 0:
         rows = [r for r in rows if r[1] is not None and len(r[1]) == expected_dim * 4]
@@ -281,15 +278,12 @@ def smart_album_stats(conn: sqlite3.Connection) -> dict[str, Any]:
         " FROM smart_albums"
     ).fetchone()
     n_clip = int(conn.execute("SELECT COUNT(*) FROM clip_embeddings").fetchone()[0])
-    try:
-        n_siglip2 = int(
-            conn.execute(
-                "SELECT COUNT(*) FROM image_embeddings WHERE model_key = ?",
-                (SIGLIP2_MODEL_KEY,),
-            ).fetchone()[0]
-        )
-    except sqlite3.OperationalError:
-        n_siglip2 = 0
+    n_siglip2 = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM image_embeddings WHERE model_key = ?",
+            (SIGLIP2_MODEL_KEY,),
+        ).fetchone()[0]
+    )
     return {
         "n_albums": r[0],
         "n_kept": r[1],

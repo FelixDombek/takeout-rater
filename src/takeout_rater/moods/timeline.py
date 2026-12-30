@@ -148,7 +148,7 @@ def _bucket_bounds(bucket_id: int, granularity: str) -> tuple[str, int, int]:
     """Return ``(label, start_ts, end_ts)`` for one integer bucket id."""
     if granularity == "week":
         start = bucket_id * _WEEK_SECONDS - _MONDAY_OFFSET
-        day = _dt.datetime.fromtimestamp(start, tz=_dt.UTC).date()
+        day = (_dt.datetime(1970, 1, 1, tzinfo=_dt.UTC) + _dt.timedelta(seconds=start)).date()
         return day.isoformat(), start, start + _WEEK_SECONDS
     if granularity == "month":
         y, m = divmod(bucket_id, 12)

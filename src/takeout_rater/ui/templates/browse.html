@@ -1547,7 +1547,7 @@ const PLACE_PARAMS = ["country", "region", "city"];
 
 const FILTER_PARAMS = [
   "favorited", "q", "search_mode", "search_fields", "search_invert",
-  "search_model", "min_sim", "top_k", "name_not", "view", "folder", "subfolders",
+  "search_model", "min_sim", "top_k", "view", "folder", "subfolders",
   "similar_to", "similar_method", "similar_threshold",
 ].concat(PLACE_PARAMS);
 
@@ -2126,8 +2126,7 @@ function submitUnifiedSearch() {
   }
   const params = new URLSearchParams(window.location.search);
   params.set("page", "1");
-  // Drop legacy name= and similar_to= parameters once unified search submits.
-  params.delete("name");
+  // Drop similar_to= parameters once unified search submits.
   params.delete("similar_to");
   params.delete("similar_method");
   params.delete("similar_threshold");
@@ -2167,7 +2166,7 @@ function clearUnifiedSearch() {
   const params = new URLSearchParams(window.location.search);
   params.set("page", "1");
   [
-    "q", "name", "name_not", "search_invert", "search_mode",
+    "q", "search_invert", "search_mode",
     "search_fields", "search_model", "min_sim", "top_k",
   ].forEach(function (k) {
     params.delete(k);
@@ -2414,8 +2413,6 @@ function readFilterInputs(params) {
   const qVal = sbInput ? sbInput.value : "";
   const invCb = document.getElementById("filter-name-not");
   const isInv = !!(invCb && invCb.checked);
-  params.delete("name");
-  params.delete("name_not");
 
   if (qVal.trim()) {
     params.set("q", qVal);
@@ -2485,7 +2482,7 @@ window.addEventListener("pageshow", function (e) {
 function reloadBrowse() {
   const top = window._vs && window._vs.topCard();
   const params = new URLSearchParams(window.location.search);
-  if (!top || !top.ts || params.get("sort_by") || params.get("q") || params.get("name")) {
+  if (!top || !top.ts || params.get("sort_by") || params.get("q")) {
     window.location.reload();
     return;
   }

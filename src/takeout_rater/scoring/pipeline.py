@@ -4,7 +4,7 @@ Usage example::
 
     from takeout_rater.scoring.scorers.simple import SimpleScorer
 
-    scorer = SimpleScorer.create(variant_id="blur")
+    scorer = SimpleScorer.create(variant_id="default")
     run_scorer(conn, scorer, thumbs_dir)
 
 The function iterates over assets in configurable batches, calls
