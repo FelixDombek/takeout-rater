@@ -12,7 +12,6 @@ The wrapper is deliberately small: it turns one BGR ``numpy`` image into an
 
 from __future__ import annotations
 
-import contextlib
 import functools
 import logging
 from dataclasses import dataclass, field
@@ -80,20 +79,12 @@ def _load_cuda_dlls() -> None:
     """Make cuDNN/cuBLAS loadable for ONNX Runtime's CUDA provider.
 
     Without them a GPU session crashes the process ("Cannot load symbol
-    cudnnCreate") instead of falling back.  Importing torch first loads the
-    CUDA libraries it bundles, which also measured fastest for OCR;
-    ``onnxruntime.preload_dlls`` covers installs where torch is missing.
+    cudnnCreate") instead of falling back.  Torch's bundled CUDA libraries also
+    measured fastest for OCR.
     """
-    with contextlib.suppress(Exception):
-        import torch  # noqa: F401
-    try:
-        import onnxruntime as ort
+    from takeout_rater.scoring.scorers.trt_utils import preload_ort_dlls
 
-        preload_dlls = getattr(ort, "preload_dlls", None)
-        if preload_dlls is not None:
-            preload_dlls()
-    except Exception:  # noqa: BLE001
-        _log.debug("Could not preload ONNX Runtime CUDA DLLs", exc_info=True)
+    preload_ort_dlls()
 
 
 class OcrEngine:
