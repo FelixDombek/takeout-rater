@@ -43,10 +43,8 @@ Point it at your photo directory (e.g. `Takeout/Google Photos`) and it automatic
 git clone https://github.com/FelixDombek/takeout-rater.git
 cd takeout-rater
 
-./run          # Linux / macOS (or double-click run.command on macOS)
+./run
 ```
-
-On Windows, run `run.bat` (or `.\run.ps1`).
 
 The launcher creates a local `.venv/`, installs dependencies on first run, starts the local web server, and opens your browser automatically.
 
