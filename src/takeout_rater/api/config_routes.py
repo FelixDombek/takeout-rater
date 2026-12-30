@@ -236,8 +236,10 @@ def set_path(body: _PhotosPathBody, request: Request) -> JSONResponse:
     # Start background indexing so the library is populated without the user
     # needing to run a separate CLI command.
     from takeout_rater.api.jobs import _start_index_job
+    from takeout_rater.api.repairs import start_pending_repairs
 
     _start_index_job(request.app, photos_root, db_root=db_root)
+    start_pending_repairs(request.app)
 
     return JSONResponse(
         {
@@ -314,8 +316,10 @@ def reset_library(request: Request) -> JSONResponse:
     request.app.state.clip_embedding_map = None
 
     from takeout_rater.api.jobs import _start_index_job
+    from takeout_rater.api.repairs import start_pending_repairs
 
     _start_index_job(request.app, photos_root, db_root=db_root)
+    start_pending_repairs(request.app)
 
     return JSONResponse(
         {
@@ -402,6 +406,10 @@ def switch_library(body: _SwitchLibraryBody, request: Request) -> JSONResponse:
     request.app.state.harvested_term_counts = {}
     request.app.state.clip_user_tags_matrix = None
     request.app.state.siglip2_user_tags_matrix = None
+
+    from takeout_rater.api.repairs import start_pending_repairs
+
+    start_pending_repairs(request.app)
 
     return JSONResponse(
         {"status": "ok", "photos_root": str(photos_root), "db_root": str(db_root_path)}

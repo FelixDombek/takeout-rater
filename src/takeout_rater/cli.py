@@ -425,6 +425,7 @@ def _cmd_browse(args: argparse.Namespace) -> int:
         )
         return 1
 
+    from takeout_rater.api.repairs import start_pending_repairs
     from takeout_rater.ui.app import create_app
 
     conn = open_library_db(db_root)
@@ -441,6 +442,7 @@ def _cmd_browse(args: argparse.Namespace) -> int:
     print(f"Starting takeout-rater UI at {url}")
     print("Press Ctrl+C to stop.")
 
+    start_pending_repairs(app)
     uvicorn.run(app, host=args.host, port=port, log_level="warning")
     conn.close()
     return 0
@@ -649,6 +651,11 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     else:
         print(f"Starting takeout-rater UI at http://{args.host}:{port}/setup", flush=True)
     print("Press Ctrl+C to stop.", flush=True)
+
+    from takeout_rater.api.repairs import start_pending_repairs
+
+    if start_pending_repairs(app) is not None:
+        _serve_log("Recomputing SigLIP 2 data in the background (see the Jobs page).")
 
     _serve_log("Handing off to uvicorn.run() ...")
     uvicorn.run(app, host=args.host, port=port, log_level="info")

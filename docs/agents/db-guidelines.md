@@ -35,6 +35,14 @@
 - Naming: `NNNN_<short_description>.sql` (e.g. `0001_initial_schema.sql`).
 - Migrations are run automatically on app startup if the DB version is behind.
 
+### Data repairs
+
+- When stored values were computed wrongly but the table layout is unchanged,
+  add a one-time repair to `db/repairs.py` instead of bumping `user_version`.
+  It deletes the bad rows and records what `api/repairs.py` has to recompute.
+- `siglip2_trt_batch`: drops SigLIP 2 embeddings, the scores derived from them
+  and SigLIP 2 clusterings, which TensorRT batches had corrupted.
+
 ### Score storage
 
 - Scores are stored as normalised rows in `asset_scores`: `(asset_id, scorer_id, variant_id, metric_key, value)`.

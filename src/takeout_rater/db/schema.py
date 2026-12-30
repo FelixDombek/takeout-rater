@@ -5,6 +5,8 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
+from takeout_rater.db.repairs import apply_repairs
+
 # Directory containing the schema SQL file
 _MIGRATIONS_DIR = Path(__file__).parent / "migrations"
 
@@ -36,12 +38,14 @@ def migrate(conn: sqlite3.Connection) -> None:
     current_version: int = conn.execute("PRAGMA user_version").fetchone()[0]
 
     if current_version == CURRENT_SCHEMA_VERSION:
+        apply_repairs(conn)
         return
 
     if current_version == 0:
         sql = (_MIGRATIONS_DIR / "0001_initial_schema.sql").read_text(encoding="utf-8")
         conn.executescript(sql)
         conn.commit()
+        apply_repairs(conn)
         return
 
     raise SchemaMismatchError(current_version)
